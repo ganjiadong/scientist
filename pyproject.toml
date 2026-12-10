@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scientist-two"
+version = "0.1.0"
+description = "科研自动实验 Agent 平台（阶段2：共用文件引擎、方案A 容器执行器、异步任务管理与偏移量日志流）"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
+    "sqlalchemy[asyncio]>=2.0",
+    "aiosqlite>=0.19",
+    "cryptography>=42.0",
+    # 阶段2：方案A 容器执行器（docker-py）。所有调用都经 DockerClientProtocol
+    # 抽象并包在 asyncio.to_thread() 里，严禁阻塞 FastAPI 事件循环。
+    "docker>=7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+scientist-two = "backend.app.cli:main"
+
+[tool.setuptools]
+packages = [
+    "backend",
+    "backend.app",
+    "backend.app.api",
+    "backend.app.core",
+    "backend.app.services",
+    "backend.app.workspace",
+    "backend.app.runtime",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra -m 'not docker'"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+markers = [
+    # 需要真实 Docker Daemon 的端到端测试：默认 `-m "not docker"` 跳过，
+    # 在 Linux 服务器上执行 `pytest -m docker` 验收。
+    "docker: 需要真实 Docker daemon / 镜像的集成测试（默认排除）",
+]

@@ -1,0 +1,73 @@
+# =============================================================================
+# 科研自动实验 Agent 平台 — 默认 LLM Profile 与容器模板（示例/种子配置）
+#
+# 使用方式：
+#   cp configs/default_profiles.yaml.example configs/default_profiles.yaml
+#   python -m backend.app.cli init-config     # 会将其写入加密存储（仅首次）
+#
+# 说明：
+#   * 这里出现的 api_key / secret_env 明文只在初始化时被读取一次，
+#     写入 {data_dir}/config/*.json 时会被 Fernet 加密（前缀 enc:v1:）。
+#   * 生产环境请勿把真实密钥提交进 git（configs/default_profiles.yaml 已被忽略）。
+# =============================================================================
+
+llm_profiles:
+  - name: gpt-4o
+    provider: openai
+    base_url: https://api.openai.com/v1
+    api_key: ""
+    model: gpt-4o
+    http_proxy: ""
+    timeout_sec: 600
+    extra_params:
+      temperature: 0.2
+
+  - name: claude-sonnet
+    provider: anthropic
+    base_url: https://api.anthropic.com
+    api_key: ""
+    model: claude-sonnet-4-20250514
+    http_proxy: http://proxyuser:proxypass@127.0.0.1:7890
+    timeout_sec: 600
+    extra_params: {}
+
+templates:
+  - name: pytorch-cu121
+    image: pytorch/pytorch:2.3.0-cuda12.1-cudnn8-devel
+    gpu_ids:
+      - "0"
+    shm_size: 16g
+    mem_limit: 64g
+    timeout_sec: 7200
+    # shell_prefix 不是外层 shell 解释器（阶段2 固定用 `bash -lc`），
+    # 而是拼接在 `bash -lc "<shell_prefix><user command>"` 里、用户命令之前的环境激活前缀。
+    # 例：source /opt/conda/etc/profile.d/conda.sh && conda activate py310 && 
+    # 留空表示不做任何环境激活，直接执行用户命令。
+    shell_prefix: ""
+    default_cwd: /workspace
+    env:
+      PYTHONUNBUFFERED: "1"
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+    secret_env:
+      WANDB_API_KEY: ""
+      HF_TOKEN: ""
+    mounts:
+      - host_path: /data/datasets
+        container_path: /datasets
+        mode: ro
+        layer: dataset
+      - host_path: /data/cache
+        container_path: /cache
+        mode: rw
+        layer: cache
+
+  - name: cpu-debug
+    image: python:3.11-slim
+    gpu_ids: []
+    shm_size: 1g
+    timeout_sec: 1800
+    shell_prefix: ""
+    default_cwd: /workspace
+    env: {}
+    secret_env: {}
+    mounts: []

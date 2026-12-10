@@ -1,0 +1,38 @@
+# 运行时数据（含 SQLite、主密钥、项目工作区）
+data/
+# 真实服务配置（由 `scientist-two init-config` 生成，含 scrypt 哈希与 token_secret）
+configs/server.yaml
+configs/default_profiles.yaml
+
+# 数据库与 WAL 附属文件
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.db-wal
+*.db-shm
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 前端（阶段3 Web 控制台）
+node_modules/
+frontend/.vite/
+frontend/*.local

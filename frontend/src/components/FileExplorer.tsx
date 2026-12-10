@@ -1,0 +1,379 @@
+import { useCallback, useEffect, useState } from 'react'
+import { FilePlus2, FolderTree, RefreshCw, Save, Search, X } from 'lucide-react'
+
+import type { PatchPayload } from '../api'
+import { errorText } from '../api/client'
+import type { ApplyPatchResult, FindResult, GrepResult, ViewFileResult } from '../api/types'
+import { cx, formatBytes, stripLineNumbers } from '../lib/format'
+
+export interface FileExplorerProps {
+  rootLabel: string
+  hint?: string
+  onList: (relDir: string, pattern: string) => Promise<FindResult>
+  onView: (relPath: string) => Promise<ViewFileResult>
+  onSave: (payload: PatchPayload) => Promise<ApplyPatchResult>
+  onGrep?: (pattern: string) => Promise<GrepResult>
+  onSaved?: (result: ApplyPatchResult) => void
+  disabled?: boolean
+}
+
+/**
+ * 通用文件浏览器（宿主机调研区与容器工作区共用）：
+ * `find` 列目录 → `view` 带行号查看 → `apply_patch` 保存（search_block = 原文，保证唯一命中）。
+ */
+export function FileExplorer({
+  rootLabel,
+  hint,
+  onList,
+  onView,
+  onSave,
+  onGrep,
+  onSaved,
+  disabled = false,
+}: FileExplorerProps) {
+  const [relDir, setRelDir] = useState('.')
+  const [pattern, setPattern] = useState('*')
+  const [entries, setEntries] = useState<FindResult | null>(null)
+  const [listing, setListing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const [selected, setSelected] = useState<string | null>(null)
+  const [view, setView] = useState<ViewFileResult | null>(null)
+  const [original, setOriginal] = useState('')
+  const [draft, setDraft] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const [grepPattern, setGrepPattern] = useState('')
+  const [grep, setGrep] = useState<GrepResult | null>(null)
+  const [grepping, setGrepping] = useState(false)
+
+  const [createOpen, setCreateOpen] = useState(false)
+  const [createPath, setCreatePath] = useState('')
+  const [createBody, setCreateBody] = useState('')
+
+  const refresh = useCallback(
+    async (dir = relDir, glob = pattern) => {
+      if (disabled) return
+      setListing(true)
+      setError(null)
+      try {
+        const result = await onList(dir, glob)
+        setEntries(result)
+      } catch (caught) {
+        setError(errorText(caught))
+      } finally {
+        setListing(false)
+      }
+    },
+    [disabled, onList, pattern, relDir],
+  )
+
+  useEffect(() => {
+    if (disabled) {
+      setEntries(null)
+      setView(null)
+      setSelected(null)
+      return
+    }
+    void refresh('.', '*')
+    // 仅在可用性切换时自动列一次目录，避免输入过程中反复请求
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [disabled])
+
+  const openFile = async (relPath: string) => {
+    setSelected(relPath)
+    setError(null)
+    try {
+      const result = await onView(relPath)
+      setView(result)
+      const text = stripLineNumbers(result.content)
+      setOriginal(text)
+      setDraft(text)
+    } catch (caught) {
+      setView(null)
+      setOriginal('')
+      setDraft('')
+      setError(errorText(caught))
+    }
+  }
+
+  const runGrep = async () => {
+    if (!onGrep || !grepPattern.trim()) return
+    setGrepping(true)
+    setError(null)
+    try {
+      setGrep(await onGrep(grepPattern.trim()))
+    } catch (caught) {
+      setError(errorText(caught))
+    } finally {
+      setGrepping(false)
+    }
+  }
+
+  const save = async () => {
+    if (!selected || !view) return
+    setSaving(true)
+    setError(null)
+    try {
+      const result = await onSave({
+        rel_path: selected,
+        search_block: original,
+        replace_block: draft,
+        create_if_missing: false,
+      })
+      setOriginal(draft)
+      onSaved?.(result)
+      void refresh()
+    } catch (caught) {
+      setError(errorText(caught))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const create = async () => {
+    const relPath = createPath.trim()
+    if (!relPath) return
+    setSaving(true)
+    setError(null)
+    try {
+      const result = await onSave({
+        rel_path: relPath,
+        search_block: '',
+        replace_block: createBody,
+        create_if_missing: true,
+      })
+      onSaved?.(result)
+      setCreateOpen(false)
+      setCreatePath('')
+      setCreateBody('')
+      await refresh()
+      await openFile(relPath)
+    } catch (caught) {
+      setError(errorText(caught))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const dirty = view !== null && draft !== original
+  const readOnly = view ? view.truncated : false
+
+  return (
+    <div className="flex h-full min-h-0 gap-2">
+      {/* 左：文件树 + 检索 */}
+      <div className="flex w-64 shrink-0 flex-col gap-2">
+        <div className="card p-2">
+          <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-ink-700">
+            <FolderTree className="h-3.5 w-3.5" />
+            <span className="truncate" title={rootLabel}>
+              {rootLabel}
+            </span>
+          </div>
+          <div className="flex gap-1">
+            <input
+              className="input !py-1 font-mono text-[11px]"
+              value={relDir}
+              onChange={(event) => setRelDir(event.target.value)}
+              placeholder="."
+              title="相对目录"
+            />
+            <input
+              className="input !w-20 !py-1 font-mono text-[11px]"
+              value={pattern}
+              onChange={(event) => setPattern(event.target.value)}
+              placeholder="*"
+              title="glob 模式"
+            />
+            <button
+              type="button"
+              className="btn !px-1.5 !py-1"
+              onClick={() => void refresh()}
+              disabled={disabled || listing}
+              aria-label="刷新目录"
+            >
+              <RefreshCw className={cx('h-3 w-3', listing && 'animate-spin')} />
+            </button>
+            <button
+              type="button"
+              className="btn !px-1.5 !py-1"
+              onClick={() => setCreateOpen(true)}
+              disabled={disabled}
+              aria-label="新建文件"
+            >
+              <FilePlus2 className="h-3 w-3" />
+            </button>
+          </div>
+          {hint && <p className="mt-1 text-[10px] leading-snug text-ink-500">{hint}</p>}
+        </div>
+
+        <div className="card min-h-0 flex-1 overflow-auto p-1">
+          {disabled && <div className="p-2 text-[11px] text-ink-500">当前上下文不可用</div>}
+          {!disabled && !entries && <div className="p-2 text-[11px] text-ink-500">加载中…</div>}
+          {entries && entries.entries.length === 0 && (
+            <div className="p-2 text-[11px] text-ink-500">目录为空</div>
+          )}
+          {entries?.entries.map((entry) => (
+            <button
+              key={entry.path}
+              type="button"
+              onClick={() => void openFile(entry.path)}
+              className={cx(
+                'flex w-full items-center gap-1 truncate rounded px-1.5 py-1 text-left font-mono text-[11px] transition',
+                selected === entry.path ? 'bg-ink-900 text-white' : 'text-ink-700 hover:bg-canvas',
+              )}
+              title={entry.path}
+            >
+              <span className="truncate">{entry.path}</span>
+              <span
+                className={cx(
+                  'ml-auto shrink-0 text-[10px]',
+                  selected === entry.path ? 'text-white/60' : 'text-ink-300',
+                )}
+              >
+                {formatBytes(entry.size_bytes)}
+              </span>
+            </button>
+          ))}
+          {entries?.truncated && (
+            <div className="px-1.5 py-1 text-[10px] text-amber-600">结果已截断</div>
+          )}
+        </div>
+
+        {onGrep && (
+          <div className="card p-2">
+            <div className="mb-1 flex items-center gap-1">
+              <Search className="h-3.5 w-3.5 text-ink-500" />
+              <span className="text-[11px] font-medium text-ink-700">全文检索</span>
+            </div>
+            <div className="flex gap-1">
+              <input
+                className="input !py-1 font-mono text-[11px]"
+                value={grepPattern}
+                onChange={(event) => setGrepPattern(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void runGrep()
+                }}
+                placeholder="regex，如 lr|epoch"
+              />
+              <button
+                type="button"
+                className="btn !px-1.5 !py-1"
+                onClick={() => void runGrep()}
+                disabled={grepping}
+              >
+                <Search className={cx('h-3 w-3', grepping && 'animate-pulse')} />
+              </button>
+            </div>
+            {grep && (
+              <div className="mt-1 max-h-40 overflow-auto rounded border border-line">
+                {grep.matches.length === 0 && (
+                  <div className="px-1.5 py-1 text-[10px] text-ink-500">无命中</div>
+                )}
+                {grep.matches.map((match) => (
+                  <button
+                    key={`${match.path}-${match.line_number}-${match.text.slice(0, 8)}`}
+                    type="button"
+                    className="block w-full truncate px-1.5 py-0.5 text-left font-mono text-[10px] text-ink-700 hover:bg-canvas"
+                    onClick={() => void openFile(match.path)}
+                    title={`${match.path}:${match.line_number}`}
+                  >
+                    <span className="text-ink-500">
+                      {match.path}:{match.line_number}
+                    </span>{' '}
+                    {match.text.trim()}
+                  </button>
+                ))}
+                <div className="px-1.5 py-0.5 text-[10px] text-ink-300">引擎 {grep.engine}</div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 右：查看 / 编辑 */}
+      <div className="flex min-w-0 flex-1 flex-col gap-2">
+        <div className="card flex items-center gap-2 px-2 py-1.5">
+          <span className="truncate font-mono text-[11px] text-ink-700" title={selected ?? ''}>
+            {selected ?? '未选择文件'}
+          </span>
+          {view && (
+            <span className="shrink-0 text-[10px] text-ink-500">
+              {view.total_lines} 行 · {formatBytes(view.size_bytes)}
+              {readOnly ? ' · 只读（超出单次查看上限）' : ''}
+            </span>
+          )}
+          <div className="ml-auto flex items-center gap-1">
+            {dirty && <span className="text-[10px] text-amber-600">未保存</span>}
+            <button
+              type="button"
+              className="btn btn-primary !py-1"
+              disabled={!view || !dirty || saving || readOnly}
+              onClick={() => void save()}
+            >
+              <Save className={cx('h-3 w-3', saving && 'animate-pulse')} />
+              保存
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div className="flex items-start gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-1.5 text-[11px] text-rose-800">
+            <X className="mt-0.5 h-3 w-3 shrink-0" />
+            <span className="whitespace-pre-wrap break-words">{error}</span>
+          </div>
+        )}
+
+        {createOpen && (
+          <div className="card space-y-1 px-2 py-2">
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] font-medium text-ink-700">新建文件</span>
+              <button
+                type="button"
+                className="btn btn-ghost ml-auto !px-1 !py-0.5"
+                onClick={() => setCreateOpen(false)}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+            <input
+              className="input font-mono text-[11px]"
+              placeholder="相对路径，如 notes/idea.md"
+              value={createPath}
+              onChange={(event) => setCreatePath(event.target.value)}
+            />
+            <textarea
+              className="input h-24 resize-y font-mono text-[11px]"
+              placeholder="初始内容（可留空）"
+              value={createBody}
+              onChange={(event) => setCreateBody(event.target.value)}
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                className="btn btn-primary !py-1"
+                disabled={saving || !createPath.trim()}
+                onClick={() => void create()}
+              >
+                创建
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="card min-h-0 flex-1 overflow-hidden">
+          <textarea
+            className="h-full w-full resize-none border-0 bg-white p-2 font-mono text-[11px] leading-[1.6] text-ink-900 outline-none"
+            spellCheck={false}
+            value={draft}
+            placeholder="从左侧选择一个文件查看/编辑"
+            readOnly={!view || readOnly}
+            onChange={(event) => setDraft(event.target.value)}
+          />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export default FileExplorer

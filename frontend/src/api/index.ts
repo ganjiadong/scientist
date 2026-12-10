@@ -1,0 +1,339 @@
+/** 后端 API 端点（全部同源 + HttpOnly Cookie 鉴权）。 */
+
+import { request } from './client'
+import type {
+  AgentModelBindingsResponse,
+  AgentModelBindingsUpdate,
+  AgentRoleListResponse,
+  ApplyPatchResult,
+  ContainerTemplateView,
+  ExecTaskView,
+  FindResult,
+  GpuLeaseView,
+  GrepResult,
+  HealthResponse,
+  ListResponse,
+  LLMProfilePayload,
+  LLMProfileView,
+  MeResponse,
+  MountRule,
+  PagedResponse,
+  PipelineAgentModelsPatch,
+  PipelineAgentModelsResponse,
+  PipelineCreateRequest,
+  PipelineDetailResponse,
+  PipelineListResponse,
+  PipelineView,
+  ProjectDetailResponse,
+  ProjectView,
+  ProposalView,
+  RollbackResult,
+  SessionCreateRequest,
+  SessionDetailResponse,
+  SessionStopResponse,
+  SessionView,
+  TaskKillResult,
+  TaskLogsResponse,
+  TaskSnapshot,
+  TimelineEventView,
+  TokenResponse,
+  ViewFileResult,
+} from './types'
+
+// ---------------------------------------------------------------------------
+// 系统 / 认证
+// ---------------------------------------------------------------------------
+export const fetchHealth = () => request<HealthResponse>('/api/v1/health')
+
+export const fetchGpuLeases = () => request<GpuLeaseView>('/api/v1/gpu-leases')
+
+export const fetchMe = () => request<MeResponse>('/api/v1/auth/me')
+
+export const login = (password: string) =>
+  request<TokenResponse>('/api/v1/auth/login', { method: 'POST', json: { password } })
+
+export const logout = () => request<{ detail: string }>('/api/v1/auth/logout', { method: 'POST' })
+
+// ---------------------------------------------------------------------------
+// 项目 / 方案 / 时间线
+// ---------------------------------------------------------------------------
+export interface ProjectCreatePayload {
+  name: string
+  description?: string
+  default_template?: string | null
+  default_llm_profile?: string | null
+}
+
+export const listProjects = (limit = 200) =>
+  request<PagedResponse<ProjectView>>('/api/v1/projects', { query: { limit } })
+
+export const createProject = (payload: ProjectCreatePayload) =>
+  request<ProjectDetailResponse>('/api/v1/projects', { method: 'POST', json: payload })
+
+export const getProject = (projectId: string) =>
+  request<ProjectDetailResponse>(`/api/v1/projects/${projectId}`)
+
+export const listProposals = (projectId: string, limit = 200) =>
+  request<PagedResponse<ProposalView>>(`/api/v1/projects/${projectId}/proposals`, {
+    query: { limit },
+  })
+
+export const createProposal = (
+  projectId: string,
+  payload: { title: string; doc_path?: string; status?: string },
+) =>
+  request<ProposalView>(`/api/v1/projects/${projectId}/proposals`, {
+    method: 'POST',
+    json: payload,
+  })
+
+export const updateProposal = (
+  projectId: string,
+  proposalId: string,
+  payload: { title?: string; doc_path?: string; status?: string },
+) =>
+  request<ProposalView>(`/api/v1/projects/${projectId}/proposals/${proposalId}`, {
+    method: 'PATCH',
+    json: payload,
+  })
+
+export const listTimeline = (
+  projectId: string,
+  params: { sessionId?: string | null; limit?: number; offset?: number } = {},
+) =>
+  request<PagedResponse<TimelineEventView>>(`/api/v1/projects/${projectId}/timeline`, {
+    query: { session_id: params.sessionId ?? undefined, limit: params.limit ?? 100, offset: params.offset ?? 0 },
+  })
+
+// ---------------------------------------------------------------------------
+// 实验会话
+// ---------------------------------------------------------------------------
+export const listSessions = (projectId: string, limit = 50) =>
+  request<PagedResponse<SessionView>>(`/api/v1/projects/${projectId}/sessions`, {
+    query: { limit },
+  })
+
+export const getSession = (sessionId: string) =>
+  request<SessionDetailResponse>(`/api/v1/sessions/${sessionId}`)
+
+export const createSession = (projectId: string, payload: SessionCreateRequest) =>
+  request<SessionDetailResponse>(`/api/v1/projects/${projectId}/sessions`, {
+    method: 'POST',
+    json: payload,
+  })
+
+export const stopSession = (
+  sessionId: string,
+  payload: { timeout_sec?: number; remove_container?: boolean; keep_workspace?: boolean } = {},
+) =>
+  request<SessionStopResponse>(`/api/v1/sessions/${sessionId}/stop`, {
+    method: 'POST',
+    json: { timeout_sec: 10, remove_container: false, keep_workspace: true, ...payload },
+  })
+
+export const deleteSession = (sessionId: string) =>
+  request<SessionStopResponse>(`/api/v1/sessions/${sessionId}`, { method: 'DELETE' })
+
+export const listSessionTasks = (sessionId: string, limit = 50, offset = 0) =>
+  request<PagedResponse<ExecTaskView>>(`/api/v1/sessions/${sessionId}/tasks`, {
+    query: { limit, offset },
+  })
+
+// ---------------------------------------------------------------------------
+// 命令执行与任务
+// ---------------------------------------------------------------------------
+export interface ExecPayload {
+  cmd: string
+  cwd?: string
+  wait_ms?: number
+  timeout_sec?: number
+  env_override?: Record<string, string>
+  shell_prefix?: string
+}
+
+export const execCommand = (sessionId: string, payload: ExecPayload) =>
+  request<TaskSnapshot>(`/api/v1/sessions/${sessionId}/exec`, { method: 'POST', json: payload })
+
+export const killTask = (taskId: string, graceSec = 5) =>
+  request<TaskKillResult>(`/api/v1/tasks/${taskId}/kill`, {
+    method: 'POST',
+    query: { grace_sec: graceSec },
+  })
+
+export const fetchTaskLogs = (taskId: string, offset = 0, limit = 1024 * 1024) =>
+  request<TaskLogsResponse>(`/api/v1/tasks/${taskId}/logs`, { query: { offset, limit } })
+
+/** 任务日志 WebSocket 的同源 URL（绝不携带 token，全靠 HttpOnly Cookie）。 */
+export function taskLogsSocketUrl(taskId: string, fromOffset: number | null, tailBytes = 204800): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  const params = new URLSearchParams()
+  if (fromOffset === null) {
+    params.set('tail_bytes', String(tailBytes))
+  } else {
+    params.set('offset', String(fromOffset))
+  }
+  return `${protocol}://${window.location.host}/api/v1/tasks/${taskId}/logs/ws?${params.toString()}`
+}
+
+// ---------------------------------------------------------------------------
+// 文件工具：容器实验区
+// ---------------------------------------------------------------------------
+export const containerViewFile = (
+  sessionId: string,
+  relPath: string,
+  startLine = 1,
+  endLine = 2000,
+) =>
+  request<ViewFileResult>(`/api/v1/sessions/${sessionId}/files/view`, {
+    method: 'POST',
+    json: { rel_path: relPath, start_line: startLine, end_line: endLine },
+  })
+
+export interface PatchPayload {
+  rel_path: string
+  search_block: string
+  replace_block: string
+  create_if_missing: boolean
+}
+
+export const containerPatchFile = (sessionId: string, payload: PatchPayload) =>
+  request<ApplyPatchResult>(`/api/v1/sessions/${sessionId}/files/patch`, {
+    method: 'POST',
+    json: payload,
+  })
+
+export const containerFindFiles = (sessionId: string, globPattern = '*', relDir = '.') =>
+  request<FindResult>(`/api/v1/sessions/${sessionId}/files/find`, {
+    method: 'POST',
+    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: 400 },
+  })
+
+export const containerGrep = (sessionId: string, pattern: string, relDir = '.') =>
+  request<GrepResult>(`/api/v1/sessions/${sessionId}/files/grep`, {
+    method: 'POST',
+    json: { pattern, rel_dir: relDir, max_results: 200 },
+  })
+
+export const containerRollback = (sessionId: string, commitSha: string) =>
+  request<RollbackResult>(`/api/v1/sessions/${sessionId}/files/rollback`, {
+    method: 'POST',
+    json: { commit_sha: commitSha, remove_untracked: true },
+  })
+
+// ---------------------------------------------------------------------------
+// 文件工具：宿主机调研区（免容器、禁用 Shell）
+// ---------------------------------------------------------------------------
+export const hostViewFile = (projectId: string, relPath: string, startLine = 1, endLine = 2000) =>
+  request<ViewFileResult>(`/api/v1/projects/${projectId}/research/files/view`, {
+    method: 'POST',
+    json: { rel_path: relPath, start_line: startLine, end_line: endLine },
+  })
+
+export const hostPatchFile = (projectId: string, payload: PatchPayload) =>
+  request<ApplyPatchResult>(`/api/v1/projects/${projectId}/research/files/patch`, {
+    method: 'POST',
+    json: payload,
+  })
+
+export const hostFindFiles = (projectId: string, globPattern = '*', relDir = '.') =>
+  request<FindResult>(`/api/v1/projects/${projectId}/research/files/find`, {
+    method: 'POST',
+    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: 400 },
+  })
+
+export const hostGrep = (projectId: string, pattern: string, relDir = '.') =>
+  request<GrepResult>(`/api/v1/projects/${projectId}/research/files/grep`, {
+    method: 'POST',
+    json: { pattern, rel_dir: relDir, max_results: 200 },
+  })
+
+export const hostRollback = (projectId: string, commitSha: string) =>
+  request<RollbackResult>(`/api/v1/projects/${projectId}/research/files/rollback`, {
+    method: 'POST',
+    json: { commit_sha: commitSha, remove_untracked: true },
+  })
+
+// ---------------------------------------------------------------------------
+// 配置中心
+// ---------------------------------------------------------------------------
+export const listLlmProfiles = () =>
+  request<ListResponse<LLMProfileView>>('/api/v1/config/llm-profiles')
+
+export const saveLlmProfile = (name: string, payload: LLMProfilePayload) =>
+  request<LLMProfileView>(`/api/v1/config/llm-profiles/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    json: payload,
+  })
+
+export const deleteLlmProfile = (name: string) =>
+  request<{ detail: string }>('/api/v1/config/llm-profiles', {
+    method: 'DELETE',
+    query: { name },
+  })
+
+export type TemplatePayload = {
+  image?: string
+  gpu_ids?: string[]
+  shm_size?: string
+  mem_limit?: string | null
+  timeout_sec?: number
+  shell_prefix?: string
+  default_cwd?: string
+  mounts?: MountRule[]
+  env?: Record<string, string>
+  secret_env?: Record<string, string>
+}
+
+export const listTemplates = () =>
+  request<ListResponse<ContainerTemplateView>>('/api/v1/config/templates')
+
+export const saveTemplate = (name: string, payload: TemplatePayload) =>
+  request<ContainerTemplateView>(`/api/v1/config/templates/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    json: payload,
+  })
+
+export const deleteTemplate = (name: string) =>
+  request<{ detail: string }>('/api/v1/config/templates', {
+    method: 'DELETE',
+    query: { name },
+  })
+
+// ---------------------------------------------------------------------------
+// 阶段4：子 Agent 角色 / 全局模型映射 / 流水线与会话内热切换
+// ---------------------------------------------------------------------------
+export const fetchAgentRoles = () => request<AgentRoleListResponse>('/api/v1/agent/roles')
+
+export const saveAgentModelBindings = (payload: AgentModelBindingsUpdate) =>
+  request<AgentModelBindingsResponse>('/api/v1/config/agent-models', {
+    method: 'PUT',
+    json: payload,
+  })
+
+export const listPipelines = (projectId: string, limit = 50) =>
+  request<PipelineListResponse>(`/api/v1/projects/${projectId}/pipelines`, {
+    query: { limit },
+  })
+
+export const createPipeline = (projectId: string, payload: PipelineCreateRequest) =>
+  request<PipelineDetailResponse>(`/api/v1/projects/${projectId}/pipelines`, {
+    method: 'POST',
+    json: payload,
+  })
+
+export const getPipeline = (runId: string, eventsLimit = 400) =>
+  request<PipelineDetailResponse>(`/api/v1/pipelines/${runId}`, {
+    query: { events_limit: eventsLimit },
+  })
+
+export type PipelineAction = 'start' | 'pause' | 'resume' | 'step' | 'cancel'
+
+export const controlPipeline = (runId: string, action: PipelineAction) =>
+  request<PipelineView>(`/api/v1/pipelines/${runId}/${action}`, { method: 'POST' })
+
+/** 会话内热切换：逐角色 / 按分组 / 一键重置（`reset: true`） */
+export const patchPipelineAgentModels = (runId: string, payload: PipelineAgentModelsPatch) =>
+  request<PipelineAgentModelsResponse>(`/api/v1/pipelines/${runId}/agent-models`, {
+    method: 'PATCH',
+    json: payload,
+  })
