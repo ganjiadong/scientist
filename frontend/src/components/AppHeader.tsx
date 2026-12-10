@@ -2,10 +2,10 @@ import {
   Cpu,
   FlaskConical,
   FolderTree,
-  LogOut,
   Microscope,
   Settings2,
-  ShieldAlert,
+  Shield,
+  ShieldOff,
   Workflow,
 } from 'lucide-react'
 
@@ -23,42 +23,42 @@ const VIEWS: Array<{ key: ViewKey; label: string; icon: typeof FolderTree }> = [
 ]
 
 export interface AppHeaderProps {
-  subject: string
+  clientIp: string
   projects: ProjectView[]
   projectId: string | null
   view: ViewKey
   health: HealthResponse | null
   gpuBusy: number
+  gpuTotal: number
   onSelectProject: (projectId: string) => void
   onSelectView: (view: ViewKey) => void
-  onLogout: () => void
 }
 
 export function AppHeader({
-  subject,
+  clientIp,
   projects,
   projectId,
   view,
   health,
   gpuBusy,
+  gpuTotal,
   onSelectProject,
   onSelectView,
-  onLogout,
 }: AppHeaderProps) {
-  const walOk = Boolean(health?.sqlite_wal_enabled)
+  const ipEnabled = Boolean(health?.ip_whitelist_enabled)
 
   return (
-    <header className="flex shrink-0 flex-wrap items-center gap-3 border-b border-line bg-white px-3 py-2">
+    <header className="flex shrink-0 flex-wrap items-center gap-3 border-b border-line bg-panel px-3 py-2">
       <div className="flex items-center gap-2">
-        <span className="flex h-6 w-6 items-center justify-center rounded bg-ink-900 text-[11px] font-bold text-white">
+        <span className="flex h-6 w-6 items-center justify-center rounded bg-sky-500 font-mono text-[11px] font-bold text-slate-950">
           S2
         </span>
         <span className="text-sm font-semibold tracking-tight text-ink-900">ScientistTwo</span>
-        <span className="hidden text-[11px] text-ink-500 md:inline">科研自动实验控制台</span>
+        <span className="hidden text-[11px] text-ink-500 xl:inline">自动化科研控制台</span>
       </div>
 
-      <div className="ml-2 flex items-center gap-1.5">
-        <span className="text-[11px] text-ink-500">当前项目</span>
+      <div className="ml-1 flex items-center gap-1.5">
+        <span className="text-[11px] text-ink-500">项目</span>
         <select
           className="input !w-48 !py-1"
           value={projectId ?? ''}
@@ -73,7 +73,7 @@ export function AppHeader({
         </select>
       </div>
 
-      <nav className="flex items-center gap-0.5 rounded-lg bg-canvas p-0.5">
+      <nav className="flex items-center gap-0.5 rounded-lg border border-line bg-canvas p-0.5">
         {VIEWS.map((item) => {
           const Icon = item.icon
           return (
@@ -91,27 +91,37 @@ export function AppHeader({
       </nav>
 
       <div className="ml-auto flex items-center gap-2 text-[11px]">
-        <span
+        <button
+          type="button"
+          onClick={() => onSelectView('config')}
           className={cx(
-            'chip',
-            walOk
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-              : 'border-amber-200 bg-amber-50 text-amber-700',
+            'flex items-center gap-1.5 rounded border px-2 py-1 font-mono transition hover:opacity-90',
+            ipEnabled
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+              : 'border-line bg-surface text-ink-500',
           )}
-          title={`journal_mode=${health?.journal_mode ?? 'n/a'}`}
+          title="点击前往配置中心管理动态 IP 白名单"
         >
-          {walOk ? <Cpu className="h-3 w-3" /> : <ShieldAlert className="h-3 w-3" />}
-          WAL {walOk ? '正常' : health ? '降级' : '未知'}
-        </span>
-        <span className="chip border-line bg-canvas text-ink-700" title="活跃 GPU 占卡数">
-          <Cpu className="h-3 w-3" />
-          GPU 占卡 {gpuBusy}
-        </span>
-        <span className="hidden text-ink-500 lg:inline">{subject}</span>
-        <button type="button" className="btn !py-1" onClick={onLogout}>
-          <LogOut className="h-3 w-3" />
-          退出登录
+          {ipEnabled ? <Shield className="h-3 w-3" /> : <ShieldOff className="h-3 w-3" />}
+          <span>IP 白名单 {ipEnabled ? `ON (${health?.allowed_cidrs_count ?? 0})` : 'OFF'}</span>
         </button>
+
+        <span
+          className="flex items-center gap-1.5 rounded border border-line bg-surface px-2 py-1 font-mono text-ink-700 tabular-nums"
+          title="活跃 GPU 占卡数 / 总 GPU 数"
+        >
+          <Cpu className="h-3 w-3 text-sky-400" />
+          GPU {gpuBusy}/{gpuTotal}
+        </span>
+
+        {clientIp && (
+          <span
+            className="hidden font-mono text-[11px] text-ink-500 lg:inline"
+            title="当前访问来源 IP"
+          >
+            {clientIp}
+          </span>
+        )}
       </div>
     </header>
   )

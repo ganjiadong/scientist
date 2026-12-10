@@ -22,7 +22,7 @@ export function Modal({
 }) {
   if (!open) return null
   return (
-    <div className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-ink-900/30 p-6 backdrop-blur-sm">
+    <div className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/65 p-6 backdrop-blur-sm">
       <div className={cx('card w-full', width)}>
         <div className="flex items-start justify-between border-b border-line px-4 py-3">
           <div>
@@ -61,7 +61,7 @@ export function Drawer({
 }) {
   if (!open) return null
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-ink-900/20">
+    <div className="fixed inset-0 z-40 flex justify-end bg-black/65 backdrop-blur-sm">
       <div className="flex h-full w-full max-w-3xl flex-col border-l border-line bg-panel shadow-2xl">
         <div className="flex items-start justify-between border-b border-line px-4 py-3">
           <div>

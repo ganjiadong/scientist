@@ -28,16 +28,16 @@ export function ResearchWorkspacePage({ projectId, toast }: ResearchWorkspacePag
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2 p-3">
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
-        <Microscope className="h-4 w-4 text-amber-700" />
-        <span className="text-xs font-semibold text-amber-900">
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+        <Microscope className="h-4 w-4 text-amber-300" />
+        <span className="text-xs font-semibold text-amber-200">
           宿主机受控调研区（免容器、禁用 Shell）
         </span>
-        <span className="text-[11px] text-amber-800/80">
-          根目录锁死在 <code className="font-mono">research/</code>；仅开放 view / find / grep /
-          apply_patch / rollback，任意命令执行恒返回 403。
+        <span className="text-[11px] text-amber-200/75">
+          根目录锁死在 <code className="font-mono text-amber-100">research/</code>；仅开放 view / find / grep /
+          apply_patch / rollback，命令执行已被策略禁止。
         </span>
-        <span className="ml-auto inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] text-emerald-700">
+        <span className="ml-auto inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
           <ShieldCheck className="h-3 w-3" />
           路径穿越与软链逃逸均被拦截
         </span>

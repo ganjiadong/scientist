@@ -1,47 +1,66 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
+  Activity,
   AlertTriangle,
   Bot,
   Boxes,
+  CheckCircle2,
+  Cpu,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Save,
   Settings2,
+  Shield,
+  ShieldOff,
+  Sliders,
   Trash2,
+  XCircle,
 } from 'lucide-react'
 
 import {
   deleteLlmProfile,
   deleteTemplate,
   fetchAgentRoles,
+  fetchGpuLeases,
+  fetchSecurityPolicy,
   listLlmProfiles,
   listTemplates,
-  saveLlmProfile,
   saveAgentModelBindings,
+  saveLlmProfile,
   saveTemplate,
+  testLlmProfile,
+  updateSecurityPolicy,
 } from '../api'
 import { ApiError, errorText } from '../api/client'
 import type {
   AgentGroupKey,
   AgentRoleListResponse,
+  AgentRoleParamConfig,
   ContainerTemplateView,
+  GpuLeaseView,
   LLMProfileView,
+  LlmTestResponse,
   MountLayer,
   MountMode,
   MountRule,
   MountViolationDetail,
+  SecurityPolicyView,
 } from '../api/types'
 import EnvEditor from '../components/EnvEditor'
 import type { ToastApi } from '../components/Toast'
-import { cx } from '../lib/format'
+import { cx, formatTime } from '../lib/format'
 
 export interface ConfigCenterPageProps {
   toast: ToastApi
   onConfigChanged: () => void
 }
 
-type Tab = 'llm' | 'templates' | 'agents'
+type Tab = 'llm' | 'templates' | 'agents' | 'security'
 
 interface LlmDraft {
   name: string
@@ -71,12 +90,12 @@ interface TemplateDraft {
 const EMPTY_LLM: LlmDraft = {
   name: '',
   provider: 'openai',
-  base_url: '',
+  base_url: 'https://mobius.sea-group.org/v1',
   api_key: '',
   model: '',
   http_proxy: '',
-  timeout_sec: 600,
-  extraParamsText: '{}',
+  timeout_sec: 120,
+  extraParamsText: '{"temperature": 0.2}',
 }
 
 const EMPTY_TEMPLATE: TemplateDraft = {
@@ -122,15 +141,11 @@ function templateToDraft(template: ContainerTemplateView): TemplateDraft {
   }
 }
 
-/**
- * 全局配置中心：LLM Profile 与容器模板。
- * 单条保存走 `PUT /api/v1/config/{llm-profiles,templates}/{name}`，
- * 因此不会像「整体替换」那样误删其他条目；`***REDACTED***` 占位符回传时后端保留原密文。
- */
 export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPageProps) {
   const [tab, setTab] = useState<Tab>('llm')
   const [profiles, setProfiles] = useState<LLMProfileView[]>([])
   const [templates, setTemplates] = useState<ContainerTemplateView[]>([])
+  const [gpuLeases, setGpuLeases] = useState<GpuLeaseView | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -138,6 +153,10 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
 
   const [llmDraft, setLlmDraft] = useState<LlmDraft>(EMPTY_LLM)
   const [llmIsNew, setLlmIsNew] = useState(true)
+  const [showKey, setShowKey] = useState(false)
+  const [testingLlm, setTestingLlm] = useState(false)
+  const [testResult, setTestResult] = useState<LlmTestResponse | null>(null)
+
   const [templateDraft, setTemplateDraft] = useState<TemplateDraft>(EMPTY_TEMPLATE)
   const [templateIsNew, setTemplateIsNew] = useState(true)
 
@@ -145,22 +164,33 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
     setLoading(true)
     setError(null)
     try {
-      const [profileResponse, templateResponse] = await Promise.all([
+      const [profileResponse, templateResponse, leaseResponse] = await Promise.all([
         listLlmProfiles(),
         listTemplates(),
+        fetchGpuLeases(),
       ])
       setProfiles(profileResponse.items)
       setTemplates(templateResponse.items)
+      setGpuLeases(leaseResponse)
+      if (profileResponse.items.length > 0 && llmIsNew && !llmDraft.name) {
+        setLlmDraft(llmToDraft(profileResponse.items[0]))
+        setLlmIsNew(false)
+      }
+      if (templateResponse.items.length > 0 && templateIsNew && !templateDraft.name) {
+        setTemplateDraft(templateToDraft(templateResponse.items[0]))
+        setTemplateIsNew(false)
+      }
     } catch (caught) {
       setError(errorText(caught))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [llmDraft.name, llmIsNew, templateDraft.name, templateIsNew])
 
   useEffect(() => {
     void load()
-  }, [load])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // ------------------------------------------------------------- LLM Profile
   const saveLlm = async () => {
@@ -181,7 +211,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
     setSaving(true)
     setError(null)
     try {
-      await saveLlmProfile(name, {
+      const saved = await saveLlmProfile(name, {
         provider: llmDraft.provider,
         base_url: llmDraft.base_url,
         api_key: llmDraft.api_key,
@@ -191,6 +221,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
         extra_params: extraParams,
       })
       toast.push(`已保存 LLM Profile：${name}`, 'success')
+      setLlmDraft(llmToDraft(saved))
       setLlmIsNew(false)
       await load()
       onConfigChanged()
@@ -199,6 +230,28 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       toast.push(errorText(caught), 'error')
     } finally {
       setSaving(false)
+    }
+  }
+
+  const runLlmTest = async () => {
+    setTestingLlm(true)
+    setTestResult(null)
+    try {
+      const res = await testLlmProfile({
+        name: llmIsNew ? undefined : llmDraft.name.trim(),
+        provider: llmDraft.provider,
+        base_url: llmDraft.base_url,
+        api_key: llmDraft.api_key,
+        model: llmDraft.model,
+        http_proxy: llmDraft.http_proxy,
+        timeout_sec: llmDraft.timeout_sec,
+      })
+      setTestResult(res)
+      toast.push(res.message, res.ok ? 'success' : 'error')
+    } catch (caught) {
+      toast.push(errorText(caught), 'error')
+    } finally {
+      setTestingLlm(false)
     }
   }
 
@@ -211,6 +264,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       toast.push(`已删除 LLM Profile：${name}`, 'success')
       setLlmDraft(EMPTY_LLM)
       setLlmIsNew(true)
+      setTestResult(null)
       await load()
       onConfigChanged()
     } catch (caught) {
@@ -251,7 +305,6 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       await load()
       onConfigChanged()
     } catch (caught) {
-      // 挂载白名单越界：后端返回 422 + detail.violations，这里要显式列出来
       if (caught instanceof ApiError && caught.status === 422 && caught.detailObject) {
         const detail = caught.detailObject as unknown as MountViolationDetail
         if (Array.isArray(detail.violations)) {
@@ -293,502 +346,585 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
   }
 
   return (
-    <div className="flex h-full min-h-0">
-      <div className="flex min-h-0 flex-1 flex-col p-3">
-        <div className="mb-2 flex items-center gap-2">
-          <Settings2 className="h-4 w-4 text-ink-500" />
-          <h1 className="text-sm font-semibold text-ink-900">全局配置中心</h1>
-          <div className="ml-2 flex items-center gap-0.5 rounded-lg bg-canvas p-0.5">
-            <button
-              type="button"
-              className={cx('tab', tab === 'llm' && 'tab-active')}
-              onClick={() => setTab('llm')}
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-              LLM Profiles
-            </button>
-            <button
-              type="button"
-              className={cx('tab', tab === 'templates' && 'tab-active')}
-              onClick={() => setTab('templates')}
-            >
-              <Boxes className="h-3.5 w-3.5" />
-              容器模板
-            </button>
-            <button
-              type="button"
-              className={cx('tab', tab === 'agents' && 'tab-active')}
-              onClick={() => setTab('agents')}
-            >
-              <Bot className="h-3.5 w-3.5" />
-              Agent 模型默认映射
-            </button>
-          </div>
-          <span className="text-[11px] text-ink-500">
-            单条保存（PUT .../{'{name}'}）；`***REDACTED***` 占位符回传不会覆盖原密文
-          </span>
-          <button type="button" className="btn ml-auto !py-1" onClick={() => void load()} disabled={loading}>
-            {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-            重新加载
+    <div className="flex h-full min-h-0 flex-col p-3">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <Settings2 className="h-4 w-4 text-sky-400" />
+        <h1 className="text-sm font-semibold text-ink-900">配置中心与访问控制</h1>
+        <div className="ml-2 flex items-center gap-0.5 rounded-lg border border-line bg-canvas p-0.5">
+          <button
+            type="button"
+            className={cx('tab', tab === 'llm' && 'tab-active')}
+            onClick={() => setTab('llm')}
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            LLM 端点配置
+          </button>
+          <button
+            type="button"
+            className={cx('tab', tab === 'templates' && 'tab-active')}
+            onClick={() => setTab('templates')}
+          >
+            <Boxes className="h-3.5 w-3.5" />
+            容器模板与 GPU
+          </button>
+          <button
+            type="button"
+            className={cx('tab', tab === 'agents' && 'tab-active')}
+            onClick={() => setTab('agents')}
+          >
+            <Bot className="h-3.5 w-3.5" />
+            Agent 模型与 Prompt
+          </button>
+          <button
+            type="button"
+            className={cx('tab', tab === 'security' && 'tab-active')}
+            onClick={() => setTab('security')}
+          >
+            <Shield className="h-3.5 w-3.5" />
+            访问控制（IP 白名单）
           </button>
         </div>
 
-        {error && (
-          <div className="mb-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-800">
-            {error}
-          </div>
-        )}
+        <button
+          type="button"
+          className="btn ml-auto !py-1"
+          onClick={() => void load()}
+          disabled={loading}
+        >
+          {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+          刷新
+        </button>
+      </div>
 
-        {violations && (
-          <div className="mb-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
-            <div className="mb-1 flex items-center gap-1 font-semibold">
-              <AlertTriangle className="h-3.5 w-3.5" />
-              挂载宿主机路径不在 mount_whitelist 允许范围内（后端 422）
-            </div>
-            <ul className="space-y-0.5">
-              {violations.violations.map((violation) => (
-                <li key={`${violation.template}-${violation.container_path}-${violation.host_path}`}>
-                  <code className="font-mono">{violation.host_path}</code> →{' '}
-                  <code className="font-mono">{violation.container_path}</code> · {violation.reason}
-                </li>
+      {error && (
+        <div className="mb-2 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[11px] text-rose-300">
+          {error}
+        </div>
+      )}
+
+      {violations && (
+        <div className="mb-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+          <div className="mb-1 flex items-center gap-1 font-semibold">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            挂载宿主机路径不在允许范围内（后端 422）
+          </div>
+          <ul className="space-y-0.5">
+            {violations.violations.map((violation) => (
+              <li key={`${violation.template}-${violation.container_path}-${violation.host_path}`}>
+                <code className="font-mono">{violation.host_path}</code> →{' '}
+                <code className="font-mono">{violation.container_path}</code> · {violation.reason}
+              </li>
+            ))}
+          </ul>
+          {violations.allowed_roots?.length > 0 && (
+            <div className="mt-1 text-amber-300/80">
+              允许根目录：
+              {violations.allowed_roots.map((root) => (
+                <code key={root} className="ml-1 font-mono">
+                  {root}
+                </code>
               ))}
-            </ul>
-            {violations.allowed_roots?.length > 0 && (
-              <div className="mt-1 text-amber-800/80">
-                允许的宿主机根目录：
-                {violations.allowed_roots.map((root) => (
-                  <code key={root} className="ml-1 font-mono">
-                    {root}
-                  </code>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'agents' ? (
+        <AgentModelTab toast={toast} onConfigChanged={onConfigChanged} />
+      ) : tab === 'security' ? (
+        <SecurityTab toast={toast} onConfigChanged={onConfigChanged} />
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col gap-2">
+          {tab === 'templates' && gpuLeases && (
+            <div className="card flex flex-wrap items-center gap-3 px-3 py-2">
+              <Cpu className="h-3.5 w-3.5 text-sky-400" />
+              <span className="text-xs font-semibold text-ink-900">GPU 硬件卡池</span>
+              <div className="flex flex-wrap gap-2">
+                {gpuLeases.devices.map((d) => (
+                  <span
+                    key={d.id}
+                    className={cx(
+                      'rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums',
+                      d.busy
+                        ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300',
+                    )}
+                  >
+                    GPU {d.id}: {d.busy ? `占用 (${d.owner_session_id?.slice(0, 8)})` : '空闲'}
+                  </span>
                 ))}
               </div>
-            )}
-          </div>
-        )}
+            </div>
+          )}
 
-        {tab === 'agents' ? (
-          <AgentModelTab toast={toast} onConfigChanged={onConfigChanged} />
-        ) : (
-        <div className="flex min-h-0 flex-1 gap-2">
-          {/* 列表 */}
-          <div className="flex w-56 shrink-0 flex-col gap-2">
-            <button
-              type="button"
-              className="btn w-full justify-center !py-1"
-              onClick={() => {
-                if (tab === 'llm') {
-                  setLlmDraft(EMPTY_LLM)
-                  setLlmIsNew(true)
-                } else {
-                  setTemplateDraft(EMPTY_TEMPLATE)
-                  setTemplateIsNew(true)
-                }
-              }}
-            >
-              <Plus className="h-3 w-3" />
-              新建{tab === 'llm' ? ' Profile' : '模板'}
-            </button>
-            <div className="card min-h-0 flex-1 overflow-auto p-1">
-              {tab === 'llm'
-                ? profiles.map((profile) => (
-                    <button
-                      key={profile.name}
-                      type="button"
-                      onClick={() => {
-                        setLlmDraft(llmToDraft(profile))
-                        setLlmIsNew(false)
-                      }}
-                      className={cx(
-                        'block w-full truncate rounded px-2 py-1.5 text-left text-[11px]',
-                        llmDraft.name === profile.name && !llmIsNew
-                          ? 'bg-ink-900 text-white'
-                          : 'hover:bg-canvas',
-                      )}
-                    >
-                      <div className="truncate font-medium">{profile.name}</div>
-                      <div
+          <div className="flex min-h-0 flex-1 gap-2">
+            {/* 左侧列表 */}
+            <div className="flex w-60 shrink-0 flex-col gap-2">
+              <button
+                type="button"
+                className="btn w-full justify-center !py-1.5"
+                onClick={() => {
+                  if (tab === 'llm') {
+                    setLlmDraft(EMPTY_LLM)
+                    setLlmIsNew(true)
+                    setTestResult(null)
+                  } else {
+                    setTemplateDraft(EMPTY_TEMPLATE)
+                    setTemplateIsNew(true)
+                  }
+                }}
+              >
+                <Plus className="h-3 w-3" />
+                新建{tab === 'llm' ? '端点 Profile' : '容器模板'}
+              </button>
+              <div className="card min-h-0 flex-1 space-y-0.5 overflow-auto p-1.5">
+                {tab === 'llm'
+                  ? profiles.map((profile) => (
+                      <button
+                        key={profile.name}
+                        type="button"
+                        onClick={() => {
+                          setLlmDraft(llmToDraft(profile))
+                          setLlmIsNew(false)
+                          setTestResult(null)
+                        }}
                         className={cx(
-                          'truncate text-[10px]',
+                          'block w-full rounded px-2.5 py-2 text-left text-[11px] transition',
                           llmDraft.name === profile.name && !llmIsNew
-                            ? 'text-white/60'
-                            : 'text-ink-500',
+                            ? 'bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/35'
+                            : 'text-ink-700 hover:bg-surface',
                         )}
                       >
-                        {profile.model || profile.provider}
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate font-mono font-semibold">{profile.name}</span>
+                          <span
+                            className={cx(
+                              'h-1.5 w-1.5 shrink-0 rounded-full',
+                              profile.has_api_key ? 'bg-emerald-400' : 'bg-amber-400',
+                            )}
+                            title={profile.has_api_key ? '已配置 API Key（真实调用）' : '未配置 Key（回退演练）'}
+                          />
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
+                          {profile.model || profile.provider}
+                        </div>
+                      </button>
+                    ))
+                  : templates.map((template) => (
+                      <button
+                        key={template.name}
+                        type="button"
+                        onClick={() => {
+                          setTemplateDraft(templateToDraft(template))
+                          setTemplateIsNew(false)
+                        }}
+                        className={cx(
+                          'block w-full rounded px-2.5 py-2 text-left text-[11px] transition',
+                          templateDraft.name === template.name && !templateIsNew
+                            ? 'bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/35'
+                            : 'text-ink-700 hover:bg-surface',
+                        )}
+                      >
+                        <div className="truncate font-mono font-semibold">{template.name}</div>
+                        <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
+                          {template.image}
+                        </div>
+                      </button>
+                    ))}
+              </div>
+            </div>
+
+            {/* 右侧编辑器 */}
+            <div className="card min-h-0 flex-1 overflow-auto p-4">
+              {tab === 'llm' ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
+                    <div>
+                      <div className="text-xs font-semibold text-ink-900">
+                        {llmIsNew ? '新建 LLM 端点 Profile' : `编辑端点：${llmDraft.name}`}
                       </div>
-                    </button>
-                  ))
-                : templates.map((template) => (
-                    <button
-                      key={template.name}
-                      type="button"
-                      onClick={() => {
-                        setTemplateDraft(templateToDraft(template))
-                        setTemplateIsNew(false)
-                      }}
+                      <div className="text-[11px] text-ink-500">
+                        未配置 API Key 时自动使用演练模式；填入有效 Key 并保存后即可对各 Agent 发起真实模型推理。
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="label">Profile 标识名称</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={llmDraft.name}
+                        readOnly={!llmIsNew}
+                        onChange={(event) => setLlmDraft({ ...llmDraft, name: event.target.value })}
+                        placeholder="qwen4-35b-a3b"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">协议 Provider</label>
+                      <select
+                        className="input font-mono text-[11px]"
+                        value={llmDraft.provider}
+                        onChange={(event) => setLlmDraft({ ...llmDraft, provider: event.target.value })}
+                      >
+                        <option value="openai">openai (OpenAI-compatible /v1)</option>
+                        <option value="anthropic">anthropic</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="label">Base URL</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={llmDraft.base_url}
+                        onChange={(event) => setLlmDraft({ ...llmDraft, base_url: event.target.value })}
+                        placeholder="https://mobius.sea-group.org/v1"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">Model ID</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={llmDraft.model}
+                        onChange={(event) => setLlmDraft({ ...llmDraft, model: event.target.value })}
+                        placeholder="Qwen4-35B-A3B"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">API Key（密文落盘，回传 ***REDACTED*** 时保留原值）</label>
+                      <div className="flex gap-1">
+                        <input
+                          className="input flex-1 font-mono text-[11px]"
+                          type={showKey ? 'text' : 'password'}
+                          value={llmDraft.api_key}
+                          onChange={(event) => setLlmDraft({ ...llmDraft, api_key: event.target.value })}
+                          placeholder="sk-..."
+                        />
+                        <button
+                          type="button"
+                          className="btn !px-2"
+                          onClick={() => setShowKey((v) => !v)}
+                          title={showKey ? '隐藏' : '显示'}
+                        >
+                          {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="label">超时时间 (秒)</label>
+                      <input
+                        className="input font-mono tabular-nums"
+                        type="number"
+                        min={5}
+                        max={1200}
+                        value={llmDraft.timeout_sec}
+                        onChange={(event) =>
+                          setLlmDraft({ ...llmDraft, timeout_sec: Number(event.target.value) || 60 })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="label">extra_params（JSON）</label>
+                    <textarea
+                      className="input h-24 resize-y font-mono text-[11px]"
+                      value={llmDraft.extraParamsText}
+                      onChange={(event) =>
+                        setLlmDraft({ ...llmDraft, extraParamsText: event.target.value })
+                      }
+                    />
+                  </div>
+
+                  {testResult && (
+                    <div
                       className={cx(
-                        'block w-full truncate rounded px-2 py-1.5 text-left text-[11px]',
-                        templateDraft.name === template.name && !templateIsNew
-                          ? 'bg-ink-900 text-white'
-                          : 'hover:bg-canvas',
+                        'flex items-start gap-2 rounded-md border px-3 py-2 text-[11px]',
+                        testResult.ok
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                          : 'border-rose-500/40 bg-rose-500/15 text-rose-200',
                       )}
                     >
-                      <div className="truncate font-medium">{template.name}</div>
-                      <div
-                        className={cx(
-                          'truncate text-[10px]',
-                          templateDraft.name === template.name && !templateIsNew
-                            ? 'text-white/60'
-                            : 'text-ink-500',
-                        )}
-                      >
-                        {template.image}
+                      {testResult.ok ? (
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                      ) : (
+                        <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="font-semibold">{testResult.message}</div>
+                        <div className="font-mono text-[10px] opacity-80">
+                          HTTP {testResult.status_code ?? '—'} · 耗时 {testResult.latency_ms} ms
+                          {testResult.model_echo ? ` · 响应模型 ${testResult.model_echo}` : ''}
+                        </div>
                       </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={saving}
+                      onClick={() => void saveLlm()}
+                    >
+                      {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
+                      保存此端点
                     </button>
-                  ))}
-              {((tab === 'llm' && profiles.length === 0) ||
-                (tab === 'templates' && templates.length === 0)) && (
-                <div className="p-2 text-[11px] text-ink-500">暂无条目</div>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={testingLlm || !llmDraft.base_url.trim() || !llmDraft.model.trim()}
+                      onClick={() => void runLlmTest()}
+                    >
+                      {testingLlm ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Activity className="h-3 w-3 text-sky-400" />
+                      )}
+                      测试端点连通性
+                    </button>
+                    {!llmIsNew && (
+                      <button
+                        type="button"
+                        className="btn btn-danger ml-auto"
+                        disabled={saving}
+                        onClick={() => void removeLlm()}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        删除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="label">模板名称</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={templateDraft.name}
+                        readOnly={!templateIsNew}
+                        onChange={(event) =>
+                          setTemplateDraft({ ...templateDraft, name: event.target.value })
+                        }
+                        placeholder="pytorch-cu121"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="label">容器镜像</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={templateDraft.image}
+                        onChange={(event) =>
+                          setTemplateDraft({ ...templateDraft, image: event.target.value })
+                        }
+                        placeholder="pytorch/pytorch:2.3.0-cuda12.1-cudnn8-devel"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">gpu_ids（逗号分隔）</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={templateDraft.gpu_ids}
+                        onChange={(event) =>
+                          setTemplateDraft({ ...templateDraft, gpu_ids: event.target.value })
+                        }
+                        placeholder="0,1"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">shm_size</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={templateDraft.shm_size}
+                        onChange={(event) =>
+                          setTemplateDraft({ ...templateDraft, shm_size: event.target.value })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="label">mem_limit（空=不限制）</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={templateDraft.mem_limit}
+                        onChange={(event) =>
+                          setTemplateDraft({ ...templateDraft, mem_limit: event.target.value })
+                        }
+                        placeholder="64g"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">timeout_sec</label>
+                      <input
+                        className="input font-mono"
+                        type="number"
+                        min={1}
+                        value={templateDraft.timeout_sec}
+                        onChange={(event) =>
+                          setTemplateDraft({
+                            ...templateDraft,
+                            timeout_sec: Number(event.target.value) || 1,
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="label">default_cwd</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={templateDraft.default_cwd}
+                        onChange={(event) =>
+                          setTemplateDraft({ ...templateDraft, default_cwd: event.target.value })
+                        }
+                      />
+                    </div>
+                    <div className="col-span-3">
+                      <label className="label">shell_prefix（环境激活前缀）</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={templateDraft.shell_prefix}
+                        onChange={(event) =>
+                          setTemplateDraft({ ...templateDraft, shell_prefix: event.target.value })
+                        }
+                        placeholder="source /opt/conda/etc/profile.d/conda.sh && conda activate py310 && "
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="label !mb-0">mounts（三层挂载）</span>
+                      <button
+                        type="button"
+                        className="btn !px-1.5 !py-0.5 text-[11px]"
+                        onClick={() =>
+                          setTemplateDraft((draft) => ({
+                            ...draft,
+                            mounts: [
+                              ...draft.mounts,
+                              {
+                                host_path: '',
+                                container_path: '/datasets',
+                                mode: 'ro' as MountMode,
+                                layer: 'dataset' as MountLayer,
+                              },
+                            ],
+                          }))
+                        }
+                      >
+                        <Plus className="h-3 w-3" />
+                        添加挂载
+                      </button>
+                    </div>
+                    <div className="space-y-1">
+                      {templateDraft.mounts.length === 0 && (
+                        <div className="rounded-md border border-dashed border-line px-2 py-1.5 text-[11px] text-ink-500">
+                          暂无挂载规则
+                        </div>
+                      )}
+                      {templateDraft.mounts.map((mount, index) => (
+                        <div key={`${index}-${mount.container_path}`} className="flex items-center gap-1">
+                          <input
+                            className="input flex-1 font-mono text-[11px]"
+                            placeholder="宿主机路径（/data/...）"
+                            value={mount.host_path}
+                            onChange={(event) => updateMount(index, { host_path: event.target.value })}
+                          />
+                          <input
+                            className="input !w-36 font-mono text-[11px]"
+                            placeholder="/container/path"
+                            value={mount.container_path}
+                            onChange={(event) =>
+                              updateMount(index, { container_path: event.target.value })
+                            }
+                          />
+                          <select
+                            className="input !w-16"
+                            value={mount.mode}
+                            onChange={(event) =>
+                              updateMount(index, { mode: event.target.value as MountMode })
+                            }
+                          >
+                            <option value="ro">ro</option>
+                            <option value="rw">rw</option>
+                          </select>
+                          <select
+                            className="input !w-24"
+                            value={mount.layer}
+                            onChange={(event) =>
+                              updateMount(index, { layer: event.target.value as MountLayer })
+                            }
+                          >
+                            <option value="dataset">dataset</option>
+                            <option value="workspace">workspace</option>
+                            <option value="cache">cache</option>
+                          </select>
+                          <button
+                            type="button"
+                            className="btn btn-ghost !px-1.5 !py-1"
+                            onClick={() =>
+                              setTemplateDraft((draft) => ({
+                                ...draft,
+                                mounts: draft.mounts.filter((_, position) => position !== index),
+                              }))
+                            }
+                            aria-label="删除挂载"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <EnvEditor
+                      label="env（普通环境变量）"
+                      value={templateDraft.env}
+                      onChange={(env) => setTemplateDraft({ ...templateDraft, env })}
+                    />
+                    <EnvEditor
+                      label="secret_env（加密存储、返回脱敏）"
+                      secret
+                      value={templateDraft.secret_env}
+                      onChange={(secret_env) => setTemplateDraft({ ...templateDraft, secret_env })}
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={saving}
+                      onClick={() => void saveTemplateDraft()}
+                    >
+                      {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
+                      保存此模板
+                    </button>
+                    {!templateIsNew && (
+                      <button
+                        type="button"
+                        className="btn btn-danger ml-auto"
+                        disabled={saving}
+                        onClick={() => void removeTemplate()}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        删除
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           </div>
-
-          {/* 编辑器 */}
-          <div className="card min-h-0 flex-1 overflow-auto p-3">
-            {tab === 'llm' ? (
-              <div className="space-y-2">
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="label">名称（URL 路径）</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={llmDraft.name}
-                      readOnly={!llmIsNew}
-                      onChange={(event) => setLlmDraft({ ...llmDraft, name: event.target.value })}
-                      placeholder="default"
-                    />
-                  </div>
-                  <div>
-                    <label className="label">provider</label>
-                    <input
-                      className="input"
-                      value={llmDraft.provider}
-                      onChange={(event) => setLlmDraft({ ...llmDraft, provider: event.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label className="label">base_url</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={llmDraft.base_url}
-                      onChange={(event) => setLlmDraft({ ...llmDraft, base_url: event.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label className="label">model</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={llmDraft.model}
-                      onChange={(event) => setLlmDraft({ ...llmDraft, model: event.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label className="label">api_key（占位符回传即保留原值）</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      type="password"
-                      value={llmDraft.api_key}
-                      onChange={(event) => setLlmDraft({ ...llmDraft, api_key: event.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label className="label">http_proxy</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={llmDraft.http_proxy}
-                      onChange={(event) =>
-                        setLlmDraft({ ...llmDraft, http_proxy: event.target.value })
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="label">timeout_sec</label>
-                    <input
-                      className="input"
-                      type="number"
-                      min={1}
-                      value={llmDraft.timeout_sec}
-                      onChange={(event) =>
-                        setLlmDraft({ ...llmDraft, timeout_sec: Number(event.target.value) || 1 })
-                      }
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="label">extra_params（JSON）</label>
-                  <textarea
-                    className="input h-28 resize-y font-mono text-[11px]"
-                    value={llmDraft.extraParamsText}
-                    onChange={(event) =>
-                      setLlmDraft({ ...llmDraft, extraParamsText: event.target.value })
-                    }
-                  />
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={saving}
-                    onClick={() => void saveLlm()}
-                  >
-                    {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
-                    保存此 Profile
-                  </button>
-                  {!llmIsNew && (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      disabled={saving}
-                      onClick={() => void removeLlm()}
-                    >
-                      <Trash2 className="h-3 w-3" />
-                      删除
-                    </button>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <label className="label">名称（URL 路径）</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={templateDraft.name}
-                      readOnly={!templateIsNew}
-                      onChange={(event) =>
-                        setTemplateDraft({ ...templateDraft, name: event.target.value })
-                      }
-                      placeholder="gpu-py311"
-                    />
-                  </div>
-                  <div className="col-span-2">
-                    <label className="label">image</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={templateDraft.image}
-                      onChange={(event) =>
-                        setTemplateDraft({ ...templateDraft, image: event.target.value })
-                      }
-                      placeholder="pytorch/pytorch:2.3.0-cuda12.1-cudnn8-runtime"
-                    />
-                  </div>
-                  <div>
-                    <label className="label">gpu_ids（逗号分隔）</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={templateDraft.gpu_ids}
-                      onChange={(event) =>
-                        setTemplateDraft({ ...templateDraft, gpu_ids: event.target.value })
-                      }
-                      placeholder="0,1"
-                    />
-                  </div>
-                  <div>
-                    <label className="label">shm_size</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={templateDraft.shm_size}
-                      onChange={(event) =>
-                        setTemplateDraft({ ...templateDraft, shm_size: event.target.value })
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="label">mem_limit（空=不限制）</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={templateDraft.mem_limit}
-                      onChange={(event) =>
-                        setTemplateDraft({ ...templateDraft, mem_limit: event.target.value })
-                      }
-                      placeholder="64g"
-                    />
-                  </div>
-                  <div>
-                    <label className="label">timeout_sec</label>
-                    <input
-                      className="input"
-                      type="number"
-                      min={1}
-                      value={templateDraft.timeout_sec}
-                      onChange={(event) =>
-                        setTemplateDraft({
-                          ...templateDraft,
-                          timeout_sec: Number(event.target.value) || 1,
-                        })
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="label">default_cwd</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={templateDraft.default_cwd}
-                      onChange={(event) =>
-                        setTemplateDraft({ ...templateDraft, default_cwd: event.target.value })
-                      }
-                    />
-                  </div>
-                  <div className="col-span-3">
-                    <label className="label">shell_prefix（环境激活前缀）</label>
-                    <input
-                      className="input font-mono text-[11px]"
-                      value={templateDraft.shell_prefix}
-                      onChange={(event) =>
-                        setTemplateDraft({ ...templateDraft, shell_prefix: event.target.value })
-                      }
-                      placeholder="source /opt/conda/etc/profile.d/conda.sh && conda activate py310 && "
-                    />
-                  </div>
-                </div>
-
-                {/* mounts 表格 */}
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <span className="label !mb-0">mounts（三层挂载）</span>
-                    <button
-                      type="button"
-                      className="btn !px-1.5 !py-0.5 text-[11px]"
-                      onClick={() =>
-                        setTemplateDraft((draft) => ({
-                          ...draft,
-                          mounts: [
-                            ...draft.mounts,
-                            {
-                              host_path: '',
-                              container_path: '/datasets',
-                              mode: 'ro' as MountMode,
-                              layer: 'dataset' as MountLayer,
-                            },
-                          ],
-                        }))
-                      }
-                    >
-                      <Plus className="h-3 w-3" />
-                      添加挂载
-                    </button>
-                  </div>
-                  <div className="space-y-1">
-                    {templateDraft.mounts.length === 0 && (
-                      <div className="rounded-md border border-dashed border-line px-2 py-1.5 text-[11px] text-ink-500">
-                        暂无挂载规则
-                      </div>
-                    )}
-                    {templateDraft.mounts.map((mount, index) => (
-                      <div key={`${index}-${mount.container_path}`} className="flex items-center gap-1">
-                        <input
-                          className="input flex-1 font-mono text-[11px]"
-                          placeholder="宿主机路径（需在 mount_whitelist 内）"
-                          value={mount.host_path}
-                          onChange={(event) => updateMount(index, { host_path: event.target.value })}
-                        />
-                        <input
-                          className="input !w-36 font-mono text-[11px]"
-                          placeholder="/container/path"
-                          value={mount.container_path}
-                          onChange={(event) =>
-                            updateMount(index, { container_path: event.target.value })
-                          }
-                        />
-                        <select
-                          className="input !w-16"
-                          value={mount.mode}
-                          onChange={(event) =>
-                            updateMount(index, { mode: event.target.value as MountMode })
-                          }
-                        >
-                          <option value="ro">ro</option>
-                          <option value="rw">rw</option>
-                        </select>
-                        <select
-                          className="input !w-24"
-                          value={mount.layer}
-                          onChange={(event) =>
-                            updateMount(index, { layer: event.target.value as MountLayer })
-                          }
-                        >
-                          <option value="dataset">dataset</option>
-                          <option value="workspace">workspace</option>
-                          <option value="cache">cache</option>
-                        </select>
-                        <button
-                          type="button"
-                          className="btn btn-ghost !px-1.5 !py-1"
-                          onClick={() =>
-                            setTemplateDraft((draft) => ({
-                              ...draft,
-                              mounts: draft.mounts.filter((_, position) => position !== index),
-                            }))
-                          }
-                          aria-label="删除挂载"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <EnvEditor
-                    label="env（普通环境变量）"
-                    value={templateDraft.env}
-                    onChange={(env) => setTemplateDraft({ ...templateDraft, env })}
-                  />
-                  <EnvEditor
-                    label="secret_env（加密存储、返回脱敏）"
-                    secret
-                    value={templateDraft.secret_env}
-                    onChange={(secret_env) => setTemplateDraft({ ...templateDraft, secret_env })}
-                  />
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={saving}
-                    onClick={() => void saveTemplateDraft()}
-                  >
-                    {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
-                    保存此模板
-                  </button>
-                  {!templateIsNew && (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      disabled={saving}
-                      onClick={() => void removeTemplate()}
-                    >
-                      <Trash2 className="h-3 w-3" />
-                      删除
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
         </div>
-        )}
-      </div>
+      )}
     </div>
   )
 }
 
-
 // ---------------------------------------------------------------------------
-// 阶段4：Agent 模型默认映射（4 个能力分组批量设定 + 23/26 个角色逐条选配）
+// Agent 模型映射与逐角色 Prompt / 超参数微调
 // ---------------------------------------------------------------------------
 const AGENT_GROUPS: Array<{ key: AgentGroupKey; label: string }> = [
   { key: 'ideation', label: '调研与构思组' },
@@ -806,6 +942,8 @@ function AgentModelTab({
 }) {
   const [meta, setMeta] = useState<AgentRoleListResponse | null>(null)
   const [draft, setDraft] = useState<Record<string, string>>({})
+  const [paramDraft, setParamDraft] = useState<Record<string, Partial<AgentRoleParamConfig>>>({})
+  const [expandedRole, setExpandedRole] = useState<string | null>(null)
   const [defaultDraft, setDefaultDraft] = useState('')
   const [groupDraft, setGroupDraft] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(false)
@@ -822,6 +960,7 @@ function AgentModelTab({
         next[role.role_id] = typeof bound === 'string' ? bound : ''
       })
       setDraft(next)
+      setParamDraft(response.role_params ?? {})
       setDefaultDraft(response.default_binding ?? '')
       setGroupDraft({})
     } catch (error) {
@@ -850,7 +989,7 @@ function AgentModelTab({
     })
     const label = AGENT_GROUPS.find((item) => item.key === group)?.label ?? group
     toast.push(
-      `已把「${label}」${roleIds.length} 个角色预填为 ${profile || '（跟随全局兜底）'}，别忘了点「保存映射」`,
+      `已预填「${label}」${roleIds.length} 个角色为 ${profile || '（跟随全局兜底）'}，请点击「保存全部设置」`,
       'info',
     )
   }
@@ -863,8 +1002,28 @@ function AgentModelTab({
         bindings[roleId] = profile || null
       })
       bindings['__default__'] = defaultDraft || null
-      const saved = await saveAgentModelBindings({ bindings, replace: true })
-      toast.push(`已保存全局角色→模型映射（兜底：${saved.default_binding ?? '未设置'}）`, 'success')
+
+      const roleParamsPayload: Record<string, Partial<AgentRoleParamConfig> | null> = {}
+      meta?.items.forEach((role) => {
+        const custom = paramDraft[role.role_id]
+        if (
+          !custom ||
+          ((custom.system_prompt === undefined || custom.system_prompt === role.default_system_prompt) &&
+            (custom.temperature === undefined || custom.temperature === role.default_temperature) &&
+            (custom.max_tokens === undefined || custom.max_tokens === role.default_max_tokens))
+        ) {
+          roleParamsPayload[role.role_id] = null
+        } else {
+          roleParamsPayload[role.role_id] = custom
+        }
+      })
+
+      const saved = await saveAgentModelBindings({
+        bindings,
+        role_params: roleParamsPayload,
+        replace: true,
+      })
+      toast.push(`已保存 26 个 Agent 模型与参数配置（兜底：${saved.default_binding ?? '未设置'}）`, 'success')
       await load()
       onConfigChanged()
     } catch (error) {
@@ -879,14 +1038,11 @@ function AgentModelTab({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      <div className="card p-2">
-        <div className="mb-1 flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-semibold text-ink-900">能力分组一键批量设定</span>
+      <div className="card p-3">
+        <div className="mb-1.5 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-semibold text-ink-900">能力分组批量映射与全局兜底</span>
           <span className="text-[10px] text-ink-500">
-            先选 Profile → 点「应用」预填该组全部角色 → 最后统一「保存映射」
-          </span>
-          <span className="ml-auto text-[10px] text-ink-500">
-            可用 LLM Profile：{profiles.length} 个
+            可按分组一键设定模型，并可对下方每个子 Agent 单独微调 System Prompt / Temperature / Max Tokens
           </span>
         </div>
         <div className="grid grid-cols-4 gap-2">
@@ -895,7 +1051,7 @@ function AgentModelTab({
               <div className="text-[10px] text-ink-500">{group.label}</div>
               <div className="flex gap-1">
                 <select
-                  className="input !py-0.5 font-mono text-[10px]"
+                  className="input !py-1 font-mono text-[10px]"
                   value={groupDraft[group.key] ?? ''}
                   onChange={(event) =>
                     setGroupDraft((previous) => ({
@@ -913,7 +1069,7 @@ function AgentModelTab({
                 </select>
                 <button
                   type="button"
-                  className="btn !px-1.5 !py-0.5 text-[10px]"
+                  className="btn !px-2 !py-1 text-[10px]"
                   onClick={() => applyGroup(group.key)}
                 >
                   应用
@@ -922,14 +1078,14 @@ function AgentModelTab({
             </div>
           ))}
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <span className="text-[10px] text-ink-500">全局兜底默认模型</span>
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <span className="text-[11px] text-ink-500">全局兜底模型</span>
           <select
-            className="input !w-56 !py-0.5 font-mono text-[10px]"
+            className="input !w-56 !py-1 font-mono text-[11px]"
             value={defaultDraft}
             onChange={(event) => setDefaultDraft(event.target.value)}
           >
-            <option value="">（未设置：自动使用首个可用 Profile）</option>
+            <option value="">（未设置：自动使用首个 Profile）</option>
             {profiles.map((name) => (
               <option key={name} value={name}>
                 {name}
@@ -947,68 +1103,371 @@ function AgentModelTab({
             disabled={saving || !meta}
           >
             {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
-            保存映射
+            保存全部设置
           </button>
         </div>
       </div>
 
-      <div className="card min-h-0 flex-1 overflow-auto p-2">
+      <div className="card min-h-0 flex-1 overflow-auto p-2.5">
         {stages.map((stage) => (
-          <details key={stage.stage} open className="mb-1 rounded border border-line">
-            <summary className="cursor-pointer px-2 py-1 text-[11px] font-semibold text-ink-700">
+          <details key={stage.stage} open className="mb-2 rounded border border-line bg-canvas/40">
+            <summary className="cursor-pointer px-2.5 py-1.5 text-[11px] font-semibold text-ink-900">
               {stage.label} · {stage.role_ids.length} 个角色
             </summary>
-            <div className="space-y-0.5 px-1 pb-1">
+            <div className="space-y-1 px-2 pb-2">
               {rolesByStage
                 .filter((role) => role.stage === stage.stage)
-                .map((role) => (
-                  <div
-                    key={role.role_id}
-                    className="flex items-center gap-2 rounded px-2 py-1 hover:bg-canvas"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className="text-[11px] font-medium text-ink-900">
-                          {role.display_name}
-                        </span>
-                        <span className="font-mono text-[9px] text-ink-400">{role.role_id}</span>
-                        <span className="chip border-line bg-canvas !px-1 !py-0 text-[9px]">
-                          {role.group_label}
-                        </span>
-                        <span className="chip border-line bg-canvas !px-1 !py-0 text-[9px]">
-                          {role.workspace_scope}
-                        </span>
-                      </div>
-                      <div className="truncate text-[10px] text-ink-500">{role.description}</div>
-                    </div>
-                    <select
-                      className="input !w-56 !py-0.5 font-mono text-[10px]"
-                      value={draft[role.role_id] ?? ''}
-                      onChange={(event) =>
-                        setDraft((previous) => ({
-                          ...previous,
-                          [role.role_id]: event.target.value,
-                        }))
-                      }
+                .map((role) => {
+                  const custom = paramDraft[role.role_id] ?? {}
+                  const currentPrompt = custom.system_prompt ?? role.default_system_prompt
+                  const currentTemp = custom.temperature ?? role.default_temperature
+                  const currentTokens = custom.max_tokens ?? role.default_max_tokens
+                  const isCustom =
+                    currentPrompt !== role.default_system_prompt ||
+                    currentTemp !== role.default_temperature ||
+                    currentTokens !== role.default_max_tokens
+                  const isOpen = expandedRole === role.role_id
+
+                  return (
+                    <div
+                      key={role.role_id}
+                      className="rounded border border-line/80 bg-panel px-2.5 py-1.5"
                     >
-                      <option value="">（跟随全局兜底）</option>
-                      {profiles.map((name) => (
-                        <option key={name} value={name}>
-                          {name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ))}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] font-semibold text-ink-900">
+                              {role.display_name}
+                            </span>
+                            <span className="font-mono text-[10px] text-ink-300">{role.role_id}</span>
+                            <span className="text-[10px] text-ink-500">· {role.group_label}</span>
+                            {isCustom && (
+                              <span className="chip border-sky-500/35 bg-sky-500/15 text-[9px] text-sky-300">
+                                已微调 Prompt/参数
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate text-[10px] text-ink-500">{role.description}</div>
+                        </div>
+
+                        <button
+                          type="button"
+                          className="btn !px-2 !py-1 text-[10px]"
+                          onClick={() => setExpandedRole(isOpen ? null : role.role_id)}
+                        >
+                          <Sliders className="h-3 w-3 text-sky-400" />
+                          {isOpen ? '收起参数' : '提示词/参数'}
+                        </button>
+
+                        <select
+                          className="input !w-52 !py-1 font-mono text-[10px]"
+                          value={draft[role.role_id] ?? ''}
+                          onChange={(event) =>
+                            setDraft((previous) => ({
+                              ...previous,
+                              [role.role_id]: event.target.value,
+                            }))
+                          }
+                        >
+                          <option value="">（跟随全局兜底）</option>
+                          {profiles.map((name) => (
+                            <option key={name} value={name}>
+                              {name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {isOpen && (
+                        <div className="mt-2 space-y-2 border-t border-line pt-2">
+                          <div>
+                            <div className="mb-1 flex items-center justify-between">
+                              <label className="label !mb-0">System Prompt</label>
+                              <button
+                                type="button"
+                                className="btn btn-ghost !px-1.5 !py-0.5 text-[10px]"
+                                onClick={() =>
+                                  setParamDraft((prev) => ({
+                                    ...prev,
+                                    [role.role_id]: {
+                                      system_prompt: role.default_system_prompt,
+                                      temperature: role.default_temperature,
+                                      max_tokens: role.default_max_tokens,
+                                    },
+                                  }))
+                                }
+                              >
+                                <RotateCcw className="h-2.5 w-2.5" />
+                                恢复默认
+                              </button>
+                            </div>
+                            <textarea
+                              className="input h-20 resize-y font-mono text-[11px]"
+                              value={currentPrompt}
+                              onChange={(event) =>
+                                setParamDraft((prev) => ({
+                                  ...prev,
+                                  [role.role_id]: {
+                                    ...prev[role.role_id],
+                                    system_prompt: event.target.value,
+                                  },
+                                }))
+                              }
+                            />
+                          </div>
+                          <div className="grid grid-cols-2 gap-3">
+                            <div>
+                              <label className="label">Temperature ({currentTemp})</label>
+                              <input
+                                className="w-full accent-sky-400"
+                                type="range"
+                                min={0}
+                                max={1.5}
+                                step={0.05}
+                                value={currentTemp}
+                                onChange={(event) =>
+                                  setParamDraft((prev) => ({
+                                    ...prev,
+                                    [role.role_id]: {
+                                      ...prev[role.role_id],
+                                      temperature: Number(event.target.value),
+                                    },
+                                  }))
+                                }
+                              />
+                            </div>
+                            <div>
+                              <label className="label">Max Tokens</label>
+                              <input
+                                className="input font-mono text-[11px]"
+                                type="number"
+                                min={128}
+                                max={32768}
+                                step={128}
+                                value={currentTokens}
+                                onChange={(event) =>
+                                  setParamDraft((prev) => ({
+                                    ...prev,
+                                    [role.role_id]: {
+                                      ...prev[role.role_id],
+                                      max_tokens: Number(event.target.value) || 2048,
+                                    },
+                                  }))
+                                }
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
             </div>
           </details>
         ))}
-        {!meta && <div className="p-2 text-[11px] text-ink-500">正在加载角色注册表…</div>}
-        {meta && profiles.length === 0 && (
-          <div className="p-2 text-[11px] text-amber-700">
-            还没有 LLM Profile：请先在「LLM Profiles」页签创建 Profile，再回来做角色映射。
+      </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 动态 IP 访问白名单（默认关闭，热配置无需重启）
+// ---------------------------------------------------------------------------
+function SecurityTab({
+  toast,
+  onConfigChanged,
+}: {
+  toast: ToastApi
+  onConfigChanged: () => void
+}) {
+  const [policy, setPolicy] = useState<SecurityPolicyView | null>(null)
+  const [enabled, setEnabled] = useState(false)
+  const [cidrsText, setCidrsText] = useState('')
+  const [trustProxy, setTrustProxy] = useState(false)
+  const [proxiesText, setProxiesText] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const load = useCallback(async () => {
+    try {
+      const view = await fetchSecurityPolicy()
+      setPolicy(view)
+      setEnabled(view.enabled)
+      setCidrsText(view.allowed_cidrs.join('\n'))
+      setTrustProxy(view.trust_proxy_headers)
+      setProxiesText(view.trusted_proxies.join('\n'))
+    } catch (caught) {
+      toast.push(errorText(caught), 'error')
+    }
+  }, [toast])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const addCurrentIp = () => {
+    if (!policy?.client_ip) return
+    const cidr = policy.client_ip.includes(':') ? `${policy.client_ip}/128` : `${policy.client_ip}/32`
+    const lines = cidrsText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (!lines.includes(cidr) && !lines.includes(policy.client_ip)) {
+      setCidrsText([...lines, cidr].join('\n'))
+    }
+  }
+
+  const save = async () => {
+    setSaving(true)
+    try {
+      const updated = await updateSecurityPolicy({
+        enabled,
+        allowed_cidrs: cidrsText
+          .split(/\r?\n|,/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        trust_proxy_headers: trustProxy,
+        trusted_proxies: proxiesText
+          .split(/\r?\n|,/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      })
+      setPolicy(updated)
+      toast.push(
+        updated.enabled
+          ? `IP 白名单已实时开启（${updated.allowed_cidrs.length} 条规则，无需重启服务）`
+          : 'IP 白名单已实时关闭（允许所有来源访问，无需重启服务）',
+        'success',
+      )
+      onConfigChanged()
+    } catch (caught) {
+      toast.push(errorText(caught), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-2">
+      <div className="card flex flex-col gap-3 overflow-auto p-4">
+        <div className="flex items-start justify-between gap-3 border-b border-line pb-3">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold text-ink-900">
+              {enabled ? (
+                <Shield className="h-4 w-4 text-emerald-400" />
+              ) : (
+                <ShieldOff className="h-4 w-4 text-ink-500" />
+              )}
+              动态访问 IP 过滤（默认关闭）
+            </div>
+            <p className="mt-1 text-[11px] text-ink-500">
+              无账号密码门槛。通过界面保存或直接修改服务器文件{' '}
+              <code className="font-mono text-sky-300">{policy?.config_path ?? './data/security.json'}</code>
+              ，策略均立即热生效，无需重启服务。
+            </p>
           </div>
-        )}
+
+          <button
+            type="button"
+            onClick={() => setEnabled((v) => !v)}
+            className={cx(
+              'shrink-0 rounded-md border px-3 py-1.5 text-xs font-semibold transition',
+              enabled
+                ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-300'
+                : 'border-line bg-surface text-ink-500',
+            )}
+          >
+            {enabled ? '已开启拦截' : '已关闭（全部放行）'}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface/60 px-3 py-2 text-[11px]">
+          <span>
+            当前请求来源 IP：
+            <code className="ml-1 font-mono font-semibold text-sky-300">
+              {policy?.client_ip ?? '—'}
+            </code>
+          </span>
+          <button type="button" className="btn !py-1 text-[11px]" onClick={addCurrentIp}>
+            <Plus className="h-3 w-3" />
+            一键加入当前 IP
+          </button>
+        </div>
+
+        <div>
+          <label className="label">允许的 IP / CIDR 列表（每行一条）</label>
+          <textarea
+            className="input h-32 resize-y font-mono text-[11px]"
+            value={cidrsText}
+            onChange={(event) => setCidrsText(event.target.value)}
+            placeholder={'127.0.0.1/32\n192.168.1.0/24\n10.0.0.0/8'}
+          />
+        </div>
+
+        <div className="space-y-2 rounded-md border border-line bg-surface/40 p-2.5">
+          <label className="flex items-center gap-2 text-[11px] text-ink-700">
+            <input
+              type="checkbox"
+              checked={trustProxy}
+              onChange={(event) => setTrustProxy(event.target.checked)}
+            />
+            信任上游反代头（仅当连接来自 trusted_proxies 时解析 X-Forwarded-For）
+          </label>
+          {trustProxy && (
+            <div>
+              <label className="label">trusted_proxies CIDR（每行一条）</label>
+              <textarea
+                className="input h-16 resize-y font-mono text-[11px]"
+                value={proxiesText}
+                onChange={(event) => setProxiesText(event.target.value)}
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 pt-1">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={saving}
+            onClick={() => void save()}
+          >
+            {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
+            应用并热更新策略
+          </button>
+          <button type="button" className="btn" onClick={() => void load()}>
+            <RefreshCw className="h-3 w-3" />
+            从磁盘重读
+          </button>
+        </div>
+      </div>
+
+      <div className="card flex flex-col overflow-hidden p-4">
+        <div className="mb-2 flex items-center justify-between border-b border-line pb-2">
+          <span className="text-xs font-semibold text-ink-900">近期拦截审计记录</span>
+          <span className="font-mono text-[11px] text-ink-500 tabular-nums">
+            {policy?.blocked_recent.length ?? 0} 条
+          </span>
+        </div>
+        <div className="min-h-0 flex-1 space-y-1 overflow-auto">
+          {(!policy || policy.blocked_recent.length === 0) && (
+            <div className="py-8 text-center text-xs text-ink-500">
+              暂无 IP 拦截记录（{enabled ? '白名单已生效运行中' : '当前白名单处于关闭状态'}）
+            </div>
+          )}
+          {policy?.blocked_recent.map((ev, idx) => (
+            <div
+              key={`${ev.timestamp}-${ev.ip}-${idx}`}
+              className="flex items-center gap-2 rounded border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] text-rose-200"
+            >
+              <span className="font-semibold text-rose-300">{ev.ip}</span>
+              <span className="text-ink-500">{ev.method}</span>
+              <span className="truncate text-ink-700">{ev.path}</span>
+              <span className="ml-auto shrink-0 text-[10px] text-ink-500">
+                {formatTime(ev.timestamp)}
+              </span>
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   )

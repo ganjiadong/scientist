@@ -1,4 +1,4 @@
-/** 后端 API 端点（全部同源 + HttpOnly Cookie 鉴权）。 */
+/** 后端 API 端点（全部同源，支持动态 IP 白名单与双通道 WebSocket）。 */
 
 import { request } from './client'
 import type {
@@ -15,6 +15,8 @@ import type {
   ListResponse,
   LLMProfilePayload,
   LLMProfileView,
+  LlmTestRequest,
+  LlmTestResponse,
   MeResponse,
   MountRule,
   PagedResponse,
@@ -22,26 +24,31 @@ import type {
   PipelineAgentModelsResponse,
   PipelineCreateRequest,
   PipelineDetailResponse,
+  PipelineExecutionMode,
   PipelineListResponse,
+  PipelineLogEntry,
   PipelineView,
   ProjectDetailResponse,
   ProjectView,
   ProposalView,
   RollbackResult,
+  SecurityPolicyUpdate,
+  SecurityPolicyView,
   SessionCreateRequest,
   SessionDetailResponse,
   SessionStopResponse,
   SessionView,
+  StepChatRequest,
+  StepChatResponse,
   TaskKillResult,
   TaskLogsResponse,
   TaskSnapshot,
   TimelineEventView,
-  TokenResponse,
   ViewFileResult,
 } from './types'
 
 // ---------------------------------------------------------------------------
-// 系统 / 认证
+// 系统 / 健康 / 访问控制
 // ---------------------------------------------------------------------------
 export const fetchHealth = () => request<HealthResponse>('/api/v1/health')
 
@@ -49,10 +56,13 @@ export const fetchGpuLeases = () => request<GpuLeaseView>('/api/v1/gpu-leases')
 
 export const fetchMe = () => request<MeResponse>('/api/v1/auth/me')
 
-export const login = (password: string) =>
-  request<TokenResponse>('/api/v1/auth/login', { method: 'POST', json: { password } })
+export const fetchSecurityPolicy = () => request<SecurityPolicyView>('/api/v1/config/security')
 
-export const logout = () => request<{ detail: string }>('/api/v1/auth/logout', { method: 'POST' })
+export const updateSecurityPolicy = (payload: SecurityPolicyUpdate) =>
+  request<SecurityPolicyView>('/api/v1/config/security', {
+    method: 'PUT',
+    json: payload,
+  })
 
 // ---------------------------------------------------------------------------
 // 项目 / 方案 / 时间线
@@ -102,11 +112,15 @@ export const listTimeline = (
   params: { sessionId?: string | null; limit?: number; offset?: number } = {},
 ) =>
   request<PagedResponse<TimelineEventView>>(`/api/v1/projects/${projectId}/timeline`, {
-    query: { session_id: params.sessionId ?? undefined, limit: params.limit ?? 100, offset: params.offset ?? 0 },
+    query: {
+      session_id: params.sessionId ?? undefined,
+      limit: params.limit ?? 100,
+      offset: params.offset ?? 0,
+    },
   })
 
 // ---------------------------------------------------------------------------
-// 实验会话
+// 实验会话与容器
 // ---------------------------------------------------------------------------
 export const listSessions = (projectId: string, limit = 50) =>
   request<PagedResponse<SessionView>>(`/api/v1/projects/${projectId}/sessions`, {
@@ -140,7 +154,7 @@ export const listSessionTasks = (sessionId: string, limit = 50, offset = 0) =>
   })
 
 // ---------------------------------------------------------------------------
-// 命令执行与任务
+// 命令执行与任务日志
 // ---------------------------------------------------------------------------
 export interface ExecPayload {
   cmd: string
@@ -163,8 +177,11 @@ export const killTask = (taskId: string, graceSec = 5) =>
 export const fetchTaskLogs = (taskId: string, offset = 0, limit = 1024 * 1024) =>
   request<TaskLogsResponse>(`/api/v1/tasks/${taskId}/logs`, { query: { offset, limit } })
 
-/** 任务日志 WebSocket 的同源 URL（绝不携带 token，全靠 HttpOnly Cookie）。 */
-export function taskLogsSocketUrl(taskId: string, fromOffset: number | null, tailBytes = 204800): string {
+export function taskLogsSocketUrl(
+  taskId: string,
+  fromOffset: number | null,
+  tailBytes = 204800,
+): string {
   const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
   const params = new URLSearchParams()
   if (fromOffset === null) {
@@ -221,7 +238,7 @@ export const containerRollback = (sessionId: string, commitSha: string) =>
   })
 
 // ---------------------------------------------------------------------------
-// 文件工具：宿主机调研区（免容器、禁用 Shell）
+// 文件工具：宿主机调研区
 // ---------------------------------------------------------------------------
 export const hostViewFile = (projectId: string, relPath: string, startLine = 1, endLine = 2000) =>
   request<ViewFileResult>(`/api/v1/projects/${projectId}/research/files/view`, {
@@ -265,6 +282,12 @@ export const saveLlmProfile = (name: string, payload: LLMProfilePayload) =>
     json: payload,
   })
 
+export const testLlmProfile = (payload: LlmTestRequest) =>
+  request<LlmTestResponse>('/api/v1/config/llm-profiles/test', {
+    method: 'POST',
+    json: payload,
+  })
+
 export const deleteLlmProfile = (name: string) =>
   request<{ detail: string }>('/api/v1/config/llm-profiles', {
     method: 'DELETE',
@@ -300,7 +323,7 @@ export const deleteTemplate = (name: string) =>
   })
 
 // ---------------------------------------------------------------------------
-// 阶段4：子 Agent 角色 / 全局模型映射 / 流水线与会话内热切换
+// 阶段4：子 Agent 角色 / 全局模型映射 / 流水线 / 手动对话 / 实时日志
 // ---------------------------------------------------------------------------
 export const fetchAgentRoles = () => request<AgentRoleListResponse>('/api/v1/agent/roles')
 
@@ -326,14 +349,35 @@ export const getPipeline = (runId: string, eventsLimit = 400) =>
     query: { events_limit: eventsLimit },
   })
 
-export type PipelineAction = 'start' | 'pause' | 'resume' | 'step' | 'cancel'
+export type PipelineAction = 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel'
 
 export const controlPipeline = (runId: string, action: PipelineAction) =>
   request<PipelineView>(`/api/v1/pipelines/${runId}/${action}`, { method: 'POST' })
 
-/** 会话内热切换：逐角色 / 按分组 / 一键重置（`reset: true`） */
+export const patchPipelineMode = (runId: string, executionMode: PipelineExecutionMode) =>
+  request<PipelineView>(`/api/v1/pipelines/${runId}/mode`, {
+    method: 'PATCH',
+    json: { execution_mode: executionMode },
+  })
+
 export const patchPipelineAgentModels = (runId: string, payload: PipelineAgentModelsPatch) =>
   request<PipelineAgentModelsResponse>(`/api/v1/pipelines/${runId}/agent-models`, {
     method: 'PATCH',
     json: payload,
   })
+
+export const chatPipelineStep = (runId: string, stepId: string, payload: StepChatRequest) =>
+  request<StepChatResponse>(`/api/v1/pipelines/${runId}/steps/${encodeURIComponent(stepId)}/chat`, {
+    method: 'POST',
+    json: payload,
+  })
+
+export const fetchPipelineLogs = (runId: string, fromSeq = 0) =>
+  request<{ items: PipelineLogEntry[]; next_seq: number }>(`/api/v1/pipelines/${runId}/logs`, {
+    query: { from_seq: fromSeq },
+  })
+
+export function pipelineLogsSocketUrl(runId: string, fromSeq = 0): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  return `${protocol}://${window.location.host}/api/v1/pipelines/${runId}/logs/ws?from_seq=${fromSeq}`
+}

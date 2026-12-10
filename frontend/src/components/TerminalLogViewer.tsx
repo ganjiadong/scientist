@@ -16,13 +16,13 @@ const MAX_BACKOFF_MS = 10000
 const HISTORY_LIMIT = 1024 * 1024
 
 const BADGE: Record<ConnState, { text: string; className: string }> = {
-  idle: { text: '未选择任务', className: 'border-line bg-canvas text-ink-500' },
-  connecting: { text: '连接中…', className: 'border-amber-200 bg-amber-50 text-amber-700' },
-  open: { text: '已连接', className: 'border-emerald-200 bg-emerald-50 text-emerald-700' },
-  reconnecting: { text: '重连中', className: 'border-amber-200 bg-amber-50 text-amber-700' },
-  finished: { text: '已完成', className: 'border-sky-200 bg-sky-50 text-sky-700' },
-  denied: { text: '鉴权被拒', className: 'border-rose-200 bg-rose-50 text-rose-700' },
-  error: { text: '连接异常', className: 'border-rose-200 bg-rose-50 text-rose-700' },
+  idle: { text: '未选择任务', className: 'border-line bg-surface text-ink-500' },
+  connecting: { text: '连接中…', className: 'border-amber-500/35 bg-amber-500/15 text-amber-300' },
+  open: { text: '已连接', className: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300' },
+  reconnecting: { text: '重连中', className: 'border-amber-500/35 bg-amber-500/15 text-amber-300' },
+  finished: { text: '已完成', className: 'border-sky-500/35 bg-sky-500/15 text-sky-300' },
+  denied: { text: '鉴权被拒', className: 'border-rose-500/40 bg-rose-500/15 text-rose-300' },
+  error: { text: '连接异常', className: 'border-rose-500/40 bg-rose-500/15 text-rose-300' },
 }
 
 export interface TerminalLogViewerProps {
@@ -40,6 +40,8 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
+  const openedRef = useRef(false)
+  const pendingWritesRef = useRef<string[]>([])
   const wsRef = useRef<WebSocket | null>(null)
   /** 已确认落盘的字节偏移；null 表示尚未收到任何帧（首连用 tail 回看） */
   const offsetRef = useRef<number | null>(null)
@@ -55,14 +57,36 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
   const [reconnects, setReconnects] = useState(0)
   const [busy, setBusy] = useState(false)
 
-  const system = useCallback((text: string) => {
-    termRef.current?.write(`\r\n\x1b[38;5;245m[scs] ${text}\x1b[0m\r\n`)
+  const writeTerminal = useCallback((chunk: string) => {
+    if (!chunk) return
+    if (openedRef.current && termRef.current && hostRef.current?.isConnected) {
+      try {
+        termRef.current.write(chunk)
+      } catch {
+        /* ignore write on disposing terminal */
+      }
+    } else {
+      pendingWritesRef.current.push(chunk)
+      if (pendingWritesRef.current.length > 500) {
+        pendingWritesRef.current.splice(0, pendingWritesRef.current.length - 500)
+      }
+    }
   }, [])
+
+  const system = useCallback(
+    (text: string) => {
+      writeTerminal(`\r\n\x1b[38;5;245m[scs] ${text}\x1b[0m\r\n`)
+    },
+    [writeTerminal],
+  )
 
   // ---------------------------------------------------------------- 终端初始化
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
+    let disposed = false
+    let rafId: number | null = null
+
     const term = new Terminal({
       convertEol: false,
       disableStdin: true,
@@ -72,9 +96,9 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
       scrollback: 20000,
       fontFamily: '"JetBrains Mono", Consolas, "Cascadia Mono", ui-monospace, monospace',
       theme: {
-        background: '#0d1117',
+        background: '#090D14',
         foreground: '#d6deeb',
-        cursor: '#0d1117',
+        cursor: '#090D14',
         selectionBackground: '#25354a',
         black: '#011627',
         brightBlack: '#5f7e97',
@@ -82,26 +106,55 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
     })
     const fit = new FitAddon()
     term.loadAddon(fit)
-    term.open(host)
     termRef.current = term
     fitRef.current = fit
+    openedRef.current = false
 
-    const applyFit = () => {
+    const ensureOpenAndFit = () => {
+      if (disposed || !host.isConnected) return
+      if (host.clientWidth < 16 || host.clientHeight < 16) return
       try {
-        fit.fit()
+        if (!openedRef.current) {
+          term.open(host)
+          openedRef.current = true
+          if (pendingWritesRef.current.length > 0) {
+            const buffered = pendingWritesRef.current.join('')
+            pendingWritesRef.current = []
+            if (buffered) term.write(buffered)
+          }
+        }
+        if (term.element && host.clientWidth >= 16 && host.clientHeight >= 16) {
+          fit.fit()
+        }
       } catch {
-        /* 容器尚未完成布局 */
+        /* 容器布局尚未就绪时跳过，等待下一次 ResizeObserver/rAF */
       }
     }
-    applyFit()
-    const observer = new ResizeObserver(() => applyFit())
+
+    const scheduleFit = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId)
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null
+        ensureOpenAndFit()
+      })
+    }
+
+    scheduleFit()
+    const observer = new ResizeObserver(() => scheduleFit())
     observer.observe(host)
 
     return () => {
+      disposed = true
+      openedRef.current = false
+      if (rafId !== null) window.cancelAnimationFrame(rafId)
       observer.disconnect()
-      term.dispose()
       termRef.current = null
       fitRef.current = null
+      try {
+        term.dispose()
+      } catch {
+        /* ignore dispose cleanup errors */
+      }
     }
   }, [])
 
@@ -132,7 +185,7 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
       if (frame.type === 'log') {
         if (typeof frame.next_offset === 'number') offsetRef.current = frame.next_offset
         // 高频路径：直接写 xterm，绝不进入 React state
-        termRef.current?.write(String(frame.data ?? ''))
+        writeTerminal(String(frame.data ?? ''))
         return
       }
       if (frame.type === 'heartbeat') {
@@ -215,7 +268,14 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
       manualCloseRef.current.add(previous)
       previous.close()
     }
-    termRef.current?.reset()
+    pendingWritesRef.current = []
+    if (openedRef.current) {
+      try {
+        termRef.current?.reset()
+      } catch {
+        /* ignore */
+      }
+    }
 
     if (!taskId) {
       activeTaskRef.current = null
@@ -247,8 +307,15 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
     try {
       const result = await fetchTaskLogs(taskId, 0, HISTORY_LIMIT)
       const term = termRef.current
-      term?.reset()
-      if (result.data) term?.write(result.data)
+      pendingWritesRef.current = []
+      if (openedRef.current) {
+        try {
+          term?.reset()
+        } catch {
+          /* ignore */
+        }
+      }
+      if (result.data) writeTerminal(result.data)
       offsetRef.current = result.next_offset
       if (result.eof) {
         eofRef.current = true

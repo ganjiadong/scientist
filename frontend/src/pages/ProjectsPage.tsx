@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowUpRight,
   Boxes,
+  Cpu,
   FileText,
   FolderPlus,
   GitBranch,
   Loader2,
   Plus,
   RefreshCw,
+  Workflow,
 } from 'lucide-react'
 
 import {
@@ -23,6 +25,7 @@ import {
 import { errorText } from '../api/client'
 import type {
   ContainerTemplateView,
+  GpuLeaseView,
   LLMProfileView,
   ProjectDetailResponse,
   ProjectView,
@@ -30,9 +33,9 @@ import type {
   SessionDetailResponse,
   SessionView,
 } from '../api/types'
-import type { ToastApi } from '../components/Toast'
 import Modal from '../components/Modal'
 import StatusBadge, { PROPOSAL_STATUSES } from '../components/StatusBadge'
+import type { ToastApi } from '../components/Toast'
 import { cx, formatTime, payloadString } from '../lib/format'
 
 export interface ProjectsPageProps {
@@ -40,8 +43,11 @@ export interface ProjectsPageProps {
   projects: ProjectView[]
   templates: ContainerTemplateView[]
   profiles: LLMProfileView[]
+  gpuLeases: GpuLeaseView | null
+  onSelectProject: (projectId: string) => void
   onProjectsChanged: () => void
   onOpenSession: (sessionId: string) => void
+  onOpenPipeline: (runId: string) => void
   toast: ToastApi
 }
 
@@ -56,8 +62,11 @@ export function ProjectsPage({
   projects,
   templates,
   profiles,
+  gpuLeases,
+  onSelectProject,
   onProjectsChanged,
   onOpenSession,
+  onOpenPipeline,
   toast,
 }: ProjectsPageProps) {
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null)
@@ -111,7 +120,6 @@ export function ProjectsPage({
         ),
       )
 
-      // 关联实验卡片需要镜像/GPU/状态，逐个取详情（上限 20，避免 N+1 失控）
       const limited = sessionPage.items.slice(0, 20)
       const results = await Promise.allSettled(limited.map((item) => getSession(item.id)))
       const next: Record<string, SessionDetailResponse> = {}
@@ -165,6 +173,7 @@ export function ProjectsPage({
       setCreateOpen(false)
       setForm({ name: '', description: '', default_template: '', default_llm_profile: '' })
       onProjectsChanged()
+      onSelectProject(created.id)
     } catch (caught) {
       toast.push(errorText(caught), 'error')
     } finally {
@@ -205,11 +214,11 @@ export function ProjectsPage({
   return (
     <div className="flex h-full min-h-0">
       {/* 左：项目列表 */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-line bg-white">
+      <aside className="flex w-64 shrink-0 flex-col border-r border-line bg-panel">
         <div className="flex items-center gap-2 border-b border-line px-3 py-2">
-          <Boxes className="h-3.5 w-3.5 text-ink-500" />
-          <span className="text-xs font-semibold text-ink-900">项目</span>
-          <span className="text-[11px] text-ink-500">{projects.length}</span>
+          <Boxes className="h-3.5 w-3.5 text-sky-400" />
+          <span className="text-xs font-semibold text-ink-900">科研项目</span>
+          <span className="font-mono text-[11px] text-ink-500 tabular-nums">{projects.length}</span>
           <button
             type="button"
             className="btn ml-auto !px-1.5 !py-1"
@@ -219,35 +228,32 @@ export function ProjectsPage({
             <Plus className="h-3 w-3" />
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-auto p-1">
+        <div className="min-h-0 flex-1 space-y-0.5 overflow-auto p-1.5">
           {projects.length === 0 && (
             <div className="p-2 text-[11px] text-ink-500">还没有项目，点击右上角 + 新建</div>
           )}
           {projects.map((project) => (
-            <div
+            <button
               key={project.id}
+              type="button"
+              onClick={() => onSelectProject(project.id)}
               className={cx(
-                'rounded-md px-2 py-1.5 transition',
-                projectId === project.id ? 'bg-ink-900 text-white' : 'hover:bg-canvas',
+                'w-full rounded-md px-2.5 py-2 text-left transition',
+                projectId === project.id
+                  ? 'bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/35'
+                  : 'text-ink-700 hover:bg-surface',
               )}
             >
-              <div className="flex items-center gap-1">
-                <span className="truncate text-[12px] font-medium">{project.name}</span>
-              </div>
-              <div
-                className={cx(
-                  'truncate text-[10px]',
-                  projectId === project.id ? 'text-white/60' : 'text-ink-500',
-                )}
-              >
+              <div className="truncate text-[12px] font-medium">{project.name}</div>
+              <div className="mt-0.5 truncate text-[10px] text-ink-500">
                 {project.description || project.root_path}
               </div>
-            </div>
+            </button>
           ))}
         </div>
       </aside>
 
-      {/* 右：研究血缘视图 */}
+      {/* 右：研究血缘与 GPU 调度视图 */}
       <section className="min-h-0 flex-1 overflow-auto p-3">
         {!projectId && (
           <div className="card p-4 text-xs text-ink-500">请先创建或选择一个项目。</div>
@@ -257,12 +263,13 @@ export function ProjectsPage({
           <div className="space-y-3">
             <div className="card flex flex-wrap items-center gap-3 px-3 py-2">
               <div className="flex items-center gap-1.5">
-                <GitBranch className="h-3.5 w-3.5 text-ink-500" />
+                <GitBranch className="h-3.5 w-3.5 text-sky-400" />
                 <span className="text-sm font-semibold text-ink-900">{detail?.name ?? '—'}</span>
               </div>
               {detail && (
                 <span className="text-[11px] text-ink-500">
-                  模板 {detail.default_template ?? '—'} · LLM {detail.default_llm_profile ?? '—'}
+                  模板 <span className="font-mono text-ink-700">{detail.default_template ?? '—'}</span> · LLM{' '}
+                  <span className="font-mono text-ink-700">{detail.default_llm_profile ?? '—'}</span>
                 </span>
               )}
               <span className="truncate font-mono text-[10px] text-ink-300" title={detail?.root_path}>
@@ -284,19 +291,84 @@ export function ProjectsPage({
             </div>
 
             {error && (
-              <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-800">
+              <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-300">
                 {error}
+              </div>
+            )}
+
+            {/* GPU 占卡调度概览 */}
+            {gpuLeases && (
+              <div className="card px-3 py-2.5">
+                <div className="mb-2 flex items-center gap-2">
+                  <Cpu className="h-3.5 w-3.5 text-sky-400" />
+                  <span className="text-xs font-semibold text-ink-900">GPU 占卡调度视图</span>
+                  <span className="font-mono text-[11px] text-ink-500 tabular-nums">
+                    {Object.keys(gpuLeases.owners ?? {}).length}/{gpuLeases.device_count ?? 0} 卡已分配
+                  </span>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                  {(gpuLeases.devices ?? []).map((dev) => (
+                    <div
+                      key={dev.id}
+                      className={cx(
+                        'rounded-md border px-2.5 py-2 transition',
+                        dev.busy
+                          ? 'border-sky-500/35 bg-sky-500/10'
+                          : 'border-line bg-surface/60',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-semibold text-ink-900">
+                          GPU {dev.id}
+                        </span>
+                        <span
+                          className={cx(
+                            'font-mono text-[10px]',
+                            dev.busy ? 'text-sky-300' : 'text-emerald-400',
+                          )}
+                        >
+                          {dev.busy ? '已租用' : '空闲'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[10px] text-ink-500">
+                        {dev.name} · {dev.memory_gb} GB
+                      </div>
+                      {dev.owner_session_id ? (
+                        <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
+                          <button
+                            type="button"
+                            className="font-mono text-sky-300 hover:underline"
+                            onClick={() => onOpenSession(dev.owner_session_id!)}
+                          >
+                            容器 {dev.owner_session_id.slice(0, 10)}
+                          </button>
+                          {dev.owner_pipeline_id && (
+                            <button
+                              type="button"
+                              className="ml-auto font-mono text-amber-300 hover:underline"
+                              onClick={() => onOpenPipeline(dev.owner_pipeline_id!)}
+                            >
+                              流水线
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="mt-1.5 text-[10px] text-ink-300">可绑定新容器任务</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
             {detail && detail.workspace.directories.length > 0 && (
               <div className="card px-3 py-2">
                 <p className="label">工作区目录</p>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5">
                   {detail.workspace.directories.map((directory) => (
                     <span
                       key={directory}
-                      className="rounded bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-ink-700"
+                      className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-ink-700"
                     >
                       {directory}
                     </span>
@@ -306,12 +378,12 @@ export function ProjectsPage({
             )}
 
             {/* 新建方案 */}
-            <div className="card px-3 py-2">
+            <div className="card px-3 py-2.5">
               <div className="mb-1.5 flex items-center gap-1.5">
-                <FolderPlus className="h-3.5 w-3.5 text-ink-500" />
+                <FolderPlus className="h-3.5 w-3.5 text-sky-400" />
                 <span className="text-xs font-semibold text-ink-900">新建研究方案</span>
                 <span className="text-[10px] text-ink-500">
-                  方案节点会挂到研究血缘上，实验会话通过 source_proposal_id 关联
+                  方案节点挂接到研究树，实验会话通过 source_proposal_id 关联
                 </span>
               </div>
               <div className="flex flex-wrap items-end gap-2">
@@ -402,7 +474,7 @@ export function ProjectsPage({
                     </select>
                   )}
                 </div>
-                <div className="grid gap-2 p-2 md:grid-cols-2 xl:grid-cols-3">
+                <div className="grid gap-2 p-2.5 md:grid-cols-2 xl:grid-cols-3">
                   {group.sessions.length === 0 && (
                     <div className="px-1 py-1 text-[11px] text-ink-500">暂无关联实验会话</div>
                   )}
@@ -411,16 +483,16 @@ export function ProjectsPage({
                     return (
                       <div
                         key={session.id}
-                        className="rounded-md border border-line bg-white px-2.5 py-2 transition hover:shadow-card"
+                        className="rounded-md border border-line bg-surface/60 px-2.5 py-2 transition hover:border-sky-500/40"
                       >
                         <div className="flex items-center gap-1.5">
                           <StatusBadge status={session.status} />
                           <span className="truncate font-mono text-[10px] text-ink-500">
-                            {session.id.slice(0, 8)}
+                            {session.id.slice(0, 10)}
                           </span>
                           {session.parent_exp_id && (
                             <span
-                              className="chip border-line bg-canvas text-ink-500"
+                              className="chip border-line bg-panel text-ink-500"
                               title={`parent_exp_id=${session.parent_exp_id}`}
                             >
                               <GitBranch className="h-2.5 w-2.5" />
@@ -432,19 +504,33 @@ export function ProjectsPage({
                             className="btn ml-auto !px-1.5 !py-0.5 text-[10px]"
                             onClick={() => onOpenSession(session.id)}
                           >
-                            进入工作台
+                            工作台
                             <ArrowUpRight className="h-3 w-3" />
                           </button>
                         </div>
-                        <div className="mt-1 space-y-0.5 text-[10px] text-ink-700">
+                        <div className="mt-1.5 space-y-0.5 text-[10px] text-ink-700">
                           <div className="truncate font-mono" title={info?.effective_config.image ?? ''}>
                             镜像 {info?.effective_config.image ?? '—'}
                           </div>
-                          <div>
-                            GPU {(info?.gpu_ids ?? []).join(',') || '—'} · 容器{' '}
-                            {(session.container_id ?? '—').slice(0, 12)}
+                          <div className="flex items-center gap-2">
+                            <span>GPU {(info?.gpu_ids ?? []).join(',') || '—'}</span>
+                            <span className="font-mono text-ink-500">
+                              容器 {(session.container_id ?? '—').slice(0, 12)}
+                            </span>
                           </div>
-                          <div className="text-ink-500">创建 {formatTime(session.created_at)}</div>
+                          <div className="flex items-center justify-between pt-0.5 text-ink-500">
+                            <span>创建 {formatTime(session.created_at)}</span>
+                            {session.pipeline_run_id && (
+                              <button
+                                type="button"
+                                className="inline-flex items-center gap-1 font-mono text-sky-400 hover:underline"
+                                onClick={() => onOpenPipeline(session.pipeline_run_id!)}
+                              >
+                                <Workflow className="h-2.5 w-2.5" />
+                                {session.pipeline_run_id.slice(0, 10)}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     )

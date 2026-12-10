@@ -38,9 +38,15 @@ export function useToasts(): ToastApi {
 }
 
 const TONE_STYLE: Record<ToastTone, { icon: typeof Info; className: string }> = {
-  info: { icon: Info, className: 'border-line bg-white text-ink-700' },
-  success: { icon: CheckCircle2, className: 'border-emerald-200 bg-emerald-50 text-emerald-800' },
-  error: { icon: AlertTriangle, className: 'border-rose-200 bg-rose-50 text-rose-800' },
+  info: { icon: Info, className: 'border-line bg-surface text-ink-900' },
+  success: {
+    icon: CheckCircle2,
+    className: 'border-emerald-500/40 bg-emerald-950/90 text-emerald-200',
+  },
+  error: {
+    icon: AlertTriangle,
+    className: 'border-rose-500/45 bg-rose-950/90 text-rose-200',
+  },
 }
 
 export function ToastStack({ toasts }: { toasts: ToastApi }) {

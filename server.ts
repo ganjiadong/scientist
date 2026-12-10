@@ -1,0 +1,751 @@
+import http from 'node:http'
+import path from 'node:path'
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import express, { type NextFunction, type Request, type Response } from 'express'
+import { WebSocketServer, WebSocket } from 'ws'
+import { AGENT_GROUP_VIEWS, AGENT_ROLES, AGENT_STAGE_VIEWS, DEFAULT_BINDING_KEY, ROLE_MAP } from './server/roles'
+import { WorkspaceFileError } from './server/fileStore'
+import { testLlmConnectivity } from './server/llmClient'
+import { DynamicIpFilter } from './server/security'
+import { HttpError, REDACTED_MARKER, ScientistStore } from './server/store'
+import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url))
+const frontendDir = path.resolve(rootDir, 'frontend')
+const distDir = path.resolve(frontendDir, 'dist')
+
+const PORT = Number(process.env.PORT || 3000)
+const HOST = process.env.HOST || '0.0.0.0'
+
+const store = new ScientistStore()
+const ipFilter = new DynamicIpFilter(store.dataDir)
+
+function createApiRouter(): express.Router {
+  const router = express.Router()
+
+  router.get('/health', (req, res) => {
+    const clientIp = ipFilter.resolveClientIp(req)
+    const sec = ipFilter.getView(clientIp)
+    res.json({
+      status: 'ok',
+      sqlite_wal_enabled: true,
+      allowed_cidrs_count: sec.allowed_cidrs.length,
+      ip_whitelist_enabled: sec.enabled,
+      config_loaded: true,
+      journal_mode: 'atomic-json',
+      database: 'local-data-dir',
+      version: '0.4.0',
+      client_ip: clientIp,
+    })
+  })
+
+  router.get('/auth/me', (req, res) => {
+    const clientIp = ipFilter.resolveClientIp(req)
+    const sec = ipFilter.getView(clientIp)
+    res.json({
+      authenticated: true,
+      subject: 'local-operator',
+      client_ip: clientIp,
+      ip_whitelist_enabled: sec.enabled,
+    })
+  })
+
+  router.get('/gpu-leases', (_req, res) => {
+    res.json(store.getGpuLeases())
+  })
+
+  // -------------------------------------------------------------------------
+  // 动态 IP 访问控制（热更新，无需重启服务）
+  // -------------------------------------------------------------------------
+  router.get('/config/security', (req, res) => {
+    const clientIp = ipFilter.resolveClientIp(req)
+    res.json(ipFilter.getView(clientIp))
+  })
+
+  router.put('/config/security', (req, res) => {
+    const clientIp = ipFilter.resolveClientIp(req)
+    const updated = ipFilter.update(req.body ?? {}, clientIp)
+    res.json(updated)
+  })
+
+  // -------------------------------------------------------------------------
+  // Config Center: LLM Profiles & Connectivity Test
+  // -------------------------------------------------------------------------
+  router.get('/config/llm-profiles', (_req, res) => {
+    const items = store.listProfiles()
+    res.json({ items, count: items.length })
+  })
+
+  router.post('/config/llm-profiles/test', async (req, res, next) => {
+    try {
+      const body = req.body ?? {}
+      const profileName = body.name ? String(body.name) : ''
+      const stored = profileName ? store.getRawProfile(profileName) : undefined
+      let apiKey = body.api_key !== undefined ? String(body.api_key) : ''
+      if ((!apiKey || apiKey === REDACTED_MARKER) && stored) {
+        apiKey = stored.raw_api_key
+      }
+      const result = await testLlmConnectivity({
+        provider: String(body.provider || stored?.provider || 'openai'),
+        base_url: String(body.base_url || stored?.base_url || ''),
+        api_key: apiKey,
+        model: String(body.model || stored?.model || ''),
+        timeout_sec: Number(body.timeout_sec ?? stored?.timeout_sec ?? 20),
+      })
+      res.json(result)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.put('/config/llm-profiles/:name', (req, res) => {
+    const saved = store.saveProfile(req.params.name, req.body ?? {})
+    res.json(saved)
+  })
+
+  router.delete('/config/llm-profiles', (req, res) => {
+    const name = String(req.query.name ?? '')
+    store.deleteProfile(name)
+    res.json({ detail: `已删除 LLM Profile: ${name}` })
+  })
+
+  router.get('/config/templates', (_req, res) => {
+    const items = store.listTemplates()
+    res.json({ items, count: items.length })
+  })
+
+  router.put('/config/templates/:name', (req, res) => {
+    const saved = store.saveTemplate(req.params.name, req.body ?? {})
+    res.json(saved)
+  })
+
+  router.delete('/config/templates', (req, res) => {
+    const name = String(req.query.name ?? '')
+    store.deleteTemplate(name)
+    res.json({ detail: `已删除容器模板: ${name}` })
+  })
+
+  // -------------------------------------------------------------------------
+  // Agent Roles, Global Model Bindings & Per-Role Prompt/Param Tuning
+  // -------------------------------------------------------------------------
+  router.get('/agent/roles', (_req, res) => {
+    const bindings = store.getGlobalBindingsRecord()
+    const roleParams = store.getGlobalRoleParamsRecord()
+    res.json({
+      items: AGENT_ROLES,
+      count: AGENT_ROLES.length,
+      groups: AGENT_GROUP_VIEWS,
+      stages: AGENT_STAGE_VIEWS,
+      bindings,
+      role_params: roleParams,
+      default_binding: bindings[DEFAULT_BINDING_KEY] ?? null,
+      profiles: Array.from(store.profiles.keys()),
+    })
+  })
+
+  router.put('/config/agent-models', (req, res) => {
+    store.updateGlobalBindings(req.body ?? {})
+    const bindings = store.getGlobalBindingsRecord()
+    const roleParams = store.getGlobalRoleParamsRecord()
+    res.json({
+      bindings,
+      role_params: roleParams,
+      default_binding: bindings[DEFAULT_BINDING_KEY] ?? null,
+      profiles: Array.from(store.profiles.keys()),
+      items: store.getAllRoleBindings(),
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // Projects, Proposals, Timeline
+  // -------------------------------------------------------------------------
+  router.get('/projects', (req, res) => {
+    const limit = Number(req.query.limit ?? 200)
+    const offset = Number(req.query.offset ?? 0)
+    const all = Array.from(store.projects.values())
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((p) => store.toProjectView(p))
+    res.json({ items: all.slice(offset, offset + limit), total: all.length, limit, offset })
+  })
+
+  router.post('/projects', (req, res) => {
+    const created = store.createProject(req.body ?? {})
+    res.status(201).json(created)
+  })
+
+  router.get('/projects/:projectId', (req, res) => {
+    const project = store.requireProject(req.params.projectId)
+    res.json(store.toProjectDetail(project))
+  })
+
+  router.get('/projects/:projectId/proposals', (req, res) => {
+    store.requireProject(req.params.projectId)
+    const limit = Number(req.query.limit ?? 200)
+    const offset = Number(req.query.offset ?? 0)
+    const all = Array.from(store.proposals.values())
+      .filter((p) => p.project_id === req.params.projectId)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    res.json({ items: all.slice(offset, offset + limit), total: all.length, limit, offset })
+  })
+
+  router.post('/projects/:projectId/proposals', (req, res) => {
+    const created = store.createProposal(req.params.projectId, req.body ?? {})
+    res.status(201).json(created)
+  })
+
+  router.patch('/projects/:projectId/proposals/:proposalId', (req, res) => {
+    const updated = store.updateProposal(
+      req.params.projectId,
+      req.params.proposalId,
+      req.body ?? {},
+    )
+    res.json(updated)
+  })
+
+  router.get('/projects/:projectId/timeline', (req, res) => {
+    store.requireProject(req.params.projectId)
+    const limit = Number(req.query.limit ?? 100)
+    const offset = Number(req.query.offset ?? 0)
+    const sessionId = req.query.session_id ? String(req.query.session_id) : null
+    const filtered = store.timeline.filter(
+      (ev) =>
+        ev.project_id === req.params.projectId &&
+        (!sessionId || ev.session_id === sessionId),
+    )
+    res.json({
+      items: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+      limit,
+      offset,
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // Research Workspace Files (host research/)
+  // -------------------------------------------------------------------------
+  router.post('/projects/:projectId/research/files/view', (req, res) => {
+    const project = store.requireProject(req.params.projectId)
+    const { rel_path, start_line = 1, end_line = 2000 } = req.body ?? {}
+    res.json(project.researchWorkspace.viewFile(String(rel_path ?? ''), start_line, end_line))
+  })
+
+  router.post('/projects/:projectId/research/files/patch', (req, res) => {
+    const project = store.requireProject(req.params.projectId)
+    const { rel_path, search_block = '', replace_block = '', create_if_missing = false } =
+      req.body ?? {}
+    const result = project.researchWorkspace.applyPatch(
+      String(rel_path ?? ''),
+      String(search_block),
+      String(replace_block),
+      Boolean(create_if_missing),
+    )
+    store.addTimeline(project.id, null, 'research_file_patched', {
+      path: result.path,
+      commit_sha: result.commit_sha,
+    })
+    res.json(result)
+  })
+
+  router.post('/projects/:projectId/research/files/find', (req, res) => {
+    const project = store.requireProject(req.params.projectId)
+    const { glob_pattern = '*', rel_dir = '.', max_results = 400 } = req.body ?? {}
+    res.json(project.researchWorkspace.findFiles(glob_pattern, rel_dir, max_results))
+  })
+
+  router.post('/projects/:projectId/research/files/grep', (req, res) => {
+    const project = store.requireProject(req.params.projectId)
+    const { pattern = '', rel_dir = '.', max_results = 200 } = req.body ?? {}
+    res.json(project.researchWorkspace.grepFiles(String(pattern), rel_dir, max_results))
+  })
+
+  router.post('/projects/:projectId/research/files/rollback', (req, res) => {
+    const project = store.requireProject(req.params.projectId)
+    const { commit_sha = '', remove_untracked = true } = req.body ?? {}
+    const rolled = project.researchWorkspace.rollback(String(commit_sha), Boolean(remove_untracked))
+    store.markDirty()
+    res.json(rolled)
+  })
+
+  // -------------------------------------------------------------------------
+  // Sessions & Container Files / Exec
+  // -------------------------------------------------------------------------
+  router.get('/projects/:projectId/sessions', (req, res) => {
+    store.requireProject(req.params.projectId)
+    const limit = Number(req.query.limit ?? 50)
+    const offset = Number(req.query.offset ?? 0)
+    const all = Array.from(store.sessions.values())
+      .filter((s) => s.project_id === req.params.projectId)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((s) => store.toSessionView(s))
+    res.json({ items: all.slice(offset, offset + limit), total: all.length, limit, offset })
+  })
+
+  router.post('/projects/:projectId/sessions', (req, res) => {
+    const created = store.createSession(req.params.projectId, req.body ?? {})
+    res.status(201).json(created)
+  })
+
+  router.get('/sessions/:sessionId', (req, res) => {
+    const session = store.requireSession(req.params.sessionId)
+    res.json(store.toSessionDetail(session))
+  })
+
+  router.post('/sessions/:sessionId/stop', (req, res) => {
+    const { remove_container = false, keep_workspace = true } = req.body ?? {}
+    res.json(store.stopSession(req.params.sessionId, Boolean(remove_container), Boolean(keep_workspace)))
+  })
+
+  router.delete('/sessions/:sessionId', (req, res) => {
+    res.json(store.deleteSession(req.params.sessionId))
+  })
+
+  router.get('/sessions/:sessionId/tasks', (req, res) => {
+    store.requireSession(req.params.sessionId)
+    const limit = Number(req.query.limit ?? 50)
+    const offset = Number(req.query.offset ?? 0)
+    const all = Array.from(store.tasks.values())
+      .filter((t) => t.session_id === req.params.sessionId)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((t) => store.toTaskView(t))
+    res.json({ items: all.slice(offset, offset + limit), total: all.length, limit, offset })
+  })
+
+  router.post('/sessions/:sessionId/exec', (req, res) => {
+    const { cmd, cwd, wait_ms } = req.body ?? {}
+    if (!cmd || !String(cmd).trim()) {
+      res.status(422).json({ detail: '执行命令不能为空' })
+      return
+    }
+    const snapshot = store.execInSession(req.params.sessionId, {
+      cmd: String(cmd),
+      cwd: cwd ? String(cwd) : undefined,
+      wait_ms: typeof wait_ms === 'number' ? wait_ms : undefined,
+    })
+    res.json(snapshot)
+  })
+
+  router.post('/tasks/:taskId/kill', (req, res) => {
+    res.json(store.killTask(req.params.taskId))
+  })
+
+  router.get('/tasks/:taskId/logs', (req, res) => {
+    const offset = Number(req.query.offset ?? 0)
+    const limit = Number(req.query.limit ?? 1024 * 1024)
+    res.json(store.readTaskLogs(req.params.taskId, offset, limit))
+  })
+
+  router.post('/sessions/:sessionId/files/view', (req, res) => {
+    const session = store.requireSession(req.params.sessionId)
+    const { rel_path, start_line = 1, end_line = 2000 } = req.body ?? {}
+    res.json(session.workspace.viewFile(String(rel_path ?? ''), start_line, end_line))
+  })
+
+  router.post('/sessions/:sessionId/files/patch', (req, res) => {
+    const session = store.requireSession(req.params.sessionId)
+    const { rel_path, search_block = '', replace_block = '', create_if_missing = false } =
+      req.body ?? {}
+    const result = session.workspace.applyPatch(
+      String(rel_path ?? ''),
+      String(search_block),
+      String(replace_block),
+      Boolean(create_if_missing),
+    )
+    store.addTimeline(session.project_id, session.id, 'file_patched', {
+      path: result.path,
+      commit_sha: result.commit_sha,
+      diff: result.diff,
+    })
+    res.json(result)
+  })
+
+  router.post('/sessions/:sessionId/files/find', (req, res) => {
+    const session = store.requireSession(req.params.sessionId)
+    const { glob_pattern = '*', rel_dir = '.', max_results = 400 } = req.body ?? {}
+    res.json(session.workspace.findFiles(glob_pattern, rel_dir, max_results))
+  })
+
+  router.post('/sessions/:sessionId/files/grep', (req, res) => {
+    const session = store.requireSession(req.params.sessionId)
+    const { pattern = '', rel_dir = '.', max_results = 200 } = req.body ?? {}
+    res.json(session.workspace.grepFiles(String(pattern), rel_dir, max_results))
+  })
+
+  router.post('/sessions/:sessionId/files/rollback', (req, res) => {
+    const session = store.requireSession(req.params.sessionId)
+    const { commit_sha = '', remove_untracked = true } = req.body ?? {}
+    const result = session.workspace.rollback(String(commit_sha), Boolean(remove_untracked))
+    store.addTimeline(session.project_id, session.id, 'file_rolled_back', {
+      commit_sha: result.commit_sha,
+    })
+    res.json(result)
+  })
+
+  // -------------------------------------------------------------------------
+  // ScientistTwo 6-Stage Pipelines (Auto/Manual + Step Chat + Logs)
+  // -------------------------------------------------------------------------
+  router.get('/projects/:projectId/pipelines', (req, res) => {
+    store.requireProject(req.params.projectId)
+    const limit = Number(req.query.limit ?? 50)
+    const offset = Number(req.query.offset ?? 0)
+    const result = store.pipelines.listByProject(req.params.projectId, limit, offset)
+    res.json({ items: result.items, total: result.total, limit, offset })
+  })
+
+  router.post('/projects/:projectId/pipelines', (req, res) => {
+    const detail = store.createPipelineWithContainerBinding(req.params.projectId, req.body ?? {})
+    res.status(201).json(detail)
+  })
+
+  router.get('/pipelines/:runId', (req, res) => {
+    const run = store.pipelines.get(req.params.runId)
+    if (!run) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const eventsLimit = Number(req.query.events_limit ?? 400)
+    res.json(store.pipelines.toDetail(run, store.getGlobalBindingsRecord(), eventsLimit))
+  })
+
+  router.get('/pipelines/:runId/logs', (req, res) => {
+    const fromSeq = Number(req.query.from_seq ?? 0)
+    res.json(store.pipelines.getLogs(req.params.runId, fromSeq))
+  })
+
+  router.patch('/pipelines/:runId/mode', (req, res) => {
+    const mode = String(req.body?.execution_mode ?? '')
+    if (mode !== 'auto' && mode !== 'manual') {
+      res.status(422).json({ detail: `非法的 execution_mode: ${mode}` })
+      return
+    }
+    const updated = store.pipelines.setExecutionMode(
+      req.params.runId,
+      mode as PipelineExecutionMode,
+    )
+    res.json(store.pipelines.toView(updated))
+  })
+
+  router.post('/pipelines/:runId/steps/:stepId/chat', async (req, res, next) => {
+    try {
+      const { message = '', revise_output = false } = req.body ?? {}
+      const result = await store.pipelines.chatWithStep(
+        req.params.runId,
+        req.params.stepId,
+        String(message),
+        Boolean(revise_output),
+      )
+      res.json({
+        run_id: req.params.runId,
+        step: result.step,
+        reply: result.reply,
+      })
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.post('/pipelines/:runId/:action', (req, res) => {
+    const action = req.params.action
+    if (!['start', 'pause', 'resume', 'step', 'advance', 'cancel'].includes(action)) {
+      res.status(404).json({ detail: `未知控制动作: ${action}` })
+      return
+    }
+    const updated = store.pipelines.control(
+      req.params.runId,
+      action as 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel',
+    )
+    res.json(store.pipelines.toView(updated))
+  })
+
+  router.patch('/pipelines/:runId/agent-models', (req, res) => {
+    const run = store.pipelines.get(req.params.runId)
+    if (!run) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const { overrides, group_overrides, prompt_overrides, reset } = req.body ?? {}
+    const affected = new Set<string>()
+    if (reset) {
+      for (const k of Object.keys(run.overrides)) {
+        affected.add(k)
+        delete run.overrides[k]
+      }
+      for (const k of Object.keys(run.prompt_overrides)) {
+        affected.add(k)
+        delete run.prompt_overrides[k]
+      }
+    }
+    if (group_overrides && typeof group_overrides === 'object') {
+      for (const [groupKey, profileName] of Object.entries(group_overrides)) {
+        const group = AGENT_GROUP_VIEWS.find((g) => g.key === groupKey)
+        if (!group) throw new HttpError(422, `未知分组: ${groupKey}`)
+        if (profileName && !store.profiles.has(String(profileName))) {
+          throw new HttpError(422, `LLM Profile 不存在: ${profileName}`)
+        }
+        for (const roleId of group.role_ids) {
+          affected.add(roleId)
+          if (profileName) run.overrides[roleId] = String(profileName)
+          else delete run.overrides[roleId]
+        }
+      }
+    }
+    if (overrides && typeof overrides === 'object') {
+      for (const [roleId, profileName] of Object.entries(overrides)) {
+        if (!ROLE_MAP.has(roleId)) throw new HttpError(422, `未注册的子 Agent 角色: ${roleId}`)
+        if (profileName && !store.profiles.has(String(profileName))) {
+          throw new HttpError(422, `LLM Profile 不存在: ${profileName}`)
+        }
+        affected.add(roleId)
+        if (profileName) run.overrides[roleId] = String(profileName)
+        else delete run.overrides[roleId]
+      }
+    }
+    if (prompt_overrides && typeof prompt_overrides === 'object') {
+      for (const [roleId, patch] of Object.entries(
+        prompt_overrides as Record<string, Partial<AgentRoleParamConfig> | null>,
+      )) {
+        if (!ROLE_MAP.has(roleId)) throw new HttpError(422, `未注册的子 Agent 角色: ${roleId}`)
+        affected.add(roleId)
+        if (patch === null) {
+          delete run.prompt_overrides[roleId]
+        } else {
+          const prev = run.prompt_overrides[roleId] ?? {}
+          const next: Partial<AgentRoleParamConfig> = { ...prev }
+          if (patch.system_prompt !== undefined) next.system_prompt = patch.system_prompt
+          if (patch.temperature !== undefined) {
+            next.temperature = Math.max(0, Math.min(2, Number(patch.temperature)))
+          }
+          if (patch.max_tokens !== undefined) {
+            next.max_tokens = Math.max(128, Math.min(32768, Math.round(Number(patch.max_tokens))))
+          }
+          run.prompt_overrides[roleId] = next
+        }
+      }
+    }
+    const affectedList = Array.from(affected)
+    if (affectedList.length > 0) {
+      store.pipelines.recordModelSwitch(run, affectedList, 'local-operator')
+    } else {
+      store.markDirty()
+    }
+    res.json({
+      run_id: run.id,
+      overrides: { ...run.overrides },
+      prompt_overrides: { ...run.prompt_overrides },
+      affected_roles: affectedList,
+      items: store.getAllRoleBindings(run.overrides, run.prompt_overrides),
+    })
+  })
+
+  // Unmatched /api/v1/* must always return 404 JSON
+  router.use((req, res) => {
+    res.status(404).json({ detail: `Not Found: ${req.originalUrl}` })
+  })
+
+  return router
+}
+
+async function startServer(): Promise<void> {
+  const app = express()
+  app.set('trust proxy', true)
+
+  // 最外层动态 IP 白名单过滤（默认关闭，开启/修改实时生效，无需重启服务）
+  app.use((req, res, next) => {
+    const check = ipFilter.isAllowed(req)
+    if (check.allowed) {
+      next()
+      return
+    }
+    if (req.path.startsWith('/api')) {
+      res.status(403).json({
+        detail: `forbidden: source address not allowed (${check.clientIp})`,
+        client_ip: check.clientIp,
+      })
+      return
+    }
+    res
+      .status(403)
+      .type('html')
+      .send(
+        `<!doctype html><meta charset="utf-8"><title>403 Forbidden</title>` +
+          `<body style="background:#090D14;color:#F1F5F9;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">` +
+          `<div style="max-width:460px;padding:24px;border:1px solid #1F2A3C;border-radius:12px;background:#111722">` +
+          `<h2 style="margin:0 0 8px;color:#F87171">来源 IP 不在访问白名单内</h2>` +
+          `<p style="margin:0;color:#94A3B8;font-size:14px">当前请求来源 IP：<code>${check.clientIp}</code>。请在部署机 <code>${ipFilter.configPath}</code> 中添加该 CIDR 或临时关闭白名单，保存后即刻生效无需重启。</p>` +
+          `</div></body>`,
+      )
+  })
+
+  app.use(express.json({ limit: '10mb' }))
+  app.use('/api/v1', createApiRouter())
+
+  // Error handler for API errors
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof HttpError) {
+      res.status(err.status).json({ detail: err.detail })
+      return
+    }
+    if (err instanceof WorkspaceFileError) {
+      res.status(err.status).json({ detail: err.message })
+      return
+    }
+    if (err && typeof err === 'object' && 'status' in err && 'message' in err) {
+      const typed = err as { status: number; message: string }
+      res.status(typed.status).json({ detail: typed.message })
+      return
+    }
+    console.error('[ScientistTwo API Error]', err)
+    res.status(500).json({ detail: '服务器内部错误' })
+  })
+
+  const server = http.createServer(app)
+
+  const wss = new WebSocketServer({ noServer: true })
+  server.on('upgrade', (req, socket, head) => {
+    const check = ipFilter.isAllowed(req)
+    if (!check.allowed) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+      socket.destroy()
+      return
+    }
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
+    const taskMatch = /^\/api\/v1\/tasks\/([^/]+)\/logs\/ws$/.exec(url.pathname)
+    if (taskMatch) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        handleTaskLogSocket(ws, decodeURIComponent(taskMatch[1]), url)
+      })
+      return
+    }
+    const pipeMatch = /^\/api\/v1\/pipelines\/([^/]+)\/logs\/ws$/.exec(url.pathname)
+    if (pipeMatch) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        handlePipelineLogSocket(ws, decodeURIComponent(pipeMatch[1]), url)
+      })
+      return
+    }
+    socket.destroy()
+  })
+
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(distDir, 'index.html'))
+  if (isProd) {
+    app.use('/assets', express.static(path.join(distDir, 'assets')))
+    app.use(express.static(distDir))
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api')) {
+        res.status(404).json({ detail: `Not Found: ${req.path}` })
+        return
+      }
+      res.sendFile(path.join(distDir, 'index.html'))
+    })
+  } else {
+    const { createServer: createViteServer } = await import('vite')
+    const vite = await createViteServer({
+      configFile: path.resolve(frontendDir, 'vite.config.ts'),
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    })
+    app.use(vite.middlewares)
+  }
+
+  const shutdown = () => {
+    ipFilter.stopWatcher()
+    store.persistNow()
+    process.exit(0)
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+
+  server.listen(PORT, HOST, () => {
+    console.log(`[ScientistTwo] Server listening on http://${HOST}:${PORT} (dataDir=${store.dataDir})`)
+  })
+}
+
+function handleTaskLogSocket(ws: WebSocket, taskId: string, url: URL): void {
+  const task = store.tasks.get(taskId)
+  if (!task) {
+    ws.close(4404, 'Task not found')
+    return
+  }
+
+  const offsetParam = url.searchParams.get('offset')
+  const tailParam = Number(url.searchParams.get('tail_bytes') ?? 204800)
+  const initialBuf = store.getTaskLogBuffer(task)
+  let cursor =
+    offsetParam !== null && !Number.isNaN(Number(offsetParam)) && Number(offsetParam) >= 0
+      ? Math.min(Number(offsetParam), initialBuf.length)
+      : Math.max(0, initialBuf.length - Math.max(0, tailParam))
+
+  const flush = () => {
+    if (ws.readyState !== WebSocket.OPEN) return
+    const buf = store.getTaskLogBuffer(task)
+    if (buf.length > cursor) {
+      const chunk = buf.subarray(cursor).toString('utf-8')
+      const prev = cursor
+      cursor = buf.length
+      ws.send(JSON.stringify({ type: 'log', data: chunk, offset: prev, next_offset: cursor }))
+    }
+    const isTerminal = task.status !== 'running' && task.status !== 'pending'
+    if (isTerminal && cursor >= buf.length) {
+      ws.send(
+        JSON.stringify({
+          type: 'eof',
+          status: task.status,
+          exit_code: task.exit_code,
+          next_offset: cursor,
+        }),
+      )
+      task.listeners.delete(flush)
+      ws.close()
+    }
+  }
+
+  task.listeners.add(flush)
+  const heartbeat = setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'heartbeat', next_offset: cursor }))
+    }
+  }, 15000)
+
+  ws.on('close', () => {
+    clearInterval(heartbeat)
+    task.listeners.delete(flush)
+  })
+
+  flush()
+}
+
+function handlePipelineLogSocket(ws: WebSocket, runId: string, url: URL): void {
+  const run = store.pipelines.get(runId)
+  if (!run) {
+    ws.close(4404, 'Pipeline not found')
+    return
+  }
+
+  const fromParam = Number(url.searchParams.get('from_seq') ?? 0)
+  let cursorSeq = Number.isNaN(fromParam) ? 0 : Math.max(0, fromParam)
+
+  const flush = () => {
+    if (ws.readyState !== WebSocket.OPEN) return
+    const fresh = run.logEntries.filter((entry) => entry.seq > cursorSeq)
+    if (fresh.length > 0) {
+      cursorSeq = fresh[fresh.length - 1].seq
+      ws.send(JSON.stringify({ type: 'log', entries: fresh, next_seq: cursorSeq }))
+    }
+  }
+
+  run.logListeners.add(flush)
+  const heartbeat = setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'heartbeat', next_seq: cursorSeq }))
+    }
+  }, 15000)
+
+  ws.on('close', () => {
+    clearInterval(heartbeat)
+    run.logListeners.delete(flush)
+  })
+
+  flush()
+}
+
+void startServer()

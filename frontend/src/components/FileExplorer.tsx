@@ -220,7 +220,9 @@ export function FileExplorer({
               onClick={() => void openFile(entry.path)}
               className={cx(
                 'flex w-full items-center gap-1 truncate rounded px-1.5 py-1 text-left font-mono text-[11px] transition',
-                selected === entry.path ? 'bg-ink-900 text-white' : 'text-ink-700 hover:bg-canvas',
+                selected === entry.path
+                  ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/30'
+                  : 'text-ink-700 hover:bg-surface',
               )}
               title={entry.path}
             >
@@ -228,7 +230,7 @@ export function FileExplorer({
               <span
                 className={cx(
                   'ml-auto shrink-0 text-[10px]',
-                  selected === entry.path ? 'text-white/60' : 'text-ink-300',
+                  selected === entry.path ? 'text-sky-300/70' : 'text-ink-300',
                 )}
               >
                 {formatBytes(entry.size_bytes)}
@@ -236,7 +238,7 @@ export function FileExplorer({
             </button>
           ))}
           {entries?.truncated && (
-            <div className="px-1.5 py-1 text-[10px] text-amber-600">结果已截断</div>
+            <div className="px-1.5 py-1 text-[10px] text-amber-400">结果已截断</div>
           )}
         </div>
 
@@ -304,7 +306,7 @@ export function FileExplorer({
             </span>
           )}
           <div className="ml-auto flex items-center gap-1">
-            {dirty && <span className="text-[10px] text-amber-600">未保存</span>}
+            {dirty && <span className="text-[10px] text-amber-400">未保存</span>}
             <button
               type="button"
               className="btn btn-primary !py-1"
@@ -318,7 +320,7 @@ export function FileExplorer({
         </div>
 
         {error && (
-          <div className="flex items-start gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-1.5 text-[11px] text-rose-800">
+          <div className="flex items-start gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1.5 text-[11px] text-rose-300">
             <X className="mt-0.5 h-3 w-3 shrink-0" />
             <span className="whitespace-pre-wrap break-words">{error}</span>
           </div>
@@ -363,7 +365,7 @@ export function FileExplorer({
 
         <div className="card min-h-0 flex-1 overflow-hidden">
           <textarea
-            className="h-full w-full resize-none border-0 bg-white p-2 font-mono text-[11px] leading-[1.6] text-ink-900 outline-none"
+            className="h-full w-full resize-none border-0 bg-console-bg p-3 font-mono text-[11px] leading-[1.6] text-ink-900 outline-none placeholder:text-ink-300"
             spellCheck={false}
             value={draft}
             placeholder="从左侧选择一个文件查看/编辑"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ShieldAlert } from 'lucide-react'
+import { RefreshCw, ShieldAlert } from 'lucide-react'
 
 import {
   fetchGpuLeases,
@@ -8,28 +8,31 @@ import {
   listLlmProfiles,
   listProjects,
   listTemplates,
-  logout as logoutApi,
 } from './api'
-import { ApiError, errorText, onUnauthorized } from './api/client'
-import type { ContainerTemplateView, HealthResponse, LLMProfileView, ProjectView } from './api/types'
+import { ApiError, errorText } from './api/client'
+import type {
+  ContainerTemplateView,
+  GpuLeaseView,
+  HealthResponse,
+  LLMProfileView,
+  ProjectView,
+} from './api/types'
 import AppHeader, { type ViewKey } from './components/AppHeader'
 import { ToastStack, useToasts } from './components/Toast'
 import ConfigCenterPage from './pages/ConfigCenterPage'
 import ExperimentWorkbenchPage from './pages/ExperimentWorkbenchPage'
-import LoginPage from './pages/LoginPage'
-import ProjectsPage from './pages/ProjectsPage'
 import PipelinePage from './pages/PipelinePage'
+import ProjectsPage from './pages/ProjectsPage'
 import ResearchWorkspacePage from './pages/ResearchWorkspacePage'
 
-type AuthState = 'checking' | 'anon' | 'ready'
-
-const STATUS_POLL_MS = 15000
+const STATUS_POLL_MS = 12000
 
 export default function App() {
   const toasts = useToasts()
-  const [authState, setAuthState] = useState<AuthState>('checking')
-  const [subject, setSubject] = useState('')
+  const [ready, setReady] = useState(false)
+  const [clientIp, setClientIp] = useState('')
   const [ipBlocked, setIpBlocked] = useState(false)
+  const [ipBlockedDetail, setIpBlockedDetail] = useState('')
 
   const [projects, setProjects] = useState<ProjectView[]>([])
   const [projectId, setProjectId] = useState<string | null>(null)
@@ -38,23 +41,27 @@ export default function App() {
 
   const [view, setView] = useState<ViewKey>('projects')
   const [sessionId, setSessionId] = useState<string | null>(null)
+  const [pipelineRunId, setPipelineRunId] = useState<string | null>(null)
 
   const [health, setHealth] = useState<HealthResponse | null>(null)
-  const [gpuBusy, setGpuBusy] = useState(0)
+  const [gpuLeases, setGpuLeases] = useState<GpuLeaseView | null>(null)
 
   const [configVersion, setConfigVersion] = useState(0)
   const [projectsVersion, setProjectsVersion] = useState(0)
 
-  // ------------------------------------------------------------- 会话引导
   const bootstrap = useCallback(async () => {
     try {
       const me = await fetchMe()
-      setSubject(me.subject)
-      setAuthState('ready')
+      setClientIp(me.client_ip)
       setIpBlocked(false)
+      setIpBlockedDetail('')
+      setReady(true)
     } catch (error) {
-      if (error instanceof ApiError && error.isIpBlocked) setIpBlocked(true)
-      setAuthState('anon')
+      if (error instanceof ApiError && error.isIpBlocked) {
+        setIpBlocked(true)
+        setIpBlockedDetail(error.message)
+      }
+      setReady(true)
     }
   }, [])
 
@@ -62,22 +69,8 @@ export default function App() {
     void bootstrap()
   }, [bootstrap])
 
-  // 任何请求返回 401 → 立刻回到登录页（不弹窗、不保留旧数据）
-  useEffect(
-    () =>
-      onUnauthorized(() => {
-        setAuthState('anon')
-        setProjects([])
-        setTemplates([])
-        setProfiles([])
-        setSessionId(null)
-      }),
-    [],
-  )
-
-  // ------------------------------------------------------------- 数据加载
   useEffect(() => {
-    if (authState !== 'ready') return
+    if (!ready || ipBlocked) return
     let alive = true
     ;(async () => {
       try {
@@ -96,29 +89,36 @@ export default function App() {
         })
       } catch (error) {
         if (!alive) return
-        if (error instanceof ApiError && error.isIpBlocked) setIpBlocked(true)
-        toasts.push(errorText(error), 'error')
+        if (error instanceof ApiError && error.isIpBlocked) {
+          setIpBlocked(true)
+          setIpBlockedDetail(error.message)
+        } else {
+          toasts.push(errorText(error), 'error')
+        }
       }
     })()
     return () => {
       alive = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authState, projectsVersion, configVersion])
+  }, [ready, ipBlocked, projectsVersion, configVersion])
 
-  // 顶部系统状态（WAL + GPU 占卡）
   useEffect(() => {
-    if (authState !== 'ready') return
+    if (!ready || ipBlocked) return
     let alive = true
     const tick = async () => {
       try {
         const [healthResponse, leases] = await Promise.all([fetchHealth(), fetchGpuLeases()])
         if (!alive) return
         setHealth(healthResponse)
-        const owned = Object.values(leases.leases ?? {}).flat()
-        setGpuBusy(owned.length)
-      } catch {
-        /* 状态栏失败不打扰用户 */
+        setClientIp(healthResponse.client_ip)
+        setGpuLeases(leases)
+      } catch (error) {
+        if (!alive) return
+        if (error instanceof ApiError && error.isIpBlocked) {
+          setIpBlocked(true)
+          setIpBlockedDetail(error.message)
+        }
       }
     }
     void tick()
@@ -127,63 +127,78 @@ export default function App() {
       alive = false
       window.clearInterval(timer)
     }
-  }, [authState])
-
-  const handleLogout = async () => {
-    try {
-      await logoutApi()
-    } catch {
-      /* 即便登出接口失败也要清空本地态 */
-    }
-    setAuthState('anon')
-    setProjects([])
-    setTemplates([])
-    setProfiles([])
-    setSessionId(null)
-    setView('projects')
-  }
+  }, [ready, ipBlocked, configVersion])
 
   const openSession = (id: string) => {
     setSessionId(id)
     setView('workbench')
   }
 
-  if (authState === 'checking') {
+  const openPipeline = (runId: string) => {
+    setPipelineRunId(runId)
+    setView('pipelines')
+  }
+
+  if (!ready) {
     return (
       <div className="flex h-full items-center justify-center bg-canvas text-xs text-ink-500">
-        正在校验会话…
+        正在连接 ScientistTwo 服务…
       </div>
     )
   }
 
-  if (authState === 'anon') {
-    return <LoginPage ipBlocked={ipBlocked} onSuccess={() => void bootstrap()} />
+  if (ipBlocked) {
+    return (
+      <div className="flex h-full items-center justify-center bg-canvas p-6">
+        <div className="card w-full max-w-lg border-rose-500/40 p-6">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-rose-500/35 bg-rose-500/15 text-rose-300">
+              <ShieldAlert className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold text-ink-900">访问受限：来源 IP 不在白名单内</h1>
+              <p className="mt-1 text-xs leading-relaxed text-ink-500">
+                服务端已启用动态 IP 白名单过滤。{ipBlockedDetail || '当前客户端 IP 未被允许访问此控制台。'}
+              </p>
+              <div className="mt-3 rounded-md border border-line bg-console-bg p-3 font-mono text-[11px] text-ink-700">
+                如需放行，请在部署机器编辑 <span className="text-sky-400">./data/security.json</span>{' '}
+                添加您的 IP/CIDR 或将 <span className="text-sky-400">"enabled": false</span>，保存后即刻热生效，无需重启服务。
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary mt-4"
+                onClick={() => void bootstrap()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                重新检测访问权限
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
   }
 
+  const gpuBusy = Object.values(gpuLeases?.leases ?? {}).flat().length
+  const gpuTotal = gpuLeases?.device_count ?? 4
+
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col bg-canvas text-ink-900">
       <AppHeader
-        subject={subject}
+        clientIp={clientIp}
         projects={projects}
         projectId={projectId}
         view={view}
         health={health}
         gpuBusy={gpuBusy}
+        gpuTotal={gpuTotal}
         onSelectProject={(next) => {
           setProjectId(next)
           setSessionId(null)
+          setPipelineRunId(null)
         }}
         onSelectView={setView}
-        onLogout={() => void handleLogout()}
       />
-
-      {ipBlocked && (
-        <div className="flex items-center gap-2 border-b border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-800">
-          <ShieldAlert className="h-3.5 w-3.5" />
-          来源 IP 不在服务器白名单内，请求被 403 拒绝；请检查 configs/server.yaml 的
-          security.allowed_cidrs。
-        </div>
-      )}
 
       <main className="min-h-0 flex-1 overflow-hidden">
         {view === 'projects' && (
@@ -192,8 +207,15 @@ export default function App() {
             projects={projects}
             templates={templates}
             profiles={profiles}
+            gpuLeases={gpuLeases}
+            onSelectProject={(next) => {
+              setProjectId(next)
+              setSessionId(null)
+              setPipelineRunId(null)
+            }}
             onProjectsChanged={() => setProjectsVersion((value) => value + 1)}
             onOpenSession={openSession}
+            onOpenPipeline={openPipeline}
             toast={toasts}
           />
         )}
@@ -204,11 +226,19 @@ export default function App() {
             sessionId={sessionId}
             templates={templates}
             onSessionChange={setSessionId}
+            onOpenPipeline={openPipeline}
             toast={toasts}
           />
         )}
         {view === 'pipelines' && (
-          <PipelinePage projectId={projectId} toast={toasts} profiles={profiles} />
+          <PipelinePage
+            projectId={projectId}
+            initialRunId={pipelineRunId}
+            templates={templates}
+            profiles={profiles}
+            onOpenSession={openSession}
+            toast={toasts}
+          />
         )}
         {view === 'config' && (
           <ConfigCenterPage

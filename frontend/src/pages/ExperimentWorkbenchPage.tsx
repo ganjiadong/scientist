@@ -12,6 +12,7 @@ import {
   Square,
   TerminalSquare,
   Trash2,
+  Workflow,
 } from 'lucide-react'
 
 import {
@@ -57,6 +58,7 @@ export interface ExperimentWorkbenchPageProps {
   sessionId: string | null
   templates: ContainerTemplateView[]
   onSessionChange: (sessionId: string | null) => void
+  onOpenPipeline?: (runId: string) => void
   toast: ToastApi
 }
 
@@ -67,6 +69,7 @@ export function ExperimentWorkbenchPage({
   sessionId,
   templates,
   onSessionChange,
+  onOpenPipeline,
   toast,
 }: ExperimentWorkbenchPageProps) {
   const [sessions, setSessions] = useState<SessionView[]>([])
@@ -306,8 +309,8 @@ export function ExperimentWorkbenchPage({
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* 顶部会话栏 */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-white px-3 py-2">
-        <Boxes className="h-3.5 w-3.5 text-ink-500" />
+      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-2">
+        <Boxes className="h-3.5 w-3.5 text-sky-400" />
         <select
           className="input !w-72 !py-1 font-mono text-[11px]"
           value={sessionId ?? ''}
@@ -316,7 +319,7 @@ export function ExperimentWorkbenchPage({
           <option value="">（未选择实验会话）</option>
           {sessions.map((session) => (
             <option key={session.id} value={session.id}>
-              {session.id.slice(0, 8)} · {session.status} ·{' '}
+              {session.id.slice(0, 10)} · {session.status} ·{' '}
               {detail && detail.id === session.id
                 ? (detail.effective_config.image ?? '')
                 : formatTime(session.created_at)}
@@ -355,18 +358,28 @@ export function ExperimentWorkbenchPage({
         )}
         {detail && (
           <div className="ml-auto flex flex-wrap items-center gap-2 text-[10px] text-ink-500">
+            {detail.pipeline_run_id && onOpenPipeline && (
+              <button
+                type="button"
+                className="btn !border-sky-500/35 !bg-sky-500/15 !py-0.5 !text-[10px] !text-sky-300"
+                onClick={() => onOpenPipeline(detail.pipeline_run_id!)}
+              >
+                <Workflow className="h-3 w-3" />
+                返回关联流水线 {detail.pipeline_run_id.slice(0, 10)}
+              </button>
+            )}
             <StatusBadge status={detail.status} />
             <span className="font-mono">容器 {detail.container_id?.slice(0, 12) ?? '—'}</span>
-            <span>GPU {detail.gpu_ids.join(',') || '—'}</span>
-            <span className="font-mono truncate" title={detail.effective_config.image ?? ''}>
-              镜像 {detail.effective_config.image ?? '—'}
+            <span className="font-mono">GPU {detail.gpu_ids.join(',') || '—'}</span>
+            <span className="truncate font-mono" title={detail.effective_config.image ?? ''}>
+              {detail.effective_config.image ?? '—'}
             </span>
           </div>
         )}
       </div>
 
       {error && (
-        <div className="mx-3 mt-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-800">
+        <div className="mx-3 mt-2 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[11px] text-rose-300">
           {error}
         </div>
       )}
@@ -374,7 +387,7 @@ export function ExperimentWorkbenchPage({
       <div className="flex min-h-0 flex-1">
         {/* 左栏 */}
         <div className="flex w-[46%] min-w-[400px] flex-col border-r border-line">
-          <div className="flex items-center gap-1 border-b border-line bg-white px-2 py-1.5">
+          <div className="flex items-center gap-1 border-b border-line bg-panel px-2 py-1.5">
             <button
               type="button"
               className={cx('tab', tab === 'timeline' && 'tab-active')}
@@ -672,9 +685,9 @@ function renderEvent(
         key={event.id}
         type="button"
         onClick={() => taskId && focusTask(taskId)}
-        className="flex w-full items-start gap-2 rounded-md border border-line bg-white px-2 py-1.5 text-left transition hover:shadow-card"
+        className="flex w-full items-start gap-2 rounded-md border border-line bg-panel px-2.5 py-1.5 text-left transition hover:border-sky-500/40"
       >
-        <TerminalSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-500" />
+        <TerminalSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
         <div className="min-w-0 flex-1">
           <div className="truncate font-mono text-[11px] text-ink-900">
             $ {payloadString(payload, 'command')}
@@ -699,7 +712,7 @@ function renderEvent(
     return (
       <div
         key={event.id}
-        className="flex items-center gap-1.5 rounded-md border border-line bg-canvas px-2 py-1 text-[10px] text-ink-500"
+        className="flex items-center gap-1.5 rounded-md border border-line bg-surface/60 px-2.5 py-1 text-[10px] text-ink-500"
       >
         <Ban className="h-3 w-3" />
         <span>命令结束</span>
@@ -732,7 +745,7 @@ function renderEvent(
     return (
       <div
         key={event.id}
-        className="flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] text-amber-800"
+        className="flex items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[10px] text-amber-300"
       >
         <History className="h-3 w-3" />
         <span>工作区已回滚</span>
@@ -752,9 +765,9 @@ function renderEvent(
   return (
     <div
       key={event.id}
-      className="flex items-center gap-1.5 rounded-md border border-line bg-white px-2 py-1 text-[10px] text-ink-500"
+      className="flex items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 py-1 text-[10px] text-ink-500"
     >
-      <span className="chip border-line bg-canvas text-ink-700">{event.event_type}</span>
+      <span className="chip border-line bg-surface text-ink-700">{event.event_type}</span>
       {summary && (
         <span className="truncate font-mono" title={summary}>
           {summary}

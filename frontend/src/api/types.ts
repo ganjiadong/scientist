@@ -1,56 +1,87 @@
 /**
- * 后端 API 契约（与 backend/app/api/schemas.py 一一对应）。
- * 所有时间字段都是 ISO8601 UTC 字符串。
+ * ScientistTwo 后端 API 契约（TypeScript 前后端共用类型）。
+ * 所有时间字段均为 ISO8601 UTC 字符串。
  */
 
 export interface HealthResponse {
   status: string
   sqlite_wal_enabled: boolean
   allowed_cidrs_count: number
+  ip_whitelist_enabled: boolean
   config_loaded: boolean
   journal_mode: string | null
   database: string | null
   version: string
-}
-
-export interface TokenResponse {
-  access_token: string
-  token_type: string
-  expires_in: number
-  expires_at: number
-  subject: string
+  client_ip: string
 }
 
 export interface MeResponse {
   authenticated: boolean
   subject: string
-  issued_at: number
-  expires_at: number
+  client_ip: string
+  ip_whitelist_enabled: boolean
+}
+
+export interface GpuDeviceView {
+  id: string
+  name: string
+  memory_gb: number
+  busy: boolean
+  owner_session_id: string | null
+  owner_pipeline_id: string | null
 }
 
 export interface GpuLeaseView {
   enabled: boolean
   owners: Record<string, string>
   leases: Record<string, string[]>
-  devices: Array<Record<string, unknown>>
+  devices: GpuDeviceView[]
   device_count: number
 }
 
 // ---------------------------------------------------------------------------
-// 配置中心
+// 动态 IP 白名单（热生效，无需重启）
+// ---------------------------------------------------------------------------
+export interface BlockedIpEvent {
+  ip: string
+  path: string
+  method: string
+  timestamp: string
+}
+
+export interface SecurityPolicyView {
+  enabled: boolean
+  allowed_cidrs: string[]
+  trust_proxy_headers: boolean
+  trusted_proxies: string[]
+  client_ip: string
+  config_path: string
+  blocked_recent: BlockedIpEvent[]
+}
+
+export interface SecurityPolicyUpdate {
+  enabled?: boolean
+  allowed_cidrs?: string[]
+  trust_proxy_headers?: boolean
+  trusted_proxies?: string[]
+  force?: boolean
+}
+
+// ---------------------------------------------------------------------------
+// 配置中心：LLM Profile & 连通性测试
 // ---------------------------------------------------------------------------
 export interface LLMProfileView {
   name: string
   provider: string
   base_url: string
   api_key: string
+  has_api_key: boolean
   model: string
   http_proxy: string
   timeout_sec: number
   extra_params: Record<string, unknown>
 }
 
-/** 单条局部更新请求体（后端 ``LLMProfileUpsertRequest``：未传字段沿用现有值） */
 export interface LLMProfilePayload {
   name?: string
   provider?: string
@@ -60,6 +91,24 @@ export interface LLMProfilePayload {
   http_proxy?: string
   timeout_sec?: number
   extra_params?: Record<string, unknown>
+}
+
+export interface LlmTestRequest {
+  name?: string
+  provider: string
+  base_url: string
+  api_key?: string
+  model: string
+  http_proxy?: string
+  timeout_sec?: number
+}
+
+export interface LlmTestResponse {
+  ok: boolean
+  status_code: number | null
+  latency_ms: number
+  model_echo: string | null
+  message: string
 }
 
 export type MountMode = 'ro' | 'rw'
@@ -98,7 +147,6 @@ export interface PagedResponse<T> {
   offset: number
 }
 
-/** 后端 422 挂载白名单越界的 detail 结构 */
 export interface MountViolationDetail {
   message: string
   allowed_roots: string[]
@@ -146,6 +194,7 @@ export interface SessionView {
   project_id: string
   source_proposal_id: string | null
   parent_exp_id: string | null
+  pipeline_run_id: string | null
   container_id: string | null
   status: string
   workspace_path: string | null
@@ -177,6 +226,7 @@ export interface SessionCreateRequest {
   template?: string | null
   source_proposal_id?: string | null
   parent_exp_id?: string | null
+  pipeline_run_id?: string | null
   image?: string | null
   gpu_ids?: string[]
   shell_prefix?: string | null
@@ -313,11 +363,17 @@ export interface RollbackResult {
 }
 
 // ---------------------------------------------------------------------------
-// 阶段4：ScientistTwo 流水线 / 子 Agent 角色 / 会话内模型热切换
+// 阶段4：ScientistTwo 流水线 / 26 子 Agent / 逐角色参数 / 手动对话模式 / CoE 审计
 // ---------------------------------------------------------------------------
 export type AgentGroupKey = 'ideation' | 'coding' | 'review' | 'writing'
 export type AgentWorkspaceScope = 'research' | 'experiment' | 'both'
 export type AgentModelSource = 'session_override' | 'global_default' | 'fallback' | 'unbound'
+
+export interface AgentRoleParamConfig {
+  system_prompt: string
+  temperature: number
+  max_tokens: number
+}
 
 export interface AgentRoleView {
   role_id: string
@@ -328,6 +384,9 @@ export interface AgentRoleView {
   group_label: string
   workspace_scope: AgentWorkspaceScope
   description: string
+  default_system_prompt: string
+  default_temperature: number
+  default_max_tokens: number
 }
 
 export interface AgentGroupView {
@@ -342,7 +401,6 @@ export interface AgentStageView {
   role_ids: string[]
 }
 
-/** 某角色当前生效的模型绑定（`source` 标注：会话覆盖 / 全局默认 / 兜底） */
 export interface AgentRoleBindingView {
   role_id: string
   display_name: string
@@ -351,7 +409,12 @@ export interface AgentRoleBindingView {
   llm_profile_name: string | null
   model: string
   provider: string
+  has_api_key: boolean
   source: AgentModelSource
+  system_prompt: string
+  temperature: number
+  max_tokens: number
+  prompt_overridden: boolean
 }
 
 export interface AgentRoleListResponse {
@@ -360,19 +423,21 @@ export interface AgentRoleListResponse {
   groups: AgentGroupView[]
   stages: AgentStageView[]
   bindings: Record<string, string | null>
+  role_params: Record<string, Partial<AgentRoleParamConfig>>
   default_binding: string | null
   profiles: string[]
 }
 
-/** 全局默认映射更新：`null` 表示清除该键（回退到全局兜底） */
 export interface AgentModelBindingsUpdate {
   bindings?: Record<string, string | null> | null
   group_bindings?: Record<string, string | null> | null
+  role_params?: Record<string, Partial<AgentRoleParamConfig> | null> | null
   replace?: boolean
 }
 
 export interface AgentModelBindingsResponse {
   bindings: Record<string, string | null>
+  role_params: Record<string, Partial<AgentRoleParamConfig>>
   default_binding: string | null
   profiles: string[]
   items: AgentRoleBindingView[]
@@ -395,14 +460,56 @@ export interface PipelineBudgetConfig {
   max_total_agent_calls: number
 }
 
+export type PipelineExecutionMode = 'auto' | 'manual'
+
 export type PipelineStatus =
   | 'pending'
   | 'running'
+  | 'awaiting_review'
   | 'paused'
   | 'completed'
   | 'failed'
   | 'cancelled'
   | 'no_improvement'
+
+export interface AgentChatMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  created_at: string
+  model?: string
+  execution_kind?: 'live' | 'simulation'
+  revised?: boolean
+}
+
+export interface PipelineStepArtifact {
+  step_id: string
+  step_index: number
+  stage: number
+  role_id: string
+  role_display_name: string
+  llm_profile_name: string
+  model: string
+  model_source: string
+  execution_kind: 'live' | 'simulation'
+  verdict: string
+  output_type: string
+  output_summary: Record<string, unknown>
+  output: Record<string, unknown>
+  duration_ms: number
+  created_at: string
+  updated_at: string
+  conversation: AgentChatMessage[]
+}
+
+export interface PipelineLogEntry {
+  seq: number
+  timestamp: string
+  stage: number
+  role_id: string | null
+  level: 'info' | 'stream' | 'tool' | 'verdict' | 'warn' | 'error'
+  message: string
+}
 
 export interface PipelineView {
   id: string
@@ -410,8 +517,11 @@ export interface PipelineView {
   title: string
   problem_statement: string
   status: PipelineStatus
+  execution_mode: PipelineExecutionMode
   current_stage: number
   current_role: string | null
+  awaiting_step_id: string | null
+  linked_session_id: string | null
   step_mode: boolean
   error_message: string | null
   created_at: string
@@ -451,9 +561,37 @@ export interface PipelineEventView {
   created_at: string
 }
 
-/** 断点快照（`pipeline_runs.state_json` 的只读视图，前端只用到少数字段） */
+export interface CoeCitationCheck {
+  ref_id: string
+  title: string
+  venue: string
+  verified: boolean
+  note: string
+}
+
+export interface CoeMethodCodeAlignment {
+  component: string
+  paper_claim: string
+  code_symbol: string
+  aligned: boolean
+  note: string
+}
+
+export interface CoeAuditReport {
+  generated_at: string
+  draft_title: string
+  draft_word_count: number
+  draft_sections: Record<string, string>
+  ablation_metrics: Record<string, number>
+  citation_checks: CoeCitationCheck[]
+  method_code_alignments: CoeMethodCodeAlignment[]
+  integrity_passed: boolean
+  issues: string[]
+}
+
 export interface PipelineStateSnapshot {
   status: PipelineStatus
+  execution_mode: PipelineExecutionMode
   current_stage: number
   current_role: string | null
   step_mode: boolean
@@ -464,10 +602,16 @@ export interface PipelineStateSnapshot {
   eliminated_ideas: unknown[]
   h_best: { idea_id?: string; title?: string; novelty_score?: number } | null
   best_artifact: { artifact_id?: string; primary_metric_value?: number; scope?: string } | null
-  comparison: { strictly_better?: boolean; delta?: number } | null
-  peer_reviews: Array<{ score?: number; decision?: string }>
-  meta_reviews: Array<{ decision?: string; score?: number }>
+  comparison: {
+    strictly_better?: boolean
+    baseline_metric_value?: number
+    candidate_metric_value?: number
+    delta?: number
+  } | null
+  peer_reviews: Array<{ score?: number; decision?: string; weaknesses?: string[] }>
+  meta_reviews: Array<{ decision?: string; score?: number; rationale?: string }>
   integrity: { passed?: boolean; issues?: string[] } | null
+  coe_audit: CoeAuditReport | null
   loops: Record<string, number>
   total_agent_calls: number
   stage_status: Record<string, string>
@@ -479,8 +623,12 @@ export interface PipelineDetailResponse extends PipelineView {
   budget: PipelineBudgetConfig
   stub_script: Record<string, unknown>
   overrides: Record<string, string | null>
+  prompt_overrides: Record<string, Partial<AgentRoleParamConfig>>
   global_bindings: Record<string, string | null>
   agent_models: AgentRoleBindingView[]
+  linked_session: SessionDetailResponse | null
+  steps: PipelineStepArtifact[]
+  logs_count: number
   state: PipelineStateSnapshot
   progress: PipelineProgressView
   events: PipelineEventView[]
@@ -493,24 +641,48 @@ export interface PipelineListResponse {
   offset: number
 }
 
+export interface PipelineContainerBindingInput {
+  mode: 'auto_create' | 'bind_existing' | 'none'
+  template?: string | null
+  image?: string | null
+  gpu_ids?: string[]
+  existing_session_id?: string | null
+}
+
 export interface PipelineCreateRequest {
   title: string
   problem_statement?: string
+  execution_mode?: PipelineExecutionMode
   step_mode?: boolean
   budget_config?: Partial<PipelineBudgetConfig> | null
   agent_model_overrides?: Record<string, string | null> | null
+  prompt_overrides?: Record<string, Partial<AgentRoleParamConfig>> | null
+  container_binding?: PipelineContainerBindingInput | null
   stub_script?: Record<string, unknown> | null
 }
 
 export interface PipelineAgentModelsPatch {
   overrides?: Record<string, string | null> | null
   group_overrides?: Record<string, string | null> | null
+  prompt_overrides?: Record<string, Partial<AgentRoleParamConfig> | null> | null
   reset?: boolean
 }
 
 export interface PipelineAgentModelsResponse {
   run_id: string
   overrides: Record<string, string | null>
+  prompt_overrides: Record<string, Partial<AgentRoleParamConfig>>
   affected_roles: string[]
   items: AgentRoleBindingView[]
+}
+
+export interface StepChatRequest {
+  message: string
+  revise_output?: boolean
+}
+
+export interface StepChatResponse {
+  run_id: string
+  step: PipelineStepArtifact
+  reply: AgentChatMessage
 }
