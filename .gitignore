@@ -41,3 +41,52 @@ frontend/*.local
 .env.local
 scientisttwo.service
 
+
+# ── 补充：缓存 / 依赖 / 环境变量 / 日志（防止误提交）──────────────────────
+# 环境变量与敏感文件（.env.example 模板除外）
+.env.*
+!.env.example
+.npmrc
+
+# 依赖与包管理缓存（node_modules/ 已在上方忽略）
+.npm/
+.pnpm-store/
+.yarn/cache/
+.yarn/install-state.gz
+
+# 构建与类型检查缓存
+*.tsbuildinfo
+.cache/
+.eslintcache
+.stylelintcache
+.turbo/
+.parcel-cache/
+.vite/
+
+# 日志与进程文件
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+server.pid
+
+# 测试覆盖率
+coverage/
+.nyc_output/
+*.lcov
+
+# 临时与编辑器交换文件
+tmp/
+temp/
+*.tmp
+*.swp
+*.swo
+*~
+
+# 操作系统杂项
+ehthumbs.db
+Desktop.ini
+.Spotlight-V100/
+.Trashes/
