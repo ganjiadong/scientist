@@ -35,4 +35,9 @@ Thumbs.db
 # 前端（阶段3 Web 控制台）
 node_modules/
 frontend/.vite/
+frontend/dist/
 frontend/*.local
+.env
+.env.local
+scientisttwo.service
+
