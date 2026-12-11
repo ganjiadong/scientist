@@ -37,7 +37,7 @@ function loadDotEnvIfPresent(): void {
       process.env[key] = val
     }
   } catch (err) {
-    console.warn('[ScientistTwo] Failed to parse .env:', err)
+    console.warn('[Paper Factory] Failed to parse .env:', err)
   }
 }
 
@@ -62,14 +62,15 @@ function createApiRouter(): express.Router {
       ])
       res.json({
         status: 'ok',
-        sqlite_wal_enabled: false,
-        storage_mode: 'atomic-json',
+        sqlite_wal_enabled: true,
+        storage_mode: 'sqlite-wal',
         allowed_cidrs_count: sec.allowed_cidrs.length,
         ip_whitelist_enabled: sec.enabled,
         config_loaded: true,
-        journal_mode: 'atomic-json',
-        database: 'local-data-dir',
-        version: '0.4.0',
+        journal_mode: store.db.journalMode,
+        database: store.db.dbPath,
+        db_migrated_from_json: store.migratedFromJson,
+        version: '0.5.0',
         client_ip: clientIp,
         docker_available: dockerHealth.docker_available,
         docker_version: dockerHealth.docker_version,
@@ -153,6 +154,17 @@ function createApiRouter(): express.Router {
     res.json(saved)
   })
 
+  router.patch('/config/llm-profiles/:name/enabled', (req, res) => {
+    const saved = store.setProfileEnabled(req.params.name, Boolean(req.body?.enabled))
+    res.json(saved)
+  })
+
+  router.post('/config/llm-profiles/:name/duplicate', (req, res) => {
+    const targetName = req.body?.name ? String(req.body.name) : undefined
+    const cloned = store.duplicateProfile(req.params.name, targetName)
+    res.status(201).json(cloned)
+  })
+
   router.delete('/config/llm-profiles', (req, res) => {
     const name = String(req.query.name ?? '')
     store.deleteProfile(name)
@@ -175,13 +187,26 @@ function createApiRouter(): express.Router {
     res.json({ detail: `已删除容器模板: ${name}` })
   })
 
-  router.get('/config/mount-policy', (_req, res) => {
-    res.json(store.mountPolicy.getView())
+  router.get('/config/storage', (_req, res) => {
+    res.json(store.getStorageLayoutView())
   })
 
-  router.put('/config/mount-policy', (req, res) => {
-    const updated = store.mountPolicy.update(req.body?.allowed_roots)
-    res.json(updated)
+  router.get('/config/container-baseline', (_req, res) => {
+    res.json(store.getBaselineConfig())
+  })
+
+  router.put('/config/container-baseline', (req, res) => {
+    res.json(store.saveBaselineConfig(req.body ?? {}))
+  })
+
+  router.post('/storage/share/files/find', (req, res) => {
+    const { glob_pattern = '*', rel_dir = '.', max_results = 400 } = req.body ?? {}
+    res.json(store.findShareFiles(String(glob_pattern), String(rel_dir), Number(max_results)))
+  })
+
+  router.post('/storage/share/files/view', (req, res) => {
+    const { rel_path, start_line = 1, end_line = 2000 } = req.body ?? {}
+    res.json(store.viewShareFile(String(rel_path ?? ''), Number(start_line), Number(end_line)))
   })
 
   // -------------------------------------------------------------------------
@@ -199,6 +224,7 @@ function createApiRouter(): express.Router {
       role_params: roleParams,
       default_binding: bindings[DEFAULT_BINDING_KEY] ?? null,
       profiles: Array.from(store.profiles.keys()),
+      profile_items: store.listProfiles(),
     })
   })
 
@@ -211,6 +237,7 @@ function createApiRouter(): express.Router {
       role_params: roleParams,
       default_binding: bindings[DEFAULT_BINDING_KEY] ?? null,
       profiles: Array.from(store.profiles.keys()),
+      profile_items: store.listProfiles(),
       items: store.getAllRoleBindings(),
     })
   })
@@ -227,14 +254,59 @@ function createApiRouter(): express.Router {
     res.json({ items: all.slice(offset, offset + limit), total: all.length, limit, offset })
   })
 
-  router.post('/projects', (req, res) => {
-    const created = store.createProject(req.body ?? {})
-    res.status(201).json(created)
+  router.post('/projects', async (req, res, next) => {
+    try {
+      const created = await store.createProject(req.body ?? {})
+      res.status(201).json(created)
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.get('/projects/:projectId', (req, res) => {
     const project = store.requireProject(req.params.projectId)
     res.json(store.toProjectDetail(project))
+  })
+
+  router.patch('/projects/:projectId', async (req, res, next) => {
+    try {
+      const updated = await store.updateProject(req.params.projectId, req.body ?? {})
+      res.json(updated)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.post('/projects/:projectId/container/start', async (req, res, next) => {
+    try {
+      res.json(await store.startProjectContainer(req.params.projectId))
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.post('/projects/:projectId/container/stop', async (req, res, next) => {
+    try {
+      res.json(await store.stopProjectContainer(req.params.projectId))
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.post('/projects/:projectId/container/rebuild', async (req, res, next) => {
+    try {
+      res.json(await store.rebuildProjectContainer(req.params.projectId))
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.delete('/projects/:projectId', async (req, res, next) => {
+    try {
+      res.json(await store.deleteProject(req.params.projectId))
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.get('/projects/:projectId/proposals', (req, res) => {
@@ -261,6 +333,11 @@ function createApiRouter(): express.Router {
     res.json(updated)
   })
 
+  router.delete('/projects/:projectId/proposals/:proposalId', (req, res) => {
+    store.deleteProposal(req.params.projectId, req.params.proposalId)
+    res.json({ detail: `已删除方案: ${req.params.proposalId}` })
+  })
+
   router.get('/projects/:projectId/timeline', (req, res) => {
     store.requireProject(req.params.projectId)
     const limit = Number(req.query.limit ?? 100)
@@ -279,51 +356,7 @@ function createApiRouter(): express.Router {
     })
   })
 
-  // -------------------------------------------------------------------------
-  // Research Workspace Files (host research/)
-  // -------------------------------------------------------------------------
-  router.post('/projects/:projectId/research/files/view', (req, res) => {
-    const project = store.requireProject(req.params.projectId)
-    const { rel_path, start_line = 1, end_line = 2000 } = req.body ?? {}
-    res.json(project.researchWorkspace.viewFile(String(rel_path ?? ''), start_line, end_line))
-  })
-
-  router.post('/projects/:projectId/research/files/patch', (req, res) => {
-    const project = store.requireProject(req.params.projectId)
-    const { rel_path, search_block = '', replace_block = '', create_if_missing = false } =
-      req.body ?? {}
-    const result = project.researchWorkspace.applyPatch(
-      String(rel_path ?? ''),
-      String(search_block),
-      String(replace_block),
-      Boolean(create_if_missing),
-    )
-    store.addTimeline(project.id, null, 'research_file_patched', {
-      path: result.path,
-      commit_sha: result.commit_sha,
-    })
-    res.json(result)
-  })
-
-  router.post('/projects/:projectId/research/files/find', (req, res) => {
-    const project = store.requireProject(req.params.projectId)
-    const { glob_pattern = '*', rel_dir = '.', max_results = 400 } = req.body ?? {}
-    res.json(project.researchWorkspace.findFiles(glob_pattern, rel_dir, max_results))
-  })
-
-  router.post('/projects/:projectId/research/files/grep', (req, res) => {
-    const project = store.requireProject(req.params.projectId)
-    const { pattern = '', rel_dir = '.', max_results = 200 } = req.body ?? {}
-    res.json(project.researchWorkspace.grepFiles(String(pattern), rel_dir, max_results))
-  })
-
-  router.post('/projects/:projectId/research/files/rollback', (req, res) => {
-    const project = store.requireProject(req.params.projectId)
-    const { commit_sha = '', remove_untracked = true } = req.body ?? {}
-    const rolled = project.researchWorkspace.rollback(String(commit_sha), Boolean(remove_untracked))
-    store.markDirty()
-    res.json(rolled)
-  })
+  // Host research workspace endpoints removed; all agent & manual operations execute inside 1:1 project containers (/workspace & /share).
 
   // -------------------------------------------------------------------------
   // Sessions & Container Files / Exec
@@ -388,7 +421,7 @@ function createApiRouter(): express.Router {
 
   router.post('/sessions/:sessionId/exec', async (req, res, next) => {
     try {
-      const { cmd, cwd, wait_ms } = req.body ?? {}
+      const { cmd, cwd, wait_ms, source_role } = req.body ?? {}
       if (!cmd || !String(cmd).trim()) {
         res.status(422).json({ detail: '执行命令不能为空' })
         return
@@ -397,6 +430,7 @@ function createApiRouter(): express.Router {
         cmd: String(cmd),
         cwd: cwd ? String(cwd) : undefined,
         wait_ms: typeof wait_ms === 'number' ? wait_ms : undefined,
+        source_role: source_role ? String(source_role) : 'terminal',
       })
       res.json(snapshot)
     } catch (err) {
@@ -465,7 +499,7 @@ function createApiRouter(): express.Router {
   })
 
   // -------------------------------------------------------------------------
-  // ScientistTwo 6-Stage Pipelines (Auto/Manual + Step Chat + Logs)
+  // Paper Factory 6-Stage Pipelines (CRUD / Pause / Restart / Chat / Files)
   // -------------------------------------------------------------------------
   router.get('/projects/:projectId/pipelines', (req, res) => {
     store.requireProject(req.params.projectId)
@@ -495,6 +529,60 @@ function createApiRouter(): express.Router {
     }
     const eventsLimit = Number(req.query.events_limit ?? 400)
     res.json(store.pipelines.toDetail(run, store.getGlobalBindingsRecord(), eventsLimit))
+  })
+
+  router.patch('/pipelines/:runId', (req, res) => {
+    res.json(store.updatePipeline(req.params.runId, req.body ?? {}))
+  })
+
+  router.delete('/pipelines/:runId', async (req, res, next) => {
+    try {
+      res.json(await store.deletePipeline(req.params.runId))
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.post('/pipelines/:runId/restart', async (req, res, next) => {
+    try {
+      const autoStart = Boolean(req.body?.auto_start)
+      const cleanCodeWorkspace = Boolean(req.body?.clean_code_workspace)
+      res.json(await store.restartPipeline(req.params.runId, autoStart, cleanCodeWorkspace))
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.post('/pipelines/:runId/files/view', (req, res) => {
+    const ws = store.getTaskWorkspace(req.params.runId)
+    const { rel_path, start_line = 1, end_line = 2000 } = req.body ?? {}
+    res.json(ws.viewFile(String(rel_path ?? ''), start_line, end_line))
+  })
+
+  router.post('/pipelines/:runId/files/patch', (req, res) => {
+    const ws = store.getTaskWorkspace(req.params.runId)
+    const { rel_path, search_block = '', replace_block = '', create_if_missing = false } =
+      req.body ?? {}
+    const result = ws.applyPatch(
+      String(rel_path ?? ''),
+      String(search_block),
+      String(replace_block),
+      Boolean(create_if_missing),
+    )
+    store.markDirty()
+    res.json(result)
+  })
+
+  router.post('/pipelines/:runId/files/find', (req, res) => {
+    const ws = store.getTaskWorkspace(req.params.runId)
+    const { glob_pattern = '*', rel_dir = '.', max_results = 400 } = req.body ?? {}
+    res.json(ws.findFiles(glob_pattern, rel_dir, max_results))
+  })
+
+  router.post('/pipelines/:runId/files/grep', (req, res) => {
+    const ws = store.getTaskWorkspace(req.params.runId)
+    const { pattern = '', rel_dir = '.', max_results = 200 } = req.body ?? {}
+    res.json(ws.grepFiles(String(pattern), rel_dir, max_results))
   })
 
   router.get('/pipelines/:runId/logs', (req, res) => {
@@ -637,7 +725,7 @@ function createApiRouter(): express.Router {
 
 async function startServer(): Promise<void> {
   await store.reconcileContainers().catch((err) => {
-    console.warn('[ScientistTwo] Container reconciliation warning:', err)
+    console.warn('[Paper Factory] Container reconciliation warning:', err)
   })
   const app = express()
   app.set('trust proxy', true)
@@ -687,7 +775,7 @@ async function startServer(): Promise<void> {
       res.status(typed.status).json({ detail: typed.message })
       return
     }
-    console.error('[ScientistTwo API Error]', err)
+    console.error('[Paper Factory API Error]', err)
     res.status(500).json({ detail: '服务器内部错误' })
   })
 
@@ -742,14 +830,16 @@ async function startServer(): Promise<void> {
 
   const shutdown = () => {
     ipFilter.stopWatcher()
-    store.persistNow()
+    store.close()
     process.exit(0)
   }
   process.on('SIGINT', shutdown)
   process.on('SIGTERM', shutdown)
 
   server.listen(PORT, HOST, () => {
-    console.log(`[ScientistTwo] Server listening on http://${HOST}:${PORT} (dataDir=${store.dataDir})`)
+    console.log(
+      `[Paper Factory] Server listening on http://${HOST}:${PORT} (storageRoot=${store.storageLayout.storage_root})`,
+    )
   })
 }
 

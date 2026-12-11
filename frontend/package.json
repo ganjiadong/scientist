@@ -1,9 +1,9 @@
 {
-  "name": "scientist-two-console",
+  "name": "paper-factory-console",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
-  "description": "ScientistTwo 科研自动实验 Agent 平台 · Web 控制台（阶段3）",
+  "description": "Paper Factory 科研自动化实验平台 · Web 控制台",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",

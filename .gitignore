@@ -1,5 +1,6 @@
-# 运行时数据（含 SQLite、主密钥、项目工作区）
+# 运行时数据与统一存储目录
 data/
+storage/
 # 真实服务配置（由 `scientist-two init-config` 生成，含 scrypt 哈希与 token_secret）
 configs/server.yaml
 configs/default_profiles.yaml
@@ -40,6 +41,7 @@ frontend/*.local
 .env
 .env.local
 scientisttwo.service
+paperfactory.service
 
 
 # ── 补充：缓存 / 依赖 / 环境变量 / 日志（防止误提交）──────────────────────

@@ -84,10 +84,17 @@ export interface PipelineEngineHooks {
     sessionId: string,
     action: ContainerHookAction,
   ) => Promise<ContainerActionExecResult>
+  ensureProjectContainerReady?: (projectId: string) => Promise<string | null>
   getSessionDetail?: (sessionId: string) => SessionDetailResponse | null
-  getResearchSummary?: (projectId: string) => string
+  getTaskSummary?: (projectId: string) => string
   getWorkspaceFiles?: (sessionId: string) => string[]
-  onDirty?: () => void
+  resolveTaskWorkspacePath?: (projectId: string, runId?: string) => string
+  getTaskSharedFiles?: (run: PipelineRecord) => string[]
+  onTaskStepSaved?: (run: PipelineRecord, step: PipelineStepArtifact) => void
+  onTaskCoeSaved?: (run: PipelineRecord, report: CoeAuditReport) => void
+  onTaskResetWorkspace?: (run: PipelineRecord, cleanCodeWorkspace?: boolean) => void
+  onLogAppended?: (runId: string, entry: PipelineLogEntry) => void
+  onDirty?: (runId?: string) => void
 }
 
 export interface PipelineRecord {
@@ -102,6 +109,7 @@ export interface PipelineRecord {
   failed_role_id: string | null
   awaiting_step_id: string | null
   linked_session_id: string | null
+  workspace_path: string
   step_mode: boolean
   error_message: string | null
   created_at: string
@@ -116,12 +124,16 @@ export interface PipelineRecord {
   steps: PipelineStepArtifact[]
   logEntries: PipelineLogEntry[]
   pendingQueue: string[]
+  generation: number
   isExecuting: boolean
   timer: ReturnType<typeof setTimeout> | null
   logListeners: Set<() => void>
 }
 
-export type SerializedPipelineRecord = Omit<PipelineRecord, 'isExecuting' | 'timer' | 'logListeners'>
+export type SerializedPipelineRecord = Omit<
+  PipelineRecord,
+  'isExecuting' | 'timer' | 'logListeners' | 'generation'
+> & { generation?: number }
 
 function nowIso(): string {
   return new Date().toISOString()
@@ -268,6 +280,9 @@ export class PipelineEngine {
     this.runs.clear()
     for (const raw of records) {
       const recoveredStatus: PipelineStatus = raw.status === 'running' ? 'paused' : raw.status
+      const workspacePath =
+        raw.workspace_path ||
+        (this.hooks.resolveTaskWorkspacePath ? this.hooks.resolveTaskWorkspacePath(raw.project_id, raw.id) : '')
       const record: PipelineRecord = {
         ...raw,
         status: recoveredStatus,
@@ -275,6 +290,7 @@ export class PipelineEngine {
         failed_role_id: raw.failed_role_id ?? null,
         awaiting_step_id: raw.awaiting_step_id ?? null,
         linked_session_id: raw.linked_session_id ?? null,
+        workspace_path: workspacePath,
         prompt_overrides: raw.prompt_overrides ?? {},
         steps: Array.isArray(raw.steps) ? raw.steps : [],
         logEntries: Array.isArray(raw.logEntries) ? raw.logEntries : [],
@@ -286,11 +302,23 @@ export class PipelineEngine {
           failed_role_id: raw.failed_role_id ?? raw.state?.failed_role_id ?? null,
           coe_audit: raw.state?.coe_audit ?? null,
         },
+        generation: raw.generation ?? 0,
         isExecuting: false,
         timer: null,
         logListeners: new Set(),
       }
       this.runs.set(record.id, record)
+    }
+  }
+
+  serializeOne(runId: string): SerializedPipelineRecord | null {
+    const r = this.runs.get(runId)
+    if (!r) return null
+    const { isExecuting: _e, timer: _t, logListeners: _l, ...rest } = r
+    return {
+      ...rest,
+      logEntries: rest.logEntries.slice(-2000),
+      events: rest.events.slice(-600),
     }
   }
 
@@ -305,6 +333,39 @@ export class PipelineEngine {
     })
   }
 
+  private buildInitialState(
+    executionMode: PipelineExecutionMode,
+    stepMode: boolean,
+  ): PipelineStateSnapshot {
+    const stageStatus: Record<string, string> = {}
+    for (const s of ALL_STAGES) stageStatus[String(s)] = 'pending'
+    return {
+      status: 'pending',
+      execution_mode: executionMode,
+      current_stage: 1,
+      current_role: null,
+      step_mode: stepMode,
+      limitations: null,
+      seed_ideas: [],
+      good_ideas: [],
+      tested_ideas: [],
+      eliminated_ideas: [],
+      h_best: null,
+      best_artifact: null,
+      comparison: null,
+      peer_reviews: [],
+      meta_reviews: [],
+      integrity: null,
+      coe_audit: null,
+      loops: {},
+      total_agent_calls: 0,
+      stage_status: stageStatus,
+      finished_reason: null,
+      failed_role_id: null,
+      error_message: null,
+    }
+  }
+
   create(params: {
     project_id: string
     title: string
@@ -312,6 +373,7 @@ export class PipelineEngine {
     execution_mode?: PipelineExecutionMode
     step_mode?: boolean
     linked_session_id?: string | null
+    workspace_path?: string
     budget_config?: Partial<PipelineBudgetConfig> | null
     agent_model_overrides?: Record<string, string | null> | null
     prompt_overrides?: Record<string, Partial<AgentRoleParamConfig>> | null
@@ -337,8 +399,11 @@ export class PipelineEngine {
     }
     const executionMode: PipelineExecutionMode =
       params.execution_mode === 'manual' ? 'manual' : 'auto'
-    const stageStatus: Record<string, string> = {}
-    for (const s of ALL_STAGES) stageStatus[String(s)] = 'pending'
+    const workspacePath =
+      params.workspace_path ||
+      (this.hooks.resolveTaskWorkspacePath
+        ? this.hooks.resolveTaskWorkspacePath(params.project_id, id)
+        : '')
 
     const record: PipelineRecord = {
       id,
@@ -352,6 +417,7 @@ export class PipelineEngine {
       failed_role_id: null,
       awaiting_step_id: null,
       linked_session_id: params.linked_session_id ?? null,
+      workspace_path: workspacePath,
       step_mode: Boolean(params.step_mode),
       error_message: null,
       created_at: now,
@@ -365,34 +431,11 @@ export class PipelineEngine {
       steps: [],
       logEntries: [],
       pendingQueue: [...INITIAL_QUEUE],
+      generation: 0,
       isExecuting: false,
       timer: null,
       logListeners: new Set(),
-      state: {
-        status: 'pending',
-        execution_mode: executionMode,
-        current_stage: 1,
-        current_role: null,
-        step_mode: Boolean(params.step_mode),
-        limitations: null,
-        seed_ideas: [],
-        good_ideas: [],
-        tested_ideas: [],
-        eliminated_ideas: [],
-        h_best: null,
-        best_artifact: null,
-        comparison: null,
-        peer_reviews: [],
-        meta_reviews: [],
-        integrity: null,
-        coe_audit: null,
-        loops: {},
-        total_agent_calls: 0,
-        stage_status: stageStatus,
-        finished_reason: null,
-        failed_role_id: null,
-        error_message: null,
-      },
+      state: this.buildInitialState(executionMode, Boolean(params.step_mode)),
     }
     this.runs.set(id, record)
     this.pushLog(
@@ -400,10 +443,109 @@ export class PipelineEngine {
       1,
       null,
       'info',
-      `流水线任务已创建 (${executionMode === 'manual' ? '手动审阅模式' : '全自动模式'} · 严格实机模式)${record.linked_session_id ? ` · 绑定容器 ${record.linked_session_id}` : ''}`,
+      `流水线任务已创建 (${executionMode === 'manual' ? '手动审阅模式' : '全自动模式'} · 容器隔离 docker exec 执行)${record.linked_session_id ? ` · 绑定项目容器 ${record.linked_session_id}` : ''}`,
     )
-    this.hooks.onDirty?.()
+    this.hooks.onDirty?.(id)
     return record
+  }
+
+  update(
+    runId: string,
+    patch: {
+      title?: string
+      problem_statement?: string
+      execution_mode?: PipelineExecutionMode
+      step_mode?: boolean
+      budget_config?: Partial<PipelineBudgetConfig> | null
+    },
+  ): PipelineRecord {
+    const run = this.runs.get(runId)
+    if (!run) {
+      throw Object.assign(new Error(`流水线任务不存在: ${runId}`), { status: 404 })
+    }
+    if (patch.title !== undefined) {
+      const cleanTitle = patch.title.trim()
+      if (!cleanTitle) {
+        throw Object.assign(new Error('任务标题不能为空'), { status: 422 })
+      }
+      run.title = cleanTitle
+    }
+    if (patch.problem_statement !== undefined) {
+      run.problem_statement = patch.problem_statement
+    }
+    if (patch.step_mode !== undefined) {
+      run.step_mode = Boolean(patch.step_mode)
+      run.state.step_mode = run.step_mode
+    }
+    if (patch.budget_config) {
+      run.budget = { ...run.budget, ...patch.budget_config }
+    }
+    if (patch.execution_mode === 'auto' || patch.execution_mode === 'manual') {
+      this.setExecutionMode(runId, patch.execution_mode)
+    }
+    run.updated_at = nowIso()
+    this.pushEvent(run, 'pipeline_updated', { title: run.title })
+    this.pushLog(run, run.current_stage, null, 'info', `任务配置已更新：${run.title}`)
+    this.hooks.onDirty?.()
+    return run
+  }
+
+  restart(
+    runId: string,
+    autoStart = false,
+    options?: { keepLinkedSessionId?: string | null; cleanCodeWorkspace?: boolean },
+  ): PipelineRecord {
+    const run = this.runs.get(runId)
+    if (!run) {
+      throw Object.assign(new Error(`流水线任务不存在: ${runId}`), { status: 404 })
+    }
+    this.clearTimer(run)
+    run.generation += 1
+    run.isExecuting = false
+    run.status = 'pending'
+    run.current_stage = 1
+    run.current_role = null
+    run.failed_role_id = null
+    run.awaiting_step_id = null
+    if (options && 'keepLinkedSessionId' in options) {
+      run.linked_session_id = options.keepLinkedSessionId ?? null
+    }
+    run.error_message = null
+    run.stageEntered = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 }
+    run.events = []
+    run.steps = []
+    run.logEntries = []
+    run.pendingQueue = [...INITIAL_QUEUE]
+    run.state = this.buildInitialState(run.execution_mode, run.step_mode)
+    run.updated_at = nowIso()
+
+    this.hooks.onTaskResetWorkspace?.(run, Boolean(options?.cleanCodeWorkspace))
+    this.pushLog(
+      run,
+      1,
+      null,
+      'info',
+      '任务已重启重置：已清空历史步骤、对话记录与阶段产物（/share 共享缓存保留，项目容器就绪）。',
+    )
+    this.pushEvent(run, 'pipeline_restarted', { auto_start: autoStart })
+    this.hooks.onDirty?.(runId)
+    if (autoStart) {
+      return this.control(runId, 'start')
+    }
+    return run
+  }
+
+  delete(runId: string): PipelineRecord {
+    const run = this.runs.get(runId)
+    if (!run) {
+      throw Object.assign(new Error(`流水线任务不存在: ${runId}`), { status: 404 })
+    }
+    this.clearTimer(run)
+    run.generation += 1
+    run.isExecuting = false
+    this.runs.delete(runId)
+    this.hooks.onDirty?.()
+    return run
   }
 
   get(runId: string): PipelineRecord | undefined {
@@ -439,6 +581,7 @@ export class PipelineEngine {
       failed_role_id: run.failed_role_id,
       awaiting_step_id: run.awaiting_step_id,
       linked_session_id: run.linked_session_id,
+      workspace_path: run.workspace_path,
       step_mode: run.step_mode,
       error_message: run.error_message,
       created_at: run.created_at,
@@ -580,6 +723,7 @@ export class PipelineEngine {
     if (run.logEntries.length > 2500) {
       run.logEntries.splice(0, run.logEntries.length - 2500)
     }
+    this.hooks.onLogAppended?.(run.id, entry)
     run.logListeners.forEach((fn) => fn())
     return entry
   }
@@ -988,7 +1132,16 @@ export class PipelineEngine {
       })
       .join('\n')
 
-    const researchCtx = this.hooks.getResearchSummary?.(run.project_id) ?? ''
+    // Ensure 1:1 project container is bound and running before executing any agent step
+    if (this.hooks.ensureProjectContainerReady) {
+      const readySessionId = await this.hooks.ensureProjectContainerReady(run.project_id)
+      if (readySessionId && run.linked_session_id !== readySessionId) {
+        run.linked_session_id = readySessionId
+      }
+    }
+
+    const taskSummary = this.hooks.getTaskSummary?.(run.project_id) ?? ''
+    const taskSharedFiles = this.hooks.getTaskSharedFiles?.(run) ?? []
     const workspaceFiles =
       run.linked_session_id && this.hooks.getWorkspaceFiles
         ? this.hooks.getWorkspaceFiles(run.linked_session_id)
@@ -1000,14 +1153,16 @@ export class PipelineEngine {
       `问题描述：${run.problem_statement || '自动科研与实验验证'}\n` +
       `当前阶段：Stage ${stage} (${STAGE_LABELS[stage]})\n` +
       `当前角色：${binding.display_name} (${roleId})\n` +
-      (researchCtx ? `宿主机调研区摘要：\n${researchCtx}\n` : '') +
+      (taskSummary ? `项目任务目录摘要 (/workspace/research 等)：\n${taskSummary}\n` : '') +
+      `任务内共享工作目录文件（/workspace 下所有 Agent 共享）：${taskSharedFiles.slice(0, 40).join(', ') || '（空）'}\n` +
       (run.linked_session_id
-        ? `绑定实验容器工作区文件列表：${workspaceFiles.join(', ') || '（空）'}\n`
-        : '未绑定实验容器。\n') +
+        ? `1:1 隔离实验容器已绑定（容器内工作区 /workspace，跨任务共享 HuggingFace/数据集缓存 /share rw）：${workspaceFiles.slice(0, 40).join(', ') || '（空）'}\n`
+        : '未检测到运行的项目实验容器。\n') +
       `最近上游产出与实测结果：\n${prevStepsSummary || '（初始步骤）'}\n\n` +
-      (isCodingRole && run.linked_session_id
-        ? '注意：你当前处于真实实验容器环境，如需修改代码并运行真实实验，请在结构化 JSON 中提供 patches 与 commands 字段，系统会真实落盘并在容器内同步执行命令。\n'
-        : '') +
+      '执行约束：所有文件操作均限定在容器 /workspace 目录下，所有命令行操作（包括文献/数据调研脚本、代码训练、测试验证、绘图与 LaTeX 编译）必须通过容器隔离网关 `docker exec` 在容器内执行，严禁直接修改宿主机。\n' +
+      (isCodingRole
+        ? '你当前处于编程与实验阶段，必须在结构化 JSON 中提供 patches（相对 /workspace 路径，如 workspace/train.py）与 commands 字段，系统会落盘并通过 docker exec 在容器内同步执行。\n'
+        : '如本阶段需要编写调研脚本/分析笔记或运行工具命令（如 curl、python、bibtex、pdflatex），同样请在结构化 JSON 中附带可选的 patches 与 commands 数组，系统将全部通过 docker exec 在项目容器内安全执行。\n') +
       `请给出严谨分析，并在末尾提供 \`\`\`json\n${roleJsonSchemaHint(roleId)}\n\`\`\` 结构化结果。`
 
     const reply = await callLlmChat(
@@ -1034,16 +1189,24 @@ export class PipelineEngine {
     const parsedJson = extractJsonObject(reply)
     const execResults: ContainerActionExecResult[] = []
 
-    // Apply patches & run real Docker commands synchronously when session is linked
-    if (run.linked_session_id && this.hooks.onContainerAction && parsedJson) {
+    // Enforce container execution for ALL stages (Stage 1..6) via unified Container Exec Gateway (docker exec)
+    if (parsedJson) {
       const patches = Array.isArray(parsedJson.patches) ? parsedJson.patches : []
+      const commands = Array.isArray(parsedJson.commands)
+        ? parsedJson.commands.map((c) => String(c ?? '').trim()).filter(Boolean)
+        : []
+
+      if ((patches.length > 0 || commands.length > 0) && (!run.linked_session_id || !this.hooks.onContainerAction)) {
+        throw new Error('项目 1:1 隔离容器未启动或不可用，无法通过 docker exec 执行 Agent 操作。')
+      }
+
       for (const rawPatch of patches) {
         if (!rawPatch || typeof rawPatch !== 'object') continue
         const p = rawPatch as Record<string, unknown>
         const relPath = typeof p.path === 'string' ? p.path.trim() : typeof p.rel_path === 'string' ? p.rel_path.trim() : ''
         const content = typeof p.content === 'string' ? p.content : null
         if (!relPath || content === null) continue
-        const res = await this.hooks.onContainerAction(run.linked_session_id, {
+        const res = await this.hooks.onContainerAction!(run.linked_session_id!, {
           type: 'patch',
           role_id: roleId,
           rel_path: relPath,
@@ -1052,23 +1215,20 @@ export class PipelineEngine {
         })
         execResults.push(res)
         if (!res.ok) {
-          throw new Error(`容器工作区写入补丁失败 (${relPath})：${res.error ?? '未知错误'}`)
+          throw new Error(`容器工作区 (/workspace) 写入补丁失败 (${relPath})：${res.error ?? '未知错误'}`)
         }
         this.pushLog(
           run,
           stage,
           roleId,
           'tool',
-          `[真实文件写入] ${relPath}${res.commit_sha ? ` (git ${res.commit_sha.slice(0, 8)})` : ''}`,
+          `[容器工作区写入] /workspace/${relPath}${res.commit_sha ? ` (git ${res.commit_sha.slice(0, 8)})` : ''}`,
         )
       }
 
-      const commands = Array.isArray(parsedJson.commands)
-        ? parsedJson.commands.map((c) => String(c ?? '').trim()).filter(Boolean)
-        : []
       for (const cmd of commands) {
-        this.pushLog(run, stage, roleId, 'tool', `[真实容器执行] $ ${cmd}`)
-        const res = await this.hooks.onContainerAction(run.linked_session_id, {
+        this.pushLog(run, stage, roleId, 'tool', `[容器隔离 docker exec] $ ${cmd}`)
+        const res = await this.hooks.onContainerAction!(run.linked_session_id!, {
           type: 'exec',
           role_id: roleId,
           cmd,
@@ -1077,7 +1237,7 @@ export class PipelineEngine {
         if (!res.ok || (res.exit_code !== null && res.exit_code !== 0)) {
           const tailSnippet = (res.tail || res.error || '').trim().slice(-600)
           throw new Error(
-            `容器命令执行失败（cmd="${cmd}", exit=${res.exit_code ?? 'n/a'}, status=${res.status ?? 'failed'}）${
+            `容器命令执行失败（docker exec cmd="${cmd}", exit=${res.exit_code ?? 'n/a'}, status=${res.status ?? 'failed'}）${
               tailSnippet ? `:\n${tailSnippet}` : ''
             }`,
           )
@@ -1087,7 +1247,7 @@ export class PipelineEngine {
           stage,
           roleId,
           'tool',
-          `[容器执行完成] $ ${cmd} (exit=${res.exit_code ?? 0}, task=${res.task_id ?? 'n/a'})`,
+          `[docker exec 完成] $ ${cmd} (exit=${res.exit_code ?? 0}, task=${res.task_id ?? 'n/a'})`,
         )
       }
     }
@@ -1139,6 +1299,7 @@ export class PipelineEngine {
     }
 
     run.isExecuting = true
+    const runGeneration = run.generation
     let currentStage = run.current_stage
     let currentRole = ''
     try {
@@ -1177,6 +1338,11 @@ export class PipelineEngine {
       )
 
       const stepRes = await this.runLiveStep(run, roleId, stage)
+
+      // Abort silently if task was restarted or deleted while LLM call was in flight
+      if (run.generation !== runGeneration || !this.runs.has(run.id)) {
+        return false
+      }
 
       if (stepRes.branchQueueInsert && stepRes.branchQueueInsert.length > 0) {
         run.pendingQueue = [...stepRes.branchQueueInsert, ...run.pendingQueue]
@@ -1217,6 +1383,11 @@ export class PipelineEngine {
       run.steps.push(stepArtifact)
       run.state.total_agent_calls += 1
       run.updated_at = nowIso()
+
+      this.hooks.onTaskStepSaved?.(run, stepArtifact)
+      if (roleId === 'method_code_auditor' && run.state.coe_audit) {
+        this.hooks.onTaskCoeSaved?.(run, run.state.coe_audit)
+      }
 
       this.pushLog(
         run,
@@ -1289,6 +1460,9 @@ export class PipelineEngine {
       this.hooks.onDirty?.()
       return true
     } catch (err) {
+      if (run.generation !== runGeneration || !this.runs.has(run.id)) {
+        return false
+      }
       const msg = (err as Error).message || '步骤执行异常'
       if (currentRole) {
         this.pauseOnFailure(run, currentStage, currentRole, msg)
@@ -1414,7 +1588,7 @@ export class PipelineEngine {
 
     if (action === 'pause') {
       this.clearTimer(run)
-      if (run.status === 'running') {
+      if (run.status === 'running' || run.status === 'awaiting_review') {
         run.status = 'paused'
         run.state.status = 'paused'
         this.pushEvent(run, 'pipeline_paused', {

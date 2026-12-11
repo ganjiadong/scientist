@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import type { MountRule } from '../frontend/src/api/types'
+import type { ContainerProxyConfig } from '../frontend/src/api/types'
 
 const execFileAsync = promisify(execFile)
 
@@ -18,18 +18,29 @@ export interface ManagedContainerRow {
   name: string
   state: string
   session_id: string
+  project_id: string
+}
+
+export interface ContainerSecurityOptions {
+  dropAllCaps?: boolean
+  noNewPrivileges?: boolean
+  pidsLimit?: number
+  addHostGateway?: boolean
 }
 
 export interface StartContainerOptions {
   sessionId: string
   projectId: string
+  containerName?: string
   image: string
   gpuIds: string[]
   shmSize: string
   memLimit: string | null
   defaultCwd: string
   workspaceHostPath: string
-  mounts: MountRule[]
+  sharedHostPath: string
+  proxy?: Partial<ContainerProxyConfig>
+  security?: ContainerSecurityOptions
   env: Record<string, string>
   secretEnv: Record<string, string>
 }
@@ -47,6 +58,56 @@ function buildEffectiveCommand(cmd: string, shellPrefix?: string): string {
     return `${prefix} ${cleanCmd}`
   }
   return `${prefix} && ${cleanCmd}`
+}
+
+export function buildSecurityFlagsList(sec?: ContainerSecurityOptions): string[] {
+  const flags: string[] = ['--init']
+  if (sec?.noNewPrivileges !== false) {
+    flags.push('--security-opt=no-new-privileges:true')
+  }
+  if (sec?.dropAllCaps !== false) {
+    flags.push('--cap-drop=ALL')
+  }
+  const pids = Math.max(64, Math.min(8192, Number(sec?.pidsLimit ?? 512) || 512))
+  flags.push(`--pids-limit=${pids}`)
+  if (sec?.addHostGateway !== false) {
+    flags.push('--add-host=host.docker.internal:host-gateway')
+  }
+  return flags
+}
+
+export function buildExternalCliBridgeCommand(containerName: string, cwd = '/workspace'): string {
+  const safeName = containerName.replace(/[^a-zA-Z0-9_.-]/g, '') || 'pf_container'
+  const safeCwd = cwd.trim() || '/workspace'
+  return `docker exec -i -w ${safeCwd} ${safeName} bash -lc "<agent_cmd>"`
+}
+
+export function applyProxyEnv(
+  targetEnv: Record<string, string>,
+  proxy?: Partial<ContainerProxyConfig>,
+): void {
+  if (!proxy) return
+  const http = (proxy.http_proxy ?? '').trim()
+  const https = (proxy.https_proxy ?? '').trim()
+  const all = (proxy.all_proxy ?? '').trim()
+  const noProxy = (proxy.no_proxy ?? '').trim()
+
+  if (http) {
+    targetEnv.HTTP_PROXY = http
+    targetEnv.http_proxy = http
+  }
+  if (https) {
+    targetEnv.HTTPS_PROXY = https
+    targetEnv.https_proxy = https
+  }
+  if (all) {
+    targetEnv.ALL_PROXY = all
+    targetEnv.all_proxy = all
+  }
+  if (noProxy) {
+    targetEnv.NO_PROXY = noProxy
+    targetEnv.no_proxy = noProxy
+  }
 }
 
 export class DockerRuntime {
@@ -100,37 +161,43 @@ export class DockerRuntime {
   }
 
   async listManagedContainers(): Promise<ManagedContainerRow[]> {
-    try {
-      const { stdout } = await execFileAsync(
-        'docker',
-        [
-          'ps',
-          '-a',
-          '--filter',
-          'label=scientisttwo.managed=true',
-          '--format',
-          '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Label "scientisttwo.session_id"}}',
-        ],
-        { timeout: 5000 },
-      )
-      const rows: ManagedContainerRow[] = []
-      for (const line of stdout.split(/\r?\n/)) {
-        const trimmed = line.trim()
-        if (!trimmed) continue
-        const [id = '', name = '', state = '', sessionId = ''] = trimmed.split('\t')
-        if (id) {
-          rows.push({
-            id: id.trim(),
-            name: name.trim(),
-            state: state.trim().toLowerCase(),
-            session_id: sessionId.trim(),
-          })
+    const rows: ManagedContainerRow[] = []
+    const seen = new Set<string>()
+    for (const labelPrefix of ['paperfactory', 'scientisttwo']) {
+      try {
+        const { stdout } = await execFileAsync(
+          'docker',
+          [
+            'ps',
+            '-a',
+            '--filter',
+            `label=${labelPrefix}.managed=true`,
+            '--format',
+            `{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Label "${labelPrefix}.session_id"}}\t{{.Label "${labelPrefix}.project_id"}}`,
+          ],
+          { timeout: 5000 },
+        )
+        for (const line of stdout.split(/\r?\n/)) {
+          const trimmed = line.trim()
+          if (!trimmed) continue
+          const [id = '', name = '', state = '', sessionId = '', projectId = ''] = trimmed.split('\t')
+          const cleanId = id.trim()
+          if (cleanId && !seen.has(cleanId)) {
+            seen.add(cleanId)
+            rows.push({
+              id: cleanId,
+              name: name.trim(),
+              state: state.trim().toLowerCase(),
+              session_id: sessionId.trim(),
+              project_id: projectId.trim(),
+            })
+          }
         }
+      } catch {
+        /* ignore query error */
       }
-      return rows
-    } catch {
-      return []
     }
+    return rows
   }
 
   async getContainerPids(containerId: string): Promise<number[]> {
@@ -162,15 +229,25 @@ export class DockerRuntime {
     return out
   }
 
-  async isContainerRunning(containerId: string): Promise<boolean> {
-    if (!containerId) return false
+  async isContainerRunning(containerIdOrName: string): Promise<boolean> {
+    if (!containerIdOrName) return false
     try {
       const { stdout } = await execFileAsync(
         'docker',
-        ['inspect', '-f', '{{.State.Running}}', containerId],
+        ['inspect', '-f', '{{.State.Running}}', containerIdOrName],
         { timeout: 3000 },
       )
       return stdout.trim() === 'true'
+    } catch {
+      return false
+    }
+  }
+
+  async startExistingContainer(containerIdOrName: string): Promise<boolean> {
+    if (!containerIdOrName) return false
+    try {
+      await execFileAsync('docker', ['start', containerIdOrName], { timeout: 15_000 })
+      return true
     } catch {
       return false
     }
@@ -182,25 +259,37 @@ export class DockerRuntime {
       throw new Error(`Docker 不可用：${health.docker_error ?? '请检查 Docker 服务状态'}`)
     }
 
-    const containerName = `scs_${opts.sessionId}`
+    const containerName = (opts.containerName || `pf_${opts.projectId}`).replace(/[^a-zA-Z0-9_.-]/g, '_')
     const absWorkspace = path.resolve(opts.workspaceHostPath)
+    const absShared = path.resolve(opts.sharedHostPath)
     fs.mkdirSync(absWorkspace, { recursive: true })
+    fs.mkdirSync(path.join(absShared, 'huggingface', 'transformers'), { recursive: true })
+    fs.mkdirSync(path.join(absShared, 'huggingface', 'hub'), { recursive: true })
+    fs.mkdirSync(path.join(absShared, 'datasets'), { recursive: true })
+    fs.mkdirSync(path.join(absShared, 'models', 'torch'), { recursive: true })
 
+    // Clean up any stale container using the same 1:1 project container name
+    await execFileAsync('docker', ['rm', '-f', containerName], { timeout: 5000 }).catch(() => undefined)
+
+    const securityFlags = buildSecurityFlagsList(opts.security)
     const args: string[] = [
       'run',
       '-d',
       '--name',
       containerName,
+      ...securityFlags,
       '--label',
-      'scientisttwo.managed=true',
+      'paperfactory.managed=true',
       '--label',
-      `scientisttwo.session_id=${opts.sessionId}`,
+      `paperfactory.session_id=${opts.sessionId}`,
       '--label',
-      `scientisttwo.project_id=${opts.projectId}`,
+      `paperfactory.project_id=${opts.projectId}`,
       '-w',
       opts.defaultCwd || '/workspace',
       '-v',
       `${absWorkspace}:/workspace:rw`,
+      '-v',
+      `${absShared}:/share:rw`,
     ]
 
     if (opts.shmSize && opts.shmSize.trim()) {
@@ -213,27 +302,29 @@ export class DockerRuntime {
       args.push('--gpus', `device=${opts.gpuIds.join(',')}`)
     }
 
-    for (const m of opts.mounts) {
-      const hostResolved = m.host_path.startsWith('.')
-        ? path.resolve(process.cwd(), m.host_path)
-        : path.resolve(m.host_path)
-      if (!fs.existsSync(hostResolved)) {
-        if (m.mode === 'rw' && m.layer !== 'dataset') {
-          fs.mkdirSync(hostResolved, { recursive: true })
-        } else {
-          throw new Error(`宿主机挂载目录不存在：${hostResolved}`)
-        }
-      }
-      const mode = m.mode === 'ro' ? 'ro' : 'rw'
-      args.push('-v', `${hostResolved}:${m.container_path}:${mode}`)
+    const mergedEnv: Record<string, string> = {
+      HF_HOME: '/share/huggingface',
+      HF_DATASETS_CACHE: '/share/datasets',
+      TRANSFORMERS_CACHE: '/share/huggingface/transformers',
+      HUGGINGFACE_HUB_CACHE: '/share/huggingface/hub',
+      TORCH_HOME: '/share/models/torch',
+      PAPER_FACTORY_SHARED_DIR: '/share',
+      PAPER_FACTORY_TASK_DIR: '/workspace',
     }
 
-    const mergedEnv: Record<string, string> = {
-      ...opts.env,
-      ...opts.secretEnv,
-      SCIENTIST_SESSION_ID: opts.sessionId,
-      SCIENTIST_HOST_GPU_IDS: opts.gpuIds.join(','),
+    applyProxyEnv(mergedEnv, opts.proxy)
+
+    // Never pass host LLM credentials into container env; merge safe container env + template secrets
+    for (const [k, v] of Object.entries(opts.env)) {
+      if (k && v !== undefined) mergedEnv[k] = String(v)
     }
+    for (const [k, v] of Object.entries(opts.secretEnv)) {
+      if (k && v !== undefined && v !== '') mergedEnv[k] = String(v)
+    }
+    mergedEnv.PAPER_FACTORY_SESSION_ID = opts.sessionId
+    mergedEnv.PAPER_FACTORY_PROJECT_ID = opts.projectId
+    mergedEnv.PAPER_FACTORY_HOST_GPU_IDS = opts.gpuIds.join(',')
+
     for (const [k, v] of Object.entries(mergedEnv)) {
       if (!k || v === undefined) continue
       args.push('-e', `${k}=${String(v)}`)
@@ -256,7 +347,6 @@ export class DockerRuntime {
     } catch (err) {
       const typed = err as Error & { stderr?: string }
       const errMsg = (typed.stderr || typed.message || '未知 Docker 启动错误').trim()
-      // Best-effort cleanup if container was created in Created/Error state
       await execFileAsync('docker', ['rm', '-f', containerName], { timeout: 5000 }).catch(
         () => undefined,
       )
@@ -264,16 +354,16 @@ export class DockerRuntime {
     }
   }
 
-  async stopContainer(containerId: string | null, removeContainer: boolean): Promise<void> {
-    if (!containerId) return
+  async stopContainer(containerIdOrName: string | null, removeContainer: boolean): Promise<void> {
+    if (!containerIdOrName) return
     try {
-      await execFileAsync('docker', ['stop', '-t', '10', containerId], { timeout: 15_000 })
+      await execFileAsync('docker', ['stop', '-t', '10', containerIdOrName], { timeout: 15_000 })
     } catch {
       /* ignore missing or already stopped container */
     }
     if (removeContainer) {
       try {
-        await execFileAsync('docker', ['rm', '-f', containerId], { timeout: 10_000 })
+        await execFileAsync('docker', ['rm', '-f', containerIdOrName], { timeout: 10_000 })
       } catch {
         /* ignore */
       }
@@ -291,7 +381,7 @@ export class DockerRuntime {
     onChunk: (chunk: string) => void
     onExit: (result: { exitCode: number | null; signal: string | null; timedOut: boolean }) => void
   }): ContainerExecHandle {
-    const pidFile = `/tmp/.scs_task_${params.taskId}.pid`
+    const pidFile = `/tmp/.pf_task_${params.taskId}.pid`
     const effectiveCmd = buildEffectiveCommand(params.cmd, params.shellPrefix)
 
     const args: string[] = ['exec']
@@ -301,8 +391,8 @@ export class DockerRuntime {
         args.push('-e', `${k}=${String(v)}`)
       }
     }
-    args.push('-e', `SCS_PID_FILE=${pidFile}`)
-    args.push('-e', `SCS_CMD=${effectiveCmd}`)
+    args.push('-e', `PF_PID_FILE=${pidFile}`)
+    args.push('-e', `PF_CMD=${effectiveCmd}`)
     if (params.cwd && params.cwd.trim()) {
       args.push('-w', params.cwd.trim())
     }
@@ -310,7 +400,7 @@ export class DockerRuntime {
       params.containerId,
       '/bin/sh',
       '-c',
-      'if command -v setsid >/dev/null 2>&1; then exec setsid /bin/sh -c \'echo $$ > "$1"; shift; exec /bin/sh -c "$1"\' _ "$SCS_PID_FILE" "$SCS_CMD"; else echo $$ > "$SCS_PID_FILE"; exec /bin/sh -c "$SCS_CMD"; fi',
+      'if command -v setsid >/dev/null 2>&1; then exec setsid /bin/sh -c \'echo $$ > "$1"; shift; exec /bin/sh -c "$1"\' _ "$PF_PID_FILE" "$PF_CMD"; else echo $$ > "$PF_PID_FILE"; exec /bin/sh -c "$PF_CMD"; fi',
     )
 
     const child = spawn('docker', args, {

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# ScientistTwo · 科研实验控制台 一键部署与运维脚本
+# Paper Factory · 科研实验工厂 一键部署与运维脚本
 # 支持命令:
 #   ./deploy.sh [install]   安装依赖、初始化 .env 与数据目录、构建前端并后台启动
 #   ./deploy.sh start       后台启动生产服务
@@ -26,7 +26,7 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
-info()  { echo -e "${CYAN}[ScientistTwo]${NC} $*"; }
+info()  { echo -e "${CYAN}[Paper Factory]${NC} $*"; }
 ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
@@ -43,13 +43,16 @@ load_env() {
   fi
   export PORT="${PORT:-3000}"
   export HOST="${HOST:-0.0.0.0}"
-  export SCIENTIST_DATA_DIR="${SCIENTIST_DATA_DIR:-./data}"
+  export PAPER_FACTORY_STORAGE_ROOT="${PAPER_FACTORY_STORAGE_ROOT:-./storage}"
+  export PAPER_FACTORY_SHARED_SUBDIR="${PAPER_FACTORY_SHARED_SUBDIR:-shared}"
+  export PAPER_FACTORY_TASKS_SUBDIR="${PAPER_FACTORY_TASKS_SUBDIR:-tasks}"
 
-  if [[ "$SCIENTIST_DATA_DIR" = /* ]]; then
-    DATA_DIR="$SCIENTIST_DATA_DIR"
+  if [[ "$PAPER_FACTORY_STORAGE_ROOT" = /* ]]; then
+    STORAGE_ROOT="$PAPER_FACTORY_STORAGE_ROOT"
   else
-    DATA_DIR="$ROOT_DIR/${SCIENTIST_DATA_DIR#./}"
+    STORAGE_ROOT="$ROOT_DIR/${PAPER_FACTORY_STORAGE_ROOT#./}"
   fi
+  DATA_DIR="$STORAGE_ROOT/.meta"
   PID_FILE="$DATA_DIR/server.pid"
   LOG_FILE="$DATA_DIR/server.log"
 }
@@ -81,7 +84,9 @@ init_env_file() {
     else
       cat >"$ENV_FILE" <<'EOF'
 MOBIUS_API_KEY=
-SCIENTIST_DATA_DIR=./data
+PAPER_FACTORY_STORAGE_ROOT=./storage
+PAPER_FACTORY_SHARED_SUBDIR=shared
+PAPER_FACTORY_TASKS_SUBDIR=tasks
 PORT=3000
 HOST=0.0.0.0
 EOF
@@ -151,7 +156,7 @@ start_server() {
     build_app
   fi
 
-  info "正在后台启动 ScientistTwo 生产服务 (http://${HOST}:${PORT})..."
+  info "正在后台启动 Paper Factory 生产服务 (http://${HOST}:${PORT})..."
   NODE_ENV=production nohup "$ROOT_DIR/node_modules/.bin/tsx" "$ROOT_DIR/server.ts" \
     >>"$LOG_FILE" 2>&1 &
   local pid=$!
@@ -200,7 +205,7 @@ stop_server() {
   fi
   local pid
   pid="$(cat "$PID_FILE")"
-  info "正在停止 ScientistTwo 服务 (PID=$pid)..."
+  info "正在停止 Paper Factory 服务 (PID=$pid)..."
   kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -249,11 +254,11 @@ setup_systemd() {
   node_bin="$(command -v node)"
   tsx_bin="$ROOT_DIR/node_modules/.bin/tsx"
   run_user="${SUDO_USER:-$(id -un)}"
-  unit_file="$ROOT_DIR/scientisttwo.service"
+  unit_file="$ROOT_DIR/paperfactory.service"
 
   cat >"$unit_file" <<EOF
 [Unit]
-Description=ScientistTwo Automated Research Console
+Description=Paper Factory Automated Research Platform
 After=network.target
 
 [Service]
@@ -275,15 +280,15 @@ EOF
 
   if [[ "$EUID" -eq 0 ]]; then
     mkdir -p "$DATA_DIR"
-    cp "$unit_file" /etc/systemd/system/scientisttwo.service
+    cp "$unit_file" /etc/systemd/system/paperfactory.service
     systemctl daemon-reload
-    systemctl enable --now scientisttwo.service
-    ok "已安装并启动 systemd 服务: scientisttwo.service"
-    systemctl status scientisttwo.service --no-pager || true
+    systemctl enable --now paperfactory.service
+    ok "已安装并启动 systemd 服务: paperfactory.service"
+    systemctl status paperfactory.service --no-pager || true
   else
     info "如需注册为系统开机自启服务，请以 root 权限执行以下命令："
-    echo "  sudo cp \"$unit_file\" /etc/systemd/system/scientisttwo.service"
-    echo "  sudo systemctl daemon-reload && sudo systemctl enable --now scientisttwo.service"
+    echo "  sudo cp \"$unit_file\" /etc/systemd/system/paperfactory.service"
+    echo "  sudo systemctl daemon-reload && sudo systemctl enable --now paperfactory.service"
   fi
 }
 

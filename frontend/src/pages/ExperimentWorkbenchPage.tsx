@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
   Ban,
+  Bot,
   Boxes,
-  Cpu,
   FileCode2,
+  FolderArchive,
   History,
   Loader2,
   Play,
-  Plus,
   RefreshCw,
+  RotateCw,
+  ShieldCheck,
   Skull,
   Square,
   TerminalSquare,
-  Trash2,
   Workflow,
 } from 'lucide-react'
 
@@ -22,36 +24,36 @@ import {
   containerPatchFile,
   containerRollback,
   containerViewFile,
-  createSession,
-  deleteSession,
   execCommand,
-  fetchGpuLeases,
+  findShareFiles,
+  getProject,
   getSession,
   killTask,
-  listProposals,
+  listPipelines,
   listSessionTasks,
-  listSessions,
   listTimeline,
-  stopSession,
+  rebuildProjectContainer,
+  startProjectContainer,
+  stopProjectContainer,
+  viewShareFile,
 } from '../api'
 import { errorText } from '../api/client'
 import type {
   ContainerTemplateView,
   ExecTaskView,
-  GpuLeaseView,
-  ProposalView,
+  FindResult,
+  PipelineView,
+  ProjectDetailResponse,
   SessionDetailResponse,
-  SessionView,
   TimelineEventView,
+  ViewFileResult,
 } from '../api/types'
 import DiffCard from '../components/DiffCard'
-import EnvEditor from '../components/EnvEditor'
 import FileExplorer from '../components/FileExplorer'
-import Modal from '../components/Modal'
 import StatusBadge from '../components/StatusBadge'
 import TerminalLogViewer from '../components/TerminalLogViewer'
 import type { ToastApi } from '../components/Toast'
-import { cx, formatTime, payloadNumber, payloadString } from '../lib/format'
+import { cx, formatBytes, formatTime, payloadNumber, payloadString, stripLineNumbers } from '../lib/format'
 
 const TIMELINE_PAGE = 100
 const LIVE_REFRESH_MS = 6000
@@ -59,72 +61,84 @@ const LIVE_REFRESH_MS = 6000
 export interface ExperimentWorkbenchPageProps {
   projectId: string | null
   sessionId: string | null
-  templates: ContainerTemplateView[]
+  templates?: ContainerTemplateView[]
   onSessionChange: (sessionId: string | null) => void
+  onProjectsChanged?: () => void
   onOpenPipeline?: (runId: string) => void
   toast: ToastApi
 }
 
-type LeftTab = 'timeline' | 'files'
+type LeftTab = 'timeline' | 'files' | 'share'
+type SourceFilter = 'all' | 'terminal' | 'agent'
+
+function isAgentSource(sourceRole?: string | null): boolean {
+  return Boolean(sourceRole && sourceRole.startsWith('agent:'))
+}
+
+function sourceLabel(sourceRole?: string | null): string {
+  if (!sourceRole || sourceRole === 'terminal') return '手动终端'
+  if (sourceRole.startsWith('agent:')) return sourceRole
+  return sourceRole
+}
 
 export function ExperimentWorkbenchPage({
   projectId,
   sessionId,
-  templates,
   onSessionChange,
+  onProjectsChanged,
   onOpenPipeline,
   toast,
 }: ExperimentWorkbenchPageProps) {
-  const [sessions, setSessions] = useState<SessionView[]>([])
-  const [proposals, setProposals] = useState<ProposalView[]>([])
+  const [projectDetail, setProjectDetail] = useState<ProjectDetailResponse | null>(null)
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null)
+  const [pipelines, setPipelines] = useState<PipelineView[]>([])
   const [tasks, setTasks] = useState<ExecTaskView[]>([])
   const [timeline, setTimeline] = useState<TimelineEventView[]>([])
   const [timelineTotal, setTimelineTotal] = useState(0)
   const [timelineLimit, setTimelineLimit] = useState(TIMELINE_PAGE)
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all')
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
   const [tab, setTab] = useState<LeftTab>('timeline')
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const [execForm, setExecForm] = useState({ cmd: '', cwd: '/workspace', waitMs: 5000 })
-  const [createOpen, setCreateOpen] = useState(false)
-  const [gpuLeases, setGpuLeases] = useState<GpuLeaseView | null>(null)
-  const [createError, setCreateError] = useState<string | null>(null)
-  const [createForm, setCreateForm] = useState({
-    template: '',
-    image: '',
-    gpu_ids: '',
-    shell_prefix: '',
-    source_proposal_id: '',
-    parent_exp_id: '',
-    env: {} as Record<string, string>,
-  })
 
-  useEffect(() => {
-    if (!createOpen) return
-    setCreateError(null)
-    void fetchGpuLeases()
-      .then((leases) => setGpuLeases(leases))
-      .catch(() => undefined)
-  }, [createOpen])
+  // Read-only /share explorer state
+  const [shareDir, setShareDir] = useState('.')
+  const [shareGlob, setShareGlob] = useState('*')
+  const [shareEntries, setShareEntries] = useState<FindResult | null>(null)
+  const [shareLoading, setShareLoading] = useState(false)
+  const [shareError, setShareError] = useState<string | null>(null)
+  const [shareSelected, setShareSelected] = useState<string | null>(null)
+  const [shareView, setShareView] = useState<ViewFileResult | null>(null)
 
-  // ------------------------------------------------------------- 会话列表
-  const loadSessions = useCallback(async () => {
+  const activeSessionId = projectDetail?.container_session_id ?? sessionId
+
+  // ------------------------------------------------------------- 加载 1:1 项目与容器会话
+  const loadProjectContext = useCallback(async () => {
     if (!projectId) {
-      setSessions([])
-      setProposals([])
+      setProjectDetail(null)
+      setDetail(null)
+      setPipelines([])
       return
     }
     try {
-      const [sessionPage, proposalPage] = await Promise.all([
-        listSessions(projectId),
-        listProposals(projectId),
+      const [proj, pipePage] = await Promise.all([
+        getProject(projectId),
+        listPipelines(projectId, 10),
       ])
-      setSessions(sessionPage.items)
-      setProposals(proposalPage.items)
-      if (!sessionId && sessionPage.items.length > 0) {
-        onSessionChange(sessionPage.items[0].id)
+      setProjectDetail(proj)
+      setPipelines(pipePage.items)
+      const targetSessId = proj.container_session_id
+      if (targetSessId && sessionId !== targetSessId) {
+        onSessionChange(targetSessId)
+      }
+      if (proj.container_session) {
+        setDetail(proj.container_session)
+      } else if (targetSessId) {
+        const sess = await getSession(targetSessId)
+        setDetail(sess)
       }
     } catch (caught) {
       setError(errorText(caught))
@@ -132,23 +146,25 @@ export function ExperimentWorkbenchPage({
   }, [onSessionChange, projectId, sessionId])
 
   useEffect(() => {
-    void loadSessions()
-  }, [loadSessions])
+    setActiveTaskId(null)
+    void loadProjectContext()
+  }, [loadProjectContext])
 
-  // ------------------------------------------------------------- 当前会话数据
+  // ------------------------------------------------------------- 实时任务与时间线
   const refreshLive = useCallback(async () => {
-    if (!sessionId) {
-      setDetail(null)
+    if (!projectId || !activeSessionId) {
       setTasks([])
       setTimeline([])
       setTimelineTotal(0)
       return
     }
     try {
-      const [taskPage, timelinePage] = await Promise.all([
-        listSessionTasks(sessionId),
-        listTimeline(projectId ?? '', { sessionId, limit: timelineLimit }),
+      const [taskPage, timelinePage, sess] = await Promise.all([
+        listSessionTasks(activeSessionId, 80, 0),
+        listTimeline(projectId, { sessionId: activeSessionId, limit: timelineLimit }),
+        getSession(activeSessionId),
       ])
+      setDetail(sess)
       setTasks(taskPage.items)
       setTimeline(timelinePage.items)
       setTimelineTotal(timelinePage.total)
@@ -158,33 +174,50 @@ export function ExperimentWorkbenchPage({
     } catch (caught) {
       setError(errorText(caught))
     }
-  }, [activeTaskId, projectId, sessionId, timelineLimit])
+  }, [activeSessionId, activeTaskId, projectId, timelineLimit])
 
   useEffect(() => {
     setError(null)
     void refreshLive()
-    if (!sessionId) return
+    if (!activeSessionId) return
     const timer = window.setInterval(() => void refreshLive(), LIVE_REFRESH_MS)
     return () => window.clearInterval(timer)
-  }, [sessionId, refreshLive])
+  }, [activeSessionId, refreshLive])
+
+  // ------------------------------------------------------------- 只读 /share 目录列表
+  const loadShareFiles = useCallback(
+    async (dir = shareDir, glob = shareGlob) => {
+      setShareLoading(true)
+      setShareError(null)
+      try {
+        const res = await findShareFiles(glob || '*', dir || '.')
+        setShareEntries(res)
+      } catch (caught) {
+        setShareError(errorText(caught))
+      } finally {
+        setShareLoading(false)
+      }
+    },
+    [shareDir, shareGlob],
+  )
 
   useEffect(() => {
-    if (!sessionId) {
-      setDetail(null)
-      return
+    if (tab === 'share' && !shareEntries && !shareLoading) {
+      void loadShareFiles('.', '*')
     }
-    let alive = true
-    getSession(sessionId)
-      .then((result) => {
-        if (alive) setDetail(result)
-      })
-      .catch((caught) => {
-        if (alive) setError(errorText(caught))
-      })
-    return () => {
-      alive = false
+  }, [loadShareFiles, shareEntries, shareLoading, tab])
+
+  const openShareFile = async (relPath: string) => {
+    setShareSelected(relPath)
+    setShareError(null)
+    try {
+      const result = await viewShareFile(relPath, 1, 2000)
+      setShareView(result)
+    } catch (caught) {
+      setShareView(null)
+      setShareError(errorText(caught))
     }
-  }, [sessionId])
+  }
 
   const taskById = useMemo(() => {
     const map = new Map<string, ExecTaskView>()
@@ -192,22 +225,62 @@ export function ExperimentWorkbenchPage({
     return map
   }, [tasks])
 
-  const chronological = useMemo(() => [...timeline].reverse(), [timeline])
+  const chronological = useMemo(() => {
+    const ordered = [...timeline].reverse()
+    if (sourceFilter === 'all') return ordered
+    return ordered.filter((event) => {
+      if (event.event_type !== 'exec_started' && event.event_type !== 'exec_finished') {
+        return sourceFilter === 'terminal' ? false : true
+      }
+      const taskId = payloadString(event.payload, 'task_id')
+      const payloadRole = payloadString(event.payload, 'source_role')
+      const role = payloadRole || taskById.get(taskId)?.source_role || 'terminal'
+      return sourceFilter === 'agent' ? isAgentSource(role) : !isAgentSource(role)
+    })
+  }, [sourceFilter, taskById, timeline])
 
-  // ------------------------------------------------------------- 动作
+  // ------------------------------------------------------------- 1:1 容器启停与重建
+  const runContainerAction = async (action: 'start' | 'stop' | 'rebuild') => {
+    if (!projectId) return
+    setBusy(action)
+    setError(null)
+    try {
+      const res =
+        action === 'start'
+          ? await startProjectContainer(projectId)
+          : action === 'stop'
+            ? await stopProjectContainer(projectId)
+            : await rebuildProjectContainer(projectId)
+      if (res.error) {
+        toast.push(`${res.detail}：${res.error}`, 'error')
+      } else {
+        toast.push(res.detail, 'success')
+      }
+      onProjectsChanged?.()
+      await loadProjectContext()
+      await refreshLive()
+    } catch (caught) {
+      setError(errorText(caught))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  // ------------------------------------------------------------- 执行与终止
   const submitExec = async () => {
-    if (!sessionId || !execForm.cmd.trim()) return
+    if (!activeSessionId || !execForm.cmd.trim()) return
     setBusy('exec')
     setError(null)
     try {
-      const snapshot = await execCommand(sessionId, {
+      const snapshot = await execCommand(activeSessionId, {
         cmd: execForm.cmd,
         cwd: execForm.cwd || '/workspace',
         wait_ms: execForm.waitMs,
+        source_role: 'terminal',
       })
       setActiveTaskId(snapshot.task_id)
       toast.push(
-        `命令已提交：${snapshot.status}${snapshot.exit_code !== null ? ` (exit=${snapshot.exit_code})` : ''}`,
+        `docker exec 已提交：${snapshot.status}${snapshot.exit_code !== null ? ` (exit=${snapshot.exit_code})` : ''}`,
         snapshot.status === 'failed' ? 'error' : 'success',
       )
       setExecForm({ ...execForm, cmd: '' })
@@ -233,76 +306,15 @@ export function ExperimentWorkbenchPage({
     }
   }
 
-  const stopContainer = async () => {
-    if (!sessionId) return
-    setBusy('stop')
-    try {
-      const result = await stopSession(sessionId, { remove_container: false })
-      toast.push(`容器已停止，释放 GPU：${result.released_gpus.join(',') || '无'}`, 'success')
-      await loadSessions()
-      await refreshLive()
-    } catch (caught) {
-      setError(errorText(caught))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  const removeContainer = async () => {
-    if (!sessionId) return
-    setBusy('delete')
-    try {
-      await deleteSession(sessionId)
-      toast.push('容器已清理（工作区与日志保留）', 'success')
-      await loadSessions()
-      onSessionChange(null)
-    } catch (caught) {
-      setError(errorText(caught))
-    } finally {
-      setBusy(null)
-    }
-  }
-
   const rollback = async (commitSha: string) => {
-    if (!sessionId) return
+    if (!activeSessionId) return
     setBusy('rollback')
     try {
-      const result = await containerRollback(sessionId, commitSha)
+      const result = await containerRollback(activeSessionId, commitSha)
       toast.push(`已回滚到 ${result.commit_sha.slice(0, 10)}`, 'success')
       await refreshLive()
     } catch (caught) {
       setError(errorText(caught))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  const submitCreateSession = async () => {
-    if (!projectId) return
-    setBusy('create')
-    setCreateError(null)
-    try {
-      const gpuIds = createForm.gpu_ids
-        .split(',')
-        .map((item) => item.trim())
-        .filter(Boolean)
-      const created = await createSession(projectId, {
-        template: createForm.template || null,
-        image: createForm.image || null,
-        gpu_ids: gpuIds,
-        shell_prefix: createForm.shell_prefix || null,
-        env: Object.keys(createForm.env).length ? createForm.env : null,
-        source_proposal_id: createForm.source_proposal_id || null,
-        parent_exp_id: createForm.parent_exp_id || null,
-      })
-      toast.push(`实验会话已创建：${created.container_id ?? created.id}`, 'success')
-      setCreateOpen(false)
-      await loadSessions()
-      onSessionChange(created.id)
-    } catch (caught) {
-      const msg = errorText(caught)
-      setCreateError(msg)
-      toast.push(msg, 'error')
     } finally {
       setBusy(null)
     }
@@ -316,82 +328,118 @@ export function ExperimentWorkbenchPage({
   // ------------------------------------------------------------- 渲染
   if (!projectId) {
     return (
-      <div className="card m-3 p-4 text-xs text-ink-500">请先在「项目与研究树」选择一个项目。</div>
+      <div className="card m-3 p-4 text-xs text-ink-500">请先在「项目与容器」选择一个科研项目。</div>
     )
   }
 
   const activeTask = activeTaskId ? taskById.get(activeTaskId) : undefined
+  const activePipeline = pipelines[0] ?? null
+  const containerStatus = projectDetail?.container_status ?? detail?.status ?? 'stopped'
+  const proxyCfg = projectDetail?.container_spec?.proxy
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* 顶部会话栏 */}
+      {/* 顶部：1:1 项目容器栏 */}
       <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-2">
         <Boxes className="h-3.5 w-3.5 text-sky-400" />
-        <select
-          className="input !w-72 !py-1 font-mono text-[11px]"
-          value={sessionId ?? ''}
-          onChange={(event) => onSessionChange(event.target.value || null)}
+        <span className="text-xs font-semibold text-ink-900">
+          {projectDetail?.name ?? projectId}
+        </span>
+        <span className="chip border-line bg-surface font-mono text-[10px] text-sky-300">
+          {projectDetail?.container_name ?? `pf_${projectId}`}
+        </span>
+        <StatusBadge status={containerStatus} />
+
+        {projectDetail?.config_dirty && (
+          <span className="chip border-amber-500/45 bg-amber-500/15 text-[10px] text-amber-200">
+            <AlertTriangle className="h-3 w-3 text-amber-400" />
+            配置已修改待重建
+          </span>
+        )}
+
+        {containerStatus === 'running' ? (
+          <button
+            type="button"
+            className="btn !py-1"
+            onClick={() => void runContainerAction('stop')}
+            disabled={busy !== null}
+          >
+            {busy === 'stop' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
+            停止容器
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-primary !py-1"
+            onClick={() => void runContainerAction('start')}
+            disabled={busy !== null}
+          >
+            {busy === 'start' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+            启动容器
+          </button>
+        )}
+
+        <button
+          type="button"
+          className={cx(
+            'btn !py-1',
+            projectDetail?.config_dirty &&
+              'border-amber-400/50 bg-amber-500 font-semibold text-slate-950 hover:bg-amber-400',
+          )}
+          onClick={() => void runContainerAction('rebuild')}
+          disabled={busy !== null}
+          title="应用最新 GPU/代理/环境变量并重建容器（保留 /workspace 与 /share 文件）"
         >
-          <option value="">（未选择实验会话）</option>
-          {sessions.map((session) => (
-            <option key={session.id} value={session.id}>
-              {session.id.slice(0, 10)} · {session.status} ·{' '}
-              {detail && detail.id === session.id
-                ? (detail.effective_config.image ?? '')
-                : formatTime(session.created_at)}
-            </option>
-          ))}
-        </select>
-        <button type="button" className="btn !py-1" onClick={() => setCreateOpen(true)}>
-          <Plus className="h-3 w-3" />
-          新建实验会话
+          {busy === 'rebuild' ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <RotateCw className="h-3 w-3" />
+          )}
+          {projectDetail?.config_dirty ? '应用配置并重建容器' : '重建容器'}
         </button>
-        {sessionId && (
-          <>
+
+        <button
+          type="button"
+          className="btn btn-ghost !py-1"
+          onClick={() => {
+            void loadProjectContext()
+            void refreshLive()
+          }}
+        >
+          <RefreshCw className="h-3 w-3" />
+          刷新
+        </button>
+
+        <div className="ml-auto flex flex-wrap items-center gap-2 text-[10px] text-ink-500">
+          {activePipeline && onOpenPipeline && (
             <button
               type="button"
-              className="btn !py-1"
-              onClick={() => void stopContainer()}
-              disabled={busy !== null}
+              className="btn !border-sky-500/35 !bg-sky-500/15 !py-0.5 !text-[10px] !text-sky-300"
+              onClick={() => onOpenPipeline(activePipeline.id)}
             >
-              {busy === 'stop' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
-              Stop
+              <Workflow className="h-3 w-3" />
+              流水线：{activePipeline.title}
             </button>
-            <button
-              type="button"
-              className="btn btn-danger !py-1"
-              onClick={() => void removeContainer()}
-              disabled={busy !== null}
-            >
-              {busy === 'delete' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
-              Delete
-            </button>
-            <button type="button" className="btn btn-ghost !py-1" onClick={() => void refreshLive()}>
-              <RefreshCw className="h-3 w-3" />
-              刷新
-            </button>
-          </>
-        )}
-        {detail && (
-          <div className="ml-auto flex flex-wrap items-center gap-2 text-[10px] text-ink-500">
-            {detail.pipeline_run_id && onOpenPipeline && (
-              <button
-                type="button"
-                className="btn !border-sky-500/35 !bg-sky-500/15 !py-0.5 !text-[10px] !text-sky-300"
-                onClick={() => onOpenPipeline(detail.pipeline_run_id!)}
-              >
-                <Workflow className="h-3 w-3" />
-                返回关联流水线 {detail.pipeline_run_id.slice(0, 10)}
-              </button>
-            )}
-            <StatusBadge status={detail.status} />
-            <span className="font-mono">容器 {detail.container_id?.slice(0, 12) ?? '—'}</span>
-            <span className="font-mono">GPU {detail.gpu_ids.join(',') || '—'}</span>
-            <span className="truncate font-mono" title={detail.effective_config.image ?? ''}>
-              {detail.effective_config.image ?? '—'}
+          )}
+          <span className="inline-flex items-center gap-1 font-mono text-emerald-300">
+            <ShieldCheck className="h-3 w-3" />
+            docker exec 沙箱
+          </span>
+          <span className="font-mono">
+            GPU {(detail?.gpu_ids ?? projectDetail?.container_spec?.gpu_ids ?? []).join(',') || 'CPU'}
+          </span>
+          {(proxyCfg?.http_proxy || proxyCfg?.https_proxy) && (
+            <span className="chip border-line bg-surface !py-0 font-mono text-[9px] text-ink-700">
+              Proxy 已启用
             </span>
-          </div>
-        )}
+          )}
+          <span
+            className="max-w-[200px] truncate font-mono"
+            title={detail?.effective_config.image ?? projectDetail?.container_spec.image ?? ''}
+          >
+            {detail?.effective_config.image ?? projectDetail?.container_spec.image ?? '—'}
+          </span>
+        </div>
       </div>
 
       {error && (
@@ -401,8 +449,8 @@ export function ExperimentWorkbenchPage({
       )}
 
       <div className="flex min-h-0 flex-1">
-        {/* 左栏 */}
-        <div className="flex w-[46%] min-w-[400px] flex-col border-r border-line">
+        {/* 左栏：执行时间线 / 工作区 / 只读共享缓存 */}
+        <div className="flex w-[47%] min-w-[420px] flex-col border-r border-line">
           <div className="flex items-center gap-1 border-b border-line bg-panel px-2 py-1.5">
             <button
               type="button"
@@ -418,47 +466,82 @@ export function ExperimentWorkbenchPage({
               onClick={() => setTab('files')}
             >
               <FileCode2 className="h-3.5 w-3.5" />
-              工作区文件
+              工作区 (/workspace)
             </button>
-            <span className="ml-auto text-[10px] text-ink-500">
-              {timeline.length}/{timelineTotal} 事件
-            </span>
+            <button
+              type="button"
+              className={cx('tab', tab === 'share' && 'tab-active')}
+              onClick={() => setTab('share')}
+            >
+              <FolderArchive className="h-3.5 w-3.5" />
+              共享缓存 (/share 只读)
+            </button>
+            {tab === 'timeline' && (
+              <span className="ml-auto text-[10px] text-ink-500">
+                {chronological.length}/{timelineTotal} 事件
+              </span>
+            )}
           </div>
 
-          {tab === 'timeline' ? (
-            <div className="min-h-0 flex-1 space-y-1.5 overflow-auto p-2">
-              {!sessionId && (
-                <div className="card p-3 text-[11px] text-ink-500">
-                  请选择或新建一个实验会话。
-                </div>
-              )}
-              {sessionId && chronological.length === 0 && (
-                <div className="card p-3 text-[11px] text-ink-500">暂无时间线事件。</div>
-              )}
-              {chronological.map((event) => renderEvent(event, taskById, focusTask, rollback, busy))}
-              {timelineTotal > timeline.length && (
-                <button
-                  type="button"
-                  className="btn w-full justify-center !py-1"
-                  onClick={() => setTimelineLimit((value) => Math.min(value + TIMELINE_PAGE, 500))}
-                >
-                  加载更早事件（+{TIMELINE_PAGE}）
-                </button>
-              )}
-            </div>
-          ) : (
+          {tab === 'timeline' && (
+            <>
+              <div className="flex items-center gap-1.5 border-b border-line bg-surface/40 px-2.5 py-1.5 text-[10px]">
+                <span className="text-ink-500">来源筛选：</span>
+                {(
+                  [
+                    ['all', '全部'],
+                    ['agent', 'Agent docker exec'],
+                    ['terminal', '手动终端'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setSourceFilter(key)}
+                    className={cx(
+                      'rounded border px-2 py-0.5 transition',
+                      sourceFilter === key
+                        ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                        : 'border-line bg-panel text-ink-500 hover:text-ink-900',
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="min-h-0 flex-1 space-y-1.5 overflow-auto p-2">
+                {chronological.length === 0 && (
+                  <div className="card p-3 text-[11px] text-ink-500">
+                    暂无匹配的容器执行事件。在右侧运行命令或启动 Agent 流水线后，所有 docker exec 与文件改动将实时显示在此。
+                  </div>
+                )}
+                {chronological.map((event) => renderEvent(event, taskById, focusTask, rollback, busy))}
+                {timelineTotal > timeline.length && (
+                  <button
+                    type="button"
+                    className="btn w-full justify-center !py-1"
+                    onClick={() => setTimelineLimit((value) => Math.min(value + TIMELINE_PAGE, 500))}
+                  >
+                    加载更早事件（+{TIMELINE_PAGE}）
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
+          {tab === 'files' && (
             <div className="min-h-0 flex-1 p-2">
               <FileExplorer
-                rootLabel={sessionId ? `/workspace（会话 ${sessionId.slice(0, 8)}）` : '/workspace'}
-                disabled={!sessionId}
-                hint="容器内 /workspace 的相对路径；保存通过 apply_patch（唯一命中）"
-                onList={(relDir, pattern) => containerFindFiles(sessionId ?? '', pattern, relDir)}
-                onView={(relPath) => containerViewFile(sessionId ?? '', relPath, 1, 20000)}
-                onSave={(payload) => containerPatchFile(sessionId ?? '', payload)}
-                onGrep={(pattern) => containerGrep(sessionId ?? '', pattern)}
+                rootLabel={projectDetail?.workspace.task_dir || '/workspace'}
+                disabled={!activeSessionId}
+                hint="读写容器挂载的 /workspace（含 research / workspace / stages / artifacts / logs），Agent 同享此目录"
+                onList={(relDir, pattern) => containerFindFiles(activeSessionId ?? '', pattern, relDir)}
+                onView={(relPath) => containerViewFile(activeSessionId ?? '', relPath, 1, 20000)}
+                onSave={(payload) => containerPatchFile(activeSessionId ?? '', payload)}
+                onGrep={(pattern) => containerGrep(activeSessionId ?? '', pattern)}
                 onSaved={(result) => {
                   toast.push(
-                    `已保存 ${result.path}${result.commit_sha ? ` · commit ${result.commit_sha.slice(0, 10)}` : ''}`,
+                    `已保存 /workspace/${result.path}${result.commit_sha ? ` · commit ${result.commit_sha.slice(0, 10)}` : ''}`,
                     'success',
                   )
                   void refreshLive()
@@ -466,24 +549,122 @@ export function ExperimentWorkbenchPage({
               />
             </div>
           )}
+
+          {tab === 'share' && (
+            <div className="flex min-h-0 flex-1 gap-2 p-2">
+              <div className="flex w-60 shrink-0 flex-col gap-2">
+                <div className="card p-2">
+                  <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-ink-700">
+                    <FolderArchive className="h-3.5 w-3.5 text-violet-400" />
+                    <span>/share（只读检视）</span>
+                  </div>
+                  <div className="flex gap-1">
+                    <input
+                      className="input !py-1 font-mono text-[11px]"
+                      value={shareDir}
+                      onChange={(e) => setShareDir(e.target.value)}
+                      placeholder="."
+                      title="相对路径（如 huggingface 或 datasets）"
+                    />
+                    <input
+                      className="input !w-16 !py-1 font-mono text-[11px]"
+                      value={shareGlob}
+                      onChange={(e) => setShareGlob(e.target.value)}
+                      placeholder="*"
+                      title="glob 模式"
+                    />
+                    <button
+                      type="button"
+                      className="btn !px-1.5 !py-1"
+                      onClick={() => void loadShareFiles()}
+                      disabled={shareLoading}
+                      title="刷新共享缓存列表"
+                    >
+                      <RefreshCw className={cx('h-3 w-3', shareLoading && 'animate-spin')} />
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[10px] leading-snug text-ink-500">
+                    宿主机共享目录在容器内以 <code className="font-mono text-violet-300">/share</code> (rw) 挂载供下载 HF 模型与数据集；此处界面仅提供安全只读检视。
+                  </p>
+                </div>
+
+                <div className="card min-h-0 flex-1 overflow-auto p-1">
+                  {shareLoading && <div className="p-2 text-[11px] text-ink-500">检索 /share 中…</div>}
+                  {!shareLoading && shareEntries && shareEntries.entries.length === 0 && (
+                    <div className="p-2 text-[11px] text-ink-500">
+                      共享缓存目录暂无文件（容器内运行 huggingface / datasets 后自动写入）
+                    </div>
+                  )}
+                  {shareEntries?.entries.map((entry) => (
+                    <button
+                      key={entry.path}
+                      type="button"
+                      onClick={() => void openShareFile(entry.path)}
+                      className={cx(
+                        'flex w-full items-center gap-1 truncate rounded px-1.5 py-1 text-left font-mono text-[11px] transition',
+                        shareSelected === entry.path
+                          ? 'bg-violet-500/20 text-violet-200 ring-1 ring-violet-500/35'
+                          : 'text-ink-700 hover:bg-surface',
+                      )}
+                      title={entry.path}
+                    >
+                      <span className="truncate">{entry.path}</span>
+                      <span className="ml-auto shrink-0 text-[10px] text-ink-300">
+                        {formatBytes(entry.size_bytes)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex min-w-0 flex-1 flex-col gap-2">
+                <div className="card flex items-center gap-2 px-2.5 py-1.5">
+                  <span className="truncate font-mono text-[11px] text-ink-700">
+                    {shareSelected ? `/share/${shareSelected}` : '未选择文件'}
+                  </span>
+                  {shareView && (
+                    <span className="ml-auto shrink-0 text-[10px] text-ink-500">
+                      {shareView.total_lines} 行 · {formatBytes(shareView.size_bytes)} · 只读
+                    </span>
+                  )}
+                </div>
+                {shareError && (
+                  <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-[11px] text-rose-300">
+                    {shareError}
+                  </div>
+                )}
+                <div className="card min-h-0 flex-1 overflow-hidden">
+                  <textarea
+                    className="h-full w-full resize-none border-0 bg-console-bg p-3 font-mono text-[11px] leading-[1.6] text-ink-900 outline-none placeholder:text-ink-300"
+                    readOnly
+                    spellCheck={false}
+                    value={shareView ? stripLineNumbers(shareView.content) : ''}
+                    placeholder="从左侧选择 /share 中的模型配置或元数据文件进行只读预览"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* 右栏 */}
+        {/* 右栏：docker exec 控制台与实时终端 */}
         <div className="flex min-w-0 flex-1 flex-col gap-2 p-2">
-          <div className="card space-y-1.5 px-2 py-2">
+          <div className="card space-y-1.5 px-2.5 py-2">
             <div className="flex items-center gap-1.5">
-              <TerminalSquare className="h-3.5 w-3.5 text-ink-500" />
-              <span className="text-[11px] font-medium text-ink-900">快捷命令</span>
+              <TerminalSquare className="h-3.5 w-3.5 text-sky-400" />
+              <span className="text-[11px] font-medium text-ink-900">
+                docker exec 容器内指令执行
+              </span>
               <span className="text-[10px] text-ink-500">
-                wait_ms 内完成则同步返回，否则立即返回 running 并由下方终端流式续传
+                所有命令均严格封装于当前项目 1:1 容器内执行；若容器尚未启动将拒绝执行并提示先启动
               </span>
             </div>
             <div className="flex items-center gap-1.5">
               <input
                 className="input flex-1 font-mono text-[11px]"
-                placeholder="例如 python train.py --epochs 3"
+                placeholder="例如 nvidia-smi && python workspace/train.py --epochs 1"
                 value={execForm.cmd}
-                disabled={!sessionId}
+                disabled={!activeSessionId}
                 onChange={(event) => setExecForm({ ...execForm, cmd: event.target.value })}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') void submitExec()
@@ -492,9 +673,9 @@ export function ExperimentWorkbenchPage({
               <input
                 className="input !w-32 font-mono text-[11px]"
                 value={execForm.cwd}
-                disabled={!sessionId}
+                disabled={!activeSessionId}
                 onChange={(event) => setExecForm({ ...execForm, cwd: event.target.value })}
-                title="工作目录"
+                title="容器内工作目录（/workspace 或 /share）"
               />
               <input
                 className="input !w-20 font-mono text-[11px]"
@@ -503,7 +684,7 @@ export function ExperimentWorkbenchPage({
                 max={600000}
                 step={500}
                 value={execForm.waitMs}
-                disabled={!sessionId}
+                disabled={!activeSessionId}
                 onChange={(event) =>
                   setExecForm({ ...execForm, waitMs: Number(event.target.value) || 0 })
                 }
@@ -512,7 +693,7 @@ export function ExperimentWorkbenchPage({
               <button
                 type="button"
                 className="btn btn-primary !py-1"
-                disabled={!sessionId || !execForm.cmd.trim() || busy !== null}
+                disabled={!activeSessionId || !execForm.cmd.trim() || busy !== null}
                 onClick={() => void submitExec()}
               >
                 {busy === 'exec' ? (
@@ -525,16 +706,16 @@ export function ExperimentWorkbenchPage({
             </div>
             <div className="flex items-center gap-1.5">
               <select
-                className="input !w-72 !py-1 font-mono text-[10px]"
+                className="input !w-80 !py-1 font-mono text-[10px]"
                 value={activeTaskId ?? ''}
                 onChange={(event) => setActiveTaskId(event.target.value || null)}
                 disabled={tasks.length === 0}
               >
-                <option value="">（选择任务查看日志）</option>
+                <option value="">（选择历史 exec 任务查看终端流）</option>
                 {tasks.map((task) => (
                   <option key={task.id} value={task.id}>
-                    {task.id.slice(0, 8)} · {task.status}
-                    {task.exit_code !== null ? ` (${task.exit_code})` : ''} · {task.command.slice(0, 40)}
+                    [{sourceLabel(task.source_role)}] {task.id.slice(0, 8)} · {task.status}
+                    {task.exit_code !== null ? ` (${task.exit_code})` : ''} · {task.command.slice(0, 36)}
                   </option>
                 ))}
               </select>
@@ -553,7 +734,7 @@ export function ExperimentWorkbenchPage({
               </button>
               {activeTask && (
                 <span className="truncate text-[10px] text-ink-500" title={activeTask.cwd}>
-                  {activeTask.status} · {activeTask.cwd}
+                  [{sourceLabel(activeTask.source_role)}] {activeTask.status} · {activeTask.cwd}
                 </span>
               )}
             </div>
@@ -564,206 +745,12 @@ export function ExperimentWorkbenchPage({
           </div>
         </div>
       </div>
-
-      <Modal
-        open={createOpen}
-        title="新建实验会话"
-        description="基于真实 Docker 与本机 NVIDIA GPU 启动实验容器，支持模板覆盖、GPU 选择与工作区挂载"
-        onClose={() => setCreateOpen(false)}
-        footer={
-          <>
-            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy !== null}
-              onClick={() => void submitCreateSession()}
-            >
-              {busy === 'create' && <Loader2 className="h-3 w-3 animate-spin" />}
-              创建并启动
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-2.5">
-          {createError && (
-            <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-200">
-              {createError}
-            </div>
-          )}
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="label">容器模板</label>
-              <select
-                className="input"
-                value={createForm.template}
-                onChange={(event) => {
-                  const nextName = event.target.value
-                  const tpl = templates.find((t) => t.name === nextName)
-                  setCreateForm({
-                    ...createForm,
-                    template: nextName,
-                    gpu_ids: tpl ? tpl.gpu_ids.join(',') : createForm.gpu_ids,
-                  })
-                }}
-              >
-                <option value="">（不指定）</option>
-                {templates.map((template) => (
-                  <option key={template.name} value={template.name}>
-                    {template.name} · {template.image}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="label">覆盖镜像（可选）</label>
-              <input
-                className="input font-mono text-[11px]"
-                placeholder="pytorch/pytorch:2.3.0-cuda12.1"
-                value={createForm.image}
-                onChange={(event) => setCreateForm({ ...createForm, image: event.target.value })}
-              />
-            </div>
-            <div className="col-span-2 rounded-md border border-line bg-surface/50 p-2">
-              <div className="mb-1.5 flex items-center gap-2">
-                <Cpu className="h-3.5 w-3.5 text-sky-400" />
-                <span className="text-[11px] font-semibold text-ink-900">分配 GPU（留空 = 纯 CPU 容器）</span>
-                <button
-                  type="button"
-                  className="btn ml-auto !px-2 !py-0.5 text-[10px]"
-                  onClick={() => setCreateForm({ ...createForm, gpu_ids: '' })}
-                >
-                  仅用 CPU
-                </button>
-              </div>
-              {gpuLeases && !gpuLeases.nvidia_available ? (
-                <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
-                  未检测到 NVIDIA 显卡：{gpuLeases.probe_error ?? 'nvidia-smi 不可用'}。请选择 cpu-debug 模板并留空 GPU。
-                </div>
-              ) : gpuLeases && gpuLeases.devices.length > 0 ? (
-                <div className="mb-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                  {gpuLeases.devices.map((dev) => {
-                    const selectedList = createForm.gpu_ids
-                      .split(',')
-                      .map((x) => x.trim())
-                      .filter(Boolean)
-                    const chosen = selectedList.includes(dev.id)
-                    const toggle = () => {
-                      const next = chosen
-                        ? selectedList.filter((x) => x !== dev.id)
-                        : [...selectedList, dev.id]
-                      setCreateForm({ ...createForm, gpu_ids: next.join(',') })
-                    }
-                    return (
-                      <button
-                        key={dev.id}
-                        type="button"
-                        disabled={dev.busy}
-                        onClick={toggle}
-                        className={cx(
-                          'rounded border px-2 py-1 text-left text-[10px] transition disabled:cursor-not-allowed disabled:opacity-45',
-                          chosen
-                            ? 'border-sky-400 bg-sky-500/20 text-sky-200'
-                            : 'border-line bg-panel text-ink-700 hover:border-slate-600',
-                        )}
-                      >
-                        <div className="flex items-center justify-between font-mono font-semibold">
-                          <span>GPU {dev.id}</span>
-                          <span
-                            className={
-                              dev.busy_reason === 'external'
-                                ? 'text-amber-300'
-                                : dev.busy
-                                  ? 'text-sky-300'
-                                  : 'text-emerald-400'
-                            }
-                          >
-                            {dev.busy_reason === 'platform'
-                              ? '平台占用'
-                              : dev.busy_reason === 'external'
-                                ? '外部占用'
-                                : chosen
-                                  ? '已选'
-                                  : '空闲'}
-                          </span>
-                        </div>
-                        <div className="truncate text-[9px] text-ink-500">
-                          {dev.memory_used_mb}/{dev.memory_total_mb}M · {dev.name}
-                        </div>
-                      </button>
-                    )
-                  })}
-                </div>
-              ) : null}
-              <input
-                className="input font-mono text-[11px]"
-                placeholder="手动输入 GPU ID（逗号分隔，例如 0,1，留空为 CPU 模式）"
-                value={createForm.gpu_ids}
-                onChange={(event) => setCreateForm({ ...createForm, gpu_ids: event.target.value })}
-              />
-            </div>
-            <div className="col-span-2">
-              <label className="label">shell_prefix（可选）</label>
-              <input
-                className="input font-mono text-[11px]"
-                placeholder="source /opt/conda/etc/profile.d/conda.sh && conda activate py310 && "
-                value={createForm.shell_prefix}
-                onChange={(event) =>
-                  setCreateForm({ ...createForm, shell_prefix: event.target.value })
-                }
-              />
-            </div>
-            <div>
-              <label className="label">source_proposal_id</label>
-              <select
-                className="input"
-                value={createForm.source_proposal_id}
-                onChange={(event) =>
-                  setCreateForm({ ...createForm, source_proposal_id: event.target.value })
-                }
-              >
-                <option value="">（不绑定方案）</option>
-                {proposals.map((proposal) => (
-                  <option key={proposal.id} value={proposal.id}>
-                    {proposal.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="label">parent_exp_id</label>
-              <select
-                className="input font-mono text-[11px]"
-                value={createForm.parent_exp_id}
-                onChange={(event) =>
-                  setCreateForm({ ...createForm, parent_exp_id: event.target.value })
-                }
-              >
-                <option value="">（无父实验）</option>
-                {sessions.map((session) => (
-                  <option key={session.id} value={session.id}>
-                    {session.id.slice(0, 8)} · {session.status}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-          <EnvEditor
-            label="env 覆盖"
-            hint="逐行 Key-Value 或直接粘贴 .env 文本块"
-            value={createForm.env}
-            onChange={(env) => setCreateForm({ ...createForm, env })}
-          />
-        </div>
-      </Modal>
     </div>
   )
 }
 
 // ---------------------------------------------------------------------------
-// 事件渲染
+// 时间线事件渲染
 // ---------------------------------------------------------------------------
 function renderEvent(
   event: TimelineEventView,
@@ -778,6 +765,8 @@ function renderEvent(
   if (event.event_type === 'exec_started') {
     const taskId = payloadString(payload, 'task_id')
     const task = taskId ? taskById.get(taskId) : undefined
+    const role = payloadString(payload, 'source_role') || task?.source_role || 'terminal'
+    const fromAgent = isAgentSource(role)
     return (
       <button
         key={event.id}
@@ -785,12 +774,26 @@ function renderEvent(
         onClick={() => taskId && focusTask(taskId)}
         className="flex w-full items-start gap-2 rounded-md border border-line bg-panel px-2.5 py-1.5 text-left transition hover:border-sky-500/40"
       >
-        <TerminalSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+        {fromAgent ? (
+          <Bot className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-400" />
+        ) : (
+          <TerminalSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+        )}
         <div className="min-w-0 flex-1">
           <div className="truncate font-mono text-[11px] text-ink-900">
             $ {payloadString(payload, 'command')}
           </div>
-          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-ink-500">
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-ink-500">
+            <span
+              className={cx(
+                'chip !px-1 !py-0 font-mono text-[9px]',
+                fromAgent
+                  ? 'border-violet-500/40 bg-violet-500/15 text-violet-300'
+                  : 'border-line bg-surface text-ink-700',
+              )}
+            >
+              {sourceLabel(role)}
+            </span>
             <StatusBadge status={task?.status ?? 'running'} />
             {task?.exit_code !== null && task?.exit_code !== undefined && (
               <span className="font-mono">exit={task.exit_code}</span>
@@ -813,7 +816,7 @@ function renderEvent(
         className="flex items-center gap-1.5 rounded-md border border-line bg-surface/60 px-2.5 py-1 text-[10px] text-ink-500"
       >
         <Ban className="h-3 w-3" />
-        <span>命令结束</span>
+        <span>docker exec 结束</span>
         <StatusBadge status={status} />
         {exitCode !== null && <span className="font-mono">exit={exitCode}</span>}
         <span className="ml-auto">{time}</span>
@@ -853,9 +856,9 @@ function renderEvent(
     )
   }
 
-  // 其他事件（session_created / session_started / proposal_* …）统一紧凑展示
   const summary =
     payloadString(payload, 'image') ||
+    payloadString(payload, 'container_name') ||
     payloadString(payload, 'container_id') ||
     payloadString(payload, 'title') ||
     payloadString(payload, 'name') ||

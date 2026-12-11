@@ -23,7 +23,6 @@ import ConfigCenterPage from './pages/ConfigCenterPage'
 import ExperimentWorkbenchPage from './pages/ExperimentWorkbenchPage'
 import PipelinePage from './pages/PipelinePage'
 import ProjectsPage from './pages/ProjectsPage'
-import ResearchWorkspacePage from './pages/ResearchWorkspacePage'
 
 const STATUS_POLL_MS = 12000
 
@@ -142,7 +141,7 @@ export default function App() {
   if (!ready) {
     return (
       <div className="flex h-full items-center justify-center bg-canvas text-xs text-ink-500">
-        正在连接 ScientistTwo 服务…
+        正在连接 Paper Factory 服务…
       </div>
     )
   }
@@ -161,8 +160,9 @@ export default function App() {
                 服务端已启用动态 IP 白名单过滤。{ipBlockedDetail || '当前客户端 IP 未被允许访问此控制台。'}
               </p>
               <div className="mt-3 rounded-md border border-line bg-console-bg p-3 font-mono text-[11px] text-ink-700">
-                如需放行，请在部署机器编辑 <span className="text-sky-400">./data/security.json</span>{' '}
-                添加您的 IP/CIDR 或将 <span className="text-sky-400">"enabled": false</span>，保存后即刻热生效，无需重启服务。
+                如需放行，请在部署机器编辑存储根目录下的{' '}
+                <span className="text-sky-400">.meta/security.json</span> 添加您的 IP/CIDR 或将{' '}
+                <span className="text-sky-400">"enabled": false</span>，保存后即刻热生效，无需重启服务。
               </div>
               <button
                 type="button"
@@ -219,13 +219,13 @@ export default function App() {
             toast={toasts}
           />
         )}
-        {view === 'research' && <ResearchWorkspacePage projectId={projectId} toast={toasts} />}
         {view === 'workbench' && (
           <ExperimentWorkbenchPage
             projectId={projectId}
             sessionId={sessionId}
             templates={templates}
             onSessionChange={setSessionId}
+            onProjectsChanged={() => setProjectsVersion((value) => value + 1)}
             onOpenPipeline={openPipeline}
             toast={toasts}
           />

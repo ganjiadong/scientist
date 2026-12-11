@@ -1,5 +1,5 @@
 /**
- * ScientistTwo 后端 API 契约（TypeScript 前后端共用类型）。
+ * Paper Factory 后端 API 契约（TypeScript 前后端共用类型）。
  * 所有时间字段均为 ISO8601 UTC 字符串。
  */
 
@@ -12,6 +12,7 @@ export interface HealthResponse {
   config_loaded: boolean
   journal_mode: string | null
   database: string | null
+  db_migrated_from_json?: string | null
   version: string
   client_ip: string
   docker_available: boolean
@@ -65,24 +66,37 @@ export interface GpuLeaseView {
   checked_at: string
 }
 
-export interface MountRootStatus {
-  path: string
+export interface StoragePathStatus {
+  key: string
+  label: string
+  host_path: string
+  container_path: string | null
   exists: boolean
   writable: boolean
-  from_env: boolean
-  locked: boolean
+  description: string
 }
 
-export interface MountPolicyView {
-  allowed_roots: string[]
-  env_roots: string[]
-  projects_root: string
-  config_path: string
-  root_statuses: MountRootStatus[]
-}
-
-export interface MountPolicyUpdate {
-  allowed_roots: string[]
+export interface StorageLayoutView {
+  storage_root: string
+  env_var_name: string
+  meta_dir: string
+  db_path: string
+  sqlite_wal_enabled: boolean
+  journal_mode: string
+  migrated_from_json: string | null
+  shared_root: string
+  hf_cache_dir: string
+  datasets_dir: string
+  models_dir: string
+  tasks_root: string
+  record_counts: {
+    projects: number
+    sessions: number
+    pipelines: number
+    exec_tasks: number
+    llm_profiles: number
+  }
+  paths: StoragePathStatus[]
 }
 
 // ---------------------------------------------------------------------------
@@ -114,7 +128,7 @@ export interface SecurityPolicyUpdate {
 }
 
 // ---------------------------------------------------------------------------
-// 配置中心：LLM Profile & 连通性测试
+// 配置中心：LLM Profile & 容器基线 & 模板
 // ---------------------------------------------------------------------------
 export interface LLMProfileView {
   name: string
@@ -126,6 +140,7 @@ export interface LLMProfileView {
   http_proxy: string
   timeout_sec: number
   extra_params: Record<string, unknown>
+  enabled: boolean
 }
 
 export interface LLMProfilePayload {
@@ -137,6 +152,7 @@ export interface LLMProfilePayload {
   http_proxy?: string
   timeout_sec?: number
   extra_params?: Record<string, unknown>
+  enabled?: boolean
 }
 
 export interface LlmTestRequest {
@@ -167,6 +183,37 @@ export interface MountRule {
   layer: MountLayer
 }
 
+export interface ContainerProxyConfig {
+  http_proxy: string
+  https_proxy: string
+  all_proxy: string
+  no_proxy: string
+}
+
+export interface ProjectContainerSpec {
+  template: string | null
+  image: string
+  gpu_ids: string[]
+  shm_size: string
+  mem_limit: string | null
+  timeout_sec: number
+  shell_prefix: string
+  default_cwd: string
+  proxy: ContainerProxyConfig
+  env: Record<string, string>
+}
+
+export interface ContainerBaselineConfig {
+  default_proxy: ContainerProxyConfig
+  pids_limit: number
+  drop_all_caps: boolean
+  no_new_privileges: boolean
+  add_host_gateway: boolean
+  default_shm_size: string
+  default_mem_limit: string | null
+  auto_start_on_project_create: boolean
+}
+
 export interface ContainerTemplateView {
   name: string
   image: string
@@ -193,19 +240,8 @@ export interface PagedResponse<T> {
   offset: number
 }
 
-export interface MountViolationDetail {
-  message: string
-  allowed_roots: string[]
-  violations: Array<{
-    template: string
-    host_path: string
-    container_path: string
-    reason: string
-  }>
-}
-
 // ---------------------------------------------------------------------------
-// 项目 / 方案 / 会话
+// 项目（1:1 任务目录 & Docker 容器） / 方案 / 会话
 // ---------------------------------------------------------------------------
 export interface ProjectView {
   id: string
@@ -214,17 +250,59 @@ export interface ProjectView {
   default_template: string | null
   default_llm_profile: string | null
   root_path: string
+  task_dir_path: string
+  container_session_id: string | null
+  container_name: string
+  container_id: string | null
+  container_status: string
+  config_dirty: boolean
+  container_spec: ProjectContainerSpec
   created_at: string
   updated_at: string
 }
 
-export interface ProjectWorkspaceView {
-  research_root: string
-  experiments_root: string
-  directories: string[]
+export interface ProjectCreatePayload {
+  name: string
+  description?: string
+  default_template?: string | null
+  default_llm_profile?: string | null
+  container_spec?: Partial<ProjectContainerSpec> | null
+  auto_start?: boolean
 }
 
-export type ProjectDetailResponse = ProjectView & { workspace: ProjectWorkspaceView }
+export interface ProjectUpdatePayload {
+  name?: string
+  description?: string
+  default_template?: string | null
+  default_llm_profile?: string | null
+  container_spec?: Partial<ProjectContainerSpec> | null
+}
+
+export interface ProjectWorkspaceView {
+  task_dir: string
+  shared_dir: string
+  container_workspace: string
+  container_share: string
+  directories: string[]
+  external_cli_cmd: string
+}
+
+export type ProjectDetailResponse = ProjectView & {
+  workspace: ProjectWorkspaceView
+  container_session: SessionDetailResponse | null
+}
+
+export interface ContainerActionResponse {
+  project_id: string
+  session_id: string
+  container_id: string | null
+  container_name: string
+  status: string
+  gpu_ids: string[]
+  config_dirty: boolean
+  detail: string
+  error: string | null
+}
 
 export interface ProposalView {
   id: string
@@ -249,6 +327,7 @@ export interface SessionView {
 }
 
 export interface EffectiveConfigView {
+  container_name?: string
   image?: string | null
   gpu_ids?: string[]
   shm_size?: string
@@ -256,6 +335,8 @@ export interface EffectiveConfigView {
   timeout_sec?: number
   shell_prefix?: string
   default_cwd?: string
+  proxy?: ContainerProxyConfig
+  security_flags?: string[]
   mounts?: MountRule[]
   env?: Record<string, string>
   [key: string]: unknown
@@ -275,7 +356,10 @@ export interface SessionCreateRequest {
   pipeline_run_id?: string | null
   image?: string | null
   gpu_ids?: string[]
+  shm_size?: string | null
+  mem_limit?: string | null
   shell_prefix?: string | null
+  proxy?: Partial<ContainerProxyConfig> | null
   env?: Record<string, string> | null
 }
 
@@ -288,7 +372,7 @@ export interface SessionStopResponse {
 }
 
 // ---------------------------------------------------------------------------
-// 时间线 / 任务
+// 时间线 / docker exec 任务
 // ---------------------------------------------------------------------------
 export interface TimelineEventView {
   id: string
@@ -302,6 +386,7 @@ export interface TimelineEventView {
 export interface ExecTaskView {
   id: string
   session_id: string
+  source_role?: string | null
   command: string
   cwd: string
   status: string
@@ -317,6 +402,7 @@ export interface TaskSnapshot {
   task_id: string
   session_id: string
   project_id: string | null
+  source_role?: string | null
   command: string
   cwd: string
   status: string
@@ -409,7 +495,7 @@ export interface RollbackResult {
 }
 
 // ---------------------------------------------------------------------------
-// 阶段4：ScientistTwo 流水线 / 26 子 Agent / 逐角色参数 / 手动对话模式 / CoE 审计
+// Paper Factory 流水线 / 26 子 Agent / 逐角色参数 / 手动对话模式 / CoE 审计
 // ---------------------------------------------------------------------------
 export type AgentGroupKey = 'ideation' | 'coding' | 'review' | 'writing'
 export type AgentWorkspaceScope = 'research' | 'experiment' | 'both'
@@ -457,6 +543,9 @@ export interface AgentRoleBindingView {
   provider: string
   has_api_key: boolean
   source: AgentModelSource
+  configured_profile_name?: string | null
+  configured_profile_disabled?: boolean
+  fallback_reason?: string | null
   system_prompt: string
   temperature: number
   max_tokens: number
@@ -472,6 +561,7 @@ export interface AgentRoleListResponse {
   role_params: Record<string, Partial<AgentRoleParamConfig>>
   default_binding: string | null
   profiles: string[]
+  profile_items?: LLMProfileView[]
 }
 
 export interface AgentModelBindingsUpdate {
@@ -486,6 +576,7 @@ export interface AgentModelBindingsResponse {
   role_params: Record<string, Partial<AgentRoleParamConfig>>
   default_binding: string | null
   profiles: string[]
+  profile_items?: LLMProfileView[]
   items: AgentRoleBindingView[]
 }
 
@@ -569,6 +660,7 @@ export interface PipelineView {
   failed_role_id: string | null
   awaiting_step_id: string | null
   linked_session_id: string | null
+  workspace_path: string
   step_mode: boolean
   error_message: string | null
   created_at: string
@@ -690,7 +782,7 @@ export interface PipelineListResponse {
 }
 
 export interface PipelineContainerBindingInput {
-  mode: 'auto_create' | 'bind_existing' | 'none'
+  mode: 'project_container' | 'auto_create' | 'bind_existing' | 'none'
   template?: string | null
   image?: string | null
   gpu_ids?: string[]
@@ -707,6 +799,19 @@ export interface PipelineCreateRequest {
   prompt_overrides?: Record<string, Partial<AgentRoleParamConfig>> | null
   container_binding?: PipelineContainerBindingInput | null
   stub_script?: Record<string, unknown> | null
+}
+
+export interface PipelineUpdateRequest {
+  title?: string
+  problem_statement?: string
+  execution_mode?: PipelineExecutionMode
+  step_mode?: boolean
+  budget_config?: Partial<PipelineBudgetConfig> | null
+}
+
+export interface PipelineRestartRequest {
+  auto_start?: boolean
+  clean_code_workspace?: boolean
 }
 
 export interface PipelineAgentModelsPatch {

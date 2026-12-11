@@ -152,8 +152,8 @@ export class DiskFileWorkspace {
       const gitDir = path.join(this.rootDir, '.git')
       if (!fs.existsSync(gitDir)) {
         this.runGit(['init'])
-        this.runGit(['config', 'user.name', 'ScientistTwo'])
-        this.runGit(['config', 'user.email', 'scientist@local'])
+        this.runGit(['config', 'user.name', 'Paper Factory'])
+        this.runGit(['config', 'user.email', 'paper-factory@local'])
         const gitignorePath = path.join(this.rootDir, '.gitignore')
         if (!fs.existsSync(gitignorePath)) {
           fs.writeFileSync(

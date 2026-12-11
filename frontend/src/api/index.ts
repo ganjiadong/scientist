@@ -6,6 +6,8 @@ import type {
   AgentModelBindingsUpdate,
   AgentRoleListResponse,
   ApplyPatchResult,
+  ContainerActionResponse,
+  ContainerBaselineConfig,
   ContainerTemplateView,
   ExecTaskView,
   FindResult,
@@ -18,8 +20,6 @@ import type {
   LlmTestRequest,
   LlmTestResponse,
   MeResponse,
-  MountPolicyUpdate,
-  MountPolicyView,
   MountRule,
   PagedResponse,
   PipelineAgentModelsPatch,
@@ -29,8 +29,12 @@ import type {
   PipelineExecutionMode,
   PipelineListResponse,
   PipelineLogEntry,
+  PipelineRestartRequest,
+  PipelineUpdateRequest,
   PipelineView,
+  ProjectCreatePayload,
   ProjectDetailResponse,
+  ProjectUpdatePayload,
   ProjectView,
   ProposalView,
   RollbackResult,
@@ -42,6 +46,7 @@ import type {
   SessionView,
   StepChatRequest,
   StepChatResponse,
+  StorageLayoutView,
   TaskKillResult,
   TaskLogsResponse,
   TaskSnapshot,
@@ -66,24 +71,32 @@ export const updateSecurityPolicy = (payload: SecurityPolicyUpdate) =>
     json: payload,
   })
 
-export const fetchMountPolicy = () => request<MountPolicyView>('/api/v1/config/mount-policy')
+export const fetchStorageLayout = () => request<StorageLayoutView>('/api/v1/config/storage')
 
-export const updateMountPolicy = (payload: MountPolicyUpdate) =>
-  request<MountPolicyView>('/api/v1/config/mount-policy', {
+export const fetchContainerBaseline = () =>
+  request<ContainerBaselineConfig>('/api/v1/config/container-baseline')
+
+export const saveContainerBaseline = (payload: Partial<ContainerBaselineConfig>) =>
+  request<ContainerBaselineConfig>('/api/v1/config/container-baseline', {
     method: 'PUT',
     json: payload,
   })
 
-// ---------------------------------------------------------------------------
-// 项目 / 方案 / 时间线
-// ---------------------------------------------------------------------------
-export interface ProjectCreatePayload {
-  name: string
-  description?: string
-  default_template?: string | null
-  default_llm_profile?: string | null
-}
+export const findShareFiles = (globPattern = '*', relDir = '.') =>
+  request<FindResult>('/api/v1/storage/share/files/find', {
+    method: 'POST',
+    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: 400 },
+  })
 
+export const viewShareFile = (relPath: string, startLine = 1, endLine = 2000) =>
+  request<ViewFileResult>('/api/v1/storage/share/files/view', {
+    method: 'POST',
+    json: { rel_path: relPath, start_line: startLine, end_line: endLine },
+  })
+
+// ---------------------------------------------------------------------------
+// 项目（1:1 任务目录 & Docker 容器） / 方案 / 时间线
+// ---------------------------------------------------------------------------
 export const listProjects = (limit = 200) =>
   request<PagedResponse<ProjectView>>('/api/v1/projects', { query: { limit } })
 
@@ -92,6 +105,32 @@ export const createProject = (payload: ProjectCreatePayload) =>
 
 export const getProject = (projectId: string) =>
   request<ProjectDetailResponse>(`/api/v1/projects/${projectId}`)
+
+export const updateProject = (projectId: string, payload: ProjectUpdatePayload) =>
+  request<ProjectDetailResponse>(`/api/v1/projects/${projectId}`, {
+    method: 'PATCH',
+    json: payload,
+  })
+
+export const startProjectContainer = (projectId: string) =>
+  request<ContainerActionResponse>(`/api/v1/projects/${projectId}/container/start`, {
+    method: 'POST',
+  })
+
+export const stopProjectContainer = (projectId: string) =>
+  request<ContainerActionResponse>(`/api/v1/projects/${projectId}/container/stop`, {
+    method: 'POST',
+  })
+
+export const rebuildProjectContainer = (projectId: string) =>
+  request<ContainerActionResponse>(`/api/v1/projects/${projectId}/container/rebuild`, {
+    method: 'POST',
+  })
+
+export const deleteProject = (projectId: string) =>
+  request<{ detail: string; deleted_project_id: string }>(`/api/v1/projects/${projectId}`, {
+    method: 'DELETE',
+  })
 
 export const listProposals = (projectId: string, limit = 200) =>
   request<PagedResponse<ProposalView>>(`/api/v1/projects/${projectId}/proposals`, {
@@ -115,6 +154,11 @@ export const updateProposal = (
   request<ProposalView>(`/api/v1/projects/${projectId}/proposals/${proposalId}`, {
     method: 'PATCH',
     json: payload,
+  })
+
+export const deleteProposal = (projectId: string, proposalId: string) =>
+  request<{ detail: string }>(`/api/v1/projects/${projectId}/proposals/${proposalId}`, {
+    method: 'DELETE',
   })
 
 export const listTimeline = (
@@ -171,6 +215,7 @@ export interface ExecPayload {
   cwd?: string
   wait_ms?: number
   timeout_sec?: number
+  source_role?: string
   env_override?: Record<string, string>
   shell_prefix?: string
 }
@@ -247,38 +292,7 @@ export const containerRollback = (sessionId: string, commitSha: string) =>
     json: { commit_sha: commitSha, remove_untracked: true },
   })
 
-// ---------------------------------------------------------------------------
-// 文件工具：宿主机调研区
-// ---------------------------------------------------------------------------
-export const hostViewFile = (projectId: string, relPath: string, startLine = 1, endLine = 2000) =>
-  request<ViewFileResult>(`/api/v1/projects/${projectId}/research/files/view`, {
-    method: 'POST',
-    json: { rel_path: relPath, start_line: startLine, end_line: endLine },
-  })
-
-export const hostPatchFile = (projectId: string, payload: PatchPayload) =>
-  request<ApplyPatchResult>(`/api/v1/projects/${projectId}/research/files/patch`, {
-    method: 'POST',
-    json: payload,
-  })
-
-export const hostFindFiles = (projectId: string, globPattern = '*', relDir = '.') =>
-  request<FindResult>(`/api/v1/projects/${projectId}/research/files/find`, {
-    method: 'POST',
-    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: 400 },
-  })
-
-export const hostGrep = (projectId: string, pattern: string, relDir = '.') =>
-  request<GrepResult>(`/api/v1/projects/${projectId}/research/files/grep`, {
-    method: 'POST',
-    json: { pattern, rel_dir: relDir, max_results: 200 },
-  })
-
-export const hostRollback = (projectId: string, commitSha: string) =>
-  request<RollbackResult>(`/api/v1/projects/${projectId}/research/files/rollback`, {
-    method: 'POST',
-    json: { commit_sha: commitSha, remove_untracked: true },
-  })
+// Host research workspace endpoints removed; all operations execute inside 1:1 project containers (/workspace).
 
 // ---------------------------------------------------------------------------
 // 配置中心
@@ -290,6 +304,18 @@ export const saveLlmProfile = (name: string, payload: LLMProfilePayload) =>
   request<LLMProfileView>(`/api/v1/config/llm-profiles/${encodeURIComponent(name)}`, {
     method: 'PUT',
     json: payload,
+  })
+
+export const setLlmProfileEnabled = (name: string, enabled: boolean) =>
+  request<LLMProfileView>(`/api/v1/config/llm-profiles/${encodeURIComponent(name)}/enabled`, {
+    method: 'PATCH',
+    json: { enabled },
+  })
+
+export const duplicateLlmProfile = (name: string, newName?: string) =>
+  request<LLMProfileView>(`/api/v1/config/llm-profiles/${encodeURIComponent(name)}/duplicate`, {
+    method: 'POST',
+    json: newName ? { name: newName } : {},
   })
 
 export const testLlmProfile = (payload: LlmTestRequest) =>
@@ -363,6 +389,52 @@ export type PipelineAction = 'start' | 'pause' | 'resume' | 'step' | 'advance' |
 
 export const controlPipeline = (runId: string, action: PipelineAction) =>
   request<PipelineView>(`/api/v1/pipelines/${runId}/${action}`, { method: 'POST' })
+
+export const updatePipeline = (runId: string, payload: PipelineUpdateRequest) =>
+  request<PipelineDetailResponse>(`/api/v1/pipelines/${runId}`, {
+    method: 'PATCH',
+    json: payload,
+  })
+
+export const deletePipeline = (runId: string) =>
+  request<{ detail: string; deleted_run_id: string }>(`/api/v1/pipelines/${runId}`, {
+    method: 'DELETE',
+  })
+
+export const restartPipeline = (runId: string, payload: PipelineRestartRequest = {}) =>
+  request<PipelineDetailResponse>(`/api/v1/pipelines/${runId}/restart`, {
+    method: 'POST',
+    json: payload,
+  })
+
+export const pipelineFindFiles = (runId: string, globPattern = '*', relDir = '.') =>
+  request<FindResult>(`/api/v1/pipelines/${runId}/files/find`, {
+    method: 'POST',
+    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: 400 },
+  })
+
+export const pipelineViewFile = (
+  runId: string,
+  relPath: string,
+  startLine = 1,
+  endLine = 2000,
+) =>
+  request<ViewFileResult>(`/api/v1/pipelines/${runId}/files/view`, {
+    method: 'POST',
+    json: { rel_path: relPath, start_line: startLine, end_line: endLine },
+  })
+
+export const pipelinePatchFile = (runId: string, payload: PatchPayload) =>
+  request<ApplyPatchResult>(`/api/v1/pipelines/${runId}/files/patch`, {
+    method: 'POST',
+    json: payload,
+  })
+
+export const pipelineGrep = (runId: string, pattern: string, relDir = '.') =>
+  request<GrepResult>(`/api/v1/pipelines/${runId}/files/grep`, {
+    method: 'POST',
+    json: { pattern, rel_dir: relDir, max_results: 200 },
+  })
 
 export const patchPipelineMode = (runId: string, executionMode: PipelineExecutionMode) =>
   request<PipelineView>(`/api/v1/pipelines/${runId}/mode`, {

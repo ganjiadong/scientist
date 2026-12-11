@@ -1,8 +1,8 @@
+import { useState } from 'react'
 import {
   Cpu,
   FlaskConical,
   FolderTree,
-  Microscope,
   Settings2,
   Shield,
   ShieldOff,
@@ -10,13 +10,13 @@ import {
 } from 'lucide-react'
 
 import type { HealthResponse, ProjectView } from '../api/types'
+import logoUrl from '../assets/images/paper_factory_logo.jpg'
 import { cx } from '../lib/format'
 
-export type ViewKey = 'projects' | 'research' | 'workbench' | 'pipelines' | 'config'
+export type ViewKey = 'projects' | 'workbench' | 'pipelines' | 'config'
 
 const VIEWS: Array<{ key: ViewKey; label: string; icon: typeof FolderTree }> = [
-  { key: 'projects', label: '项目与研究树', icon: FolderTree },
-  { key: 'research', label: '调研工作区', icon: Microscope },
+  { key: 'projects', label: '项目与容器', icon: FolderTree },
   { key: 'workbench', label: '实验工作台', icon: FlaskConical },
   { key: 'pipelines', label: 'Agent 流程', icon: Workflow },
   { key: 'config', label: '配置中心', icon: Settings2 },
@@ -46,15 +46,26 @@ export function AppHeader({
   onSelectView,
 }: AppHeaderProps) {
   const ipEnabled = Boolean(health?.ip_whitelist_enabled)
+  const [logoError, setLogoError] = useState(false)
 
   return (
     <header className="flex shrink-0 flex-wrap items-center gap-3 border-b border-line bg-panel px-3 py-2">
-      <div className="flex items-center gap-2">
-        <span className="flex h-6 w-6 items-center justify-center rounded bg-sky-500 font-mono text-[11px] font-bold text-slate-950">
-          S2
-        </span>
-        <span className="text-sm font-semibold tracking-tight text-ink-900">ScientistTwo</span>
-        <span className="hidden text-[11px] text-ink-500 xl:inline">自动化科研控制台</span>
+      <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+        {!logoError ? (
+          <img
+            src={logoUrl}
+            alt="Paper Factory Logo"
+            referrerPolicy="no-referrer"
+            onError={() => setLogoError(true)}
+            className="h-7 w-7 shrink-0 rounded-md border border-line object-cover"
+          />
+        ) : (
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-sky-400/40 bg-sky-500/15 font-mono text-[11px] font-bold text-sky-300">
+            PF
+          </span>
+        )}
+        <span className="text-sm font-semibold tracking-tight text-ink-900">Paper Factory</span>
+        <span className="hidden text-[11px] text-ink-500 xl:inline">科研实验工厂</span>
       </div>
 
       <div className="ml-1 flex items-center gap-1.5">

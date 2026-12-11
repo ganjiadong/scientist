@@ -1,21 +1,23 @@
-# ScientistTwo · 自动化科研实验控制台
+# Paper Factory · 自动化科研实验工厂
 
-基于 **ScientistTwo**（[arXiv:2609.19644v1 §3](https://arxiv.org/html/2609.19644v1#S3)）六阶段 26 子 Agent 架构构建的 B/S 科研自动化控制台。面向本地及实验室 GPU 服务器部署，采用深色科研 IDE 视觉风格，支持独立任务容器化管理、全自动/手动审阅双模式、多轮 Agent 成果追问与修订、实时流式日志及动态热生效 IP 白名单。
+基于六阶段 26 子 Agent 架构构建的 B/S 科研自动化实验平台。面向本地及实验室 GPU 服务器部署，采用深色科研 IDE 视觉风格，支持项目/方案/流水线完整 CRUD、任务暂停与破坏性重启（清空会话与任务目录）、`.env` 统一存储根目录（跨任务共享 HuggingFace 缓存 + 任务内共享工作目录）、LLM 端点启停/复制与自动回退、动态热生效 IP 白名单。
 
 ---
 
 ## 核心功能
 
 - **六阶段 26 子 Agent 流水线**：完整覆盖文献局限挖掘与校验、种子想法生成与新颖性检测、基线/子集/全量实验编码与精修、想法进化选择、对照消融与严格对比、论文初稿/Peer Review/Rebuttal、以及 Meta-Review 与 CoE 终审。
-- **全自动 / 手动审阅双模式**：
-  - **全自动（Auto）**：Agent 内部与 Agent 之间全部自动推进。
-  - **手动审阅（Manual）**：每个 Agent 内部流程全自动完成；产出完成后自动停靠在等待审阅状态，支持研究者与当前 Agent **多轮对话追问、同步修订本步产出**，确认无误后再手动放行下一 Agent。
-- **任务专属容器与 GPU 占卡调度**：支持创建流水线时自动分配空闲 GPU 与专属容器（或绑定已有容器），Stage 2/4 编程 Agent 的补丁写入与命令执行直接联动容器工作区与 `xterm.js` 实时终端。
-- **实时流式日志与 CoE 审计报告**：通过 WebSocket 实时推送每个 Agent 的状态变化、Token 输出、工具执行与判决记录；Stage 6 完成后生成结构化的 Chain-of-Evidence（CoE）手稿章节、消融矩阵、文献核验与方法-代码对齐表。
-- **多端点配置与逐角色调优**：预置 `https://mobius.sea-group.org/v1`（`Qwen4-35B-A3B`、`Qwen3.8-27B`），支持任意 OpenAI 兼容或 Anthropic 端点，提供一键连通性测试与逐角色 System Prompt / Temperature / Max Tokens 实时调参（支持全局级与会话级热切换）。
-- **本地持久化与动态 IP 白名单**：
-  - 所有项目、容器会话、流水线记录与模型配置原子化落盘至 `./data/state.json`，服务重启不丢失。
-  - IP 访问白名单默认关闭，开启/增删 CIDR 实时写入 `./data/security.json` 并通过文件监听秒级热生效，无需重启服务。
+- **完整 CRUD 与任务暂停/重启**：
+  - 项目、研究方案、流水线任务全面支持创建、查看、编辑与级联删除。
+  - 每个流水线任务支持 **暂停**（运行中或等待人工审阅时可暂停）与 **重启**（清空历史步骤产出、多轮对话、实时日志、关联容器会话，并彻底清空重建任务目录文件）。
+- **统一 `.env` 存储架构（移除宿主机挂载白名单）**：
+  - 整个工程数据统一挂载于 `.env` 中的 `PAPER_FACTORY_STORAGE_ROOT`（默认 `./storage`）。
+  - **跨任务共享存储**（`<root>/shared` → 容器内自动挂载 `/shared`）：自动注入 `HF_HOME`、`HF_DATASETS_CACHE`、`TRANSFORMERS_CACHE`、`HUGGINGFACE_HUB_CACHE`、`TORCH_HOME`，跨任务持久化保存 HuggingFace 缓存模型与数据集。
+  - **任务内共享存储**（`<root>/tasks/<run_id>` → `workspace/` 自动挂载为容器 `/workspace`）：包含 `stages/`、`artifacts/`、`workspace/`、`logs/`，任务内全部 26 个 Agent 共享并可直接读写该目录下所有文件。
+- **LLM 端点启用/停用、复制与自动回退**：
+  - 支持一键启用/停用 LLM 端点与完整克隆复制（保留密钥并在服务端生成新标识端点）。
+  - 某个端点被停用后，已绑定该端点的 Agent 在运行时自动回退至默认/首个启用端点，并在绑定列表清晰提示原端点已停用。
+- **动态热生效 IP 访问白名单**：默认关闭，增删 CIDR 实时写入 `.meta/security.json` 秒级生效，无需重启服务。
 
 ---
 
@@ -26,51 +28,34 @@
 - **Node.js**：`>= 18.0.0`（推荐 `v20 LTS` 或 `v22 LTS`）
 - **包管理器**：`npm`（随 Node.js 自带）
 
-检查版本：
-
-```bash
-node -v
-npm -v
-```
-
 ---
 
-## 快速开始：一键部署（推荐）
-
-仓库根目录提供了完整的一键部署与运维脚本 `deploy.sh`。
-
-### 1. 配置环境变量（可选但推荐）
+## 快速开始：一键部署
 
 ```bash
 cp .env.example .env
 ```
 
-编辑 `.env`，填入你的 Mobius API Token（若跳过，也可在启动后前往界面右上角 **「配置中心」** 填写）：
+编辑 `.env`：
 
 ```ini
 MOBIUS_API_KEY=sk-your-token-here
-SCIENTIST_DATA_DIR=./data
-ALLOWED_MOUNT_ROOTS=/data,./data/projects,/workspace
+PAPER_FACTORY_STORAGE_ROOT=./storage
+PAPER_FACTORY_SHARED_SUBDIR=shared
+PAPER_FACTORY_TASKS_SUBDIR=tasks
 GPU_EXTERNAL_BUSY_MIB=512
 PORT=3000
 HOST=0.0.0.0
 ```
 
-### 2. 执行一键部署
+执行部署脚本：
 
 ```bash
 chmod +x deploy.sh
 ./deploy.sh
 ```
 
-脚本将自动完成以下操作：
-1. 校验 Node.js 与 npm 版本；
-2. 检查/生成 `.env`（交互式终端下若未设置 `MOBIUS_API_KEY` 会提示输入，可直接回车跳过）；
-3. 安装前后端依赖（`npm ci` / `npm install`）；
-4. 执行服务端与前端 TypeScript 类型检查并构建生产包（`frontend/dist`）；
-5. 以后台守护进程方式启动生产服务并自动检查 `http://127.0.0.1:3000/api/v1/health`。
-
-### 3. `deploy.sh` 日常运维命令
+### `deploy.sh` 运维命令
 
 | 命令 | 说明 |
 | --- | --- |
@@ -79,40 +64,22 @@ chmod +x deploy.sh
 | `./deploy.sh stop` | 停止后台服务 |
 | `./deploy.sh restart` | 重启后台服务 |
 | `./deploy.sh status` | 查看进程存活状态与 `/api/v1/health` 响应 |
-| `./deploy.sh logs` | 实时跟踪服务日志 (`./data/server.log`) |
+| `./deploy.sh logs` | 实时跟踪服务日志 (`./storage/.meta/server.log`) |
 | `./deploy.sh build` | 仅重新检查类型并构建前端静态资源 |
-| `./deploy.sh systemd` | 生成 `scientisttwo.service`（若以 `sudo` 执行将自动注册并启用开机自启） |
-
-### 4. 配置为 systemd 系统服务（生产推荐）
-
-```bash
-sudo ./deploy.sh systemd
-```
-
-随后可通过标准系统命令管理：
-
-```bash
-sudo systemctl status scientisttwo
-sudo systemctl restart scientisttwo
-```
+| `./deploy.sh systemd` | 生成 `paperfactory.service`（`sudo` 执行可自动注册启用） |
 
 ---
 
 ## 手动安装与开发模式
 
-如果希望自行管理进程或进行二次开发调试：
-
 ```bash
-# 1. 安装依赖
 npm install
-
-# 2. 配置环境变量
 cp .env.example .env
 
-# 3A. 开发模式（Express + Vite 中间件单端口热开发）
+# 开发模式（Express + Vite 单端口热开发）
 npm run dev
 
-# 3B. 生产模式（先构建前端，再启动生产服务）
+# 生产模式
 npm run build
 npm start
 ```
@@ -121,78 +88,19 @@ npm start
 
 ## 环境变量说明
 
-服务端启动时会自动加载根目录 `.env` 文件（若已通过系统环境或容器参数传入，则优先使用外部环境值）：
-
 | 变量名 | 是否必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `MOBIUS_API_KEY` | 推荐填写 | 空 | 预置 `https://mobius.sea-group.org/v1` 下 `qwen4-35b-a3b` 与 `qwen3.8-27b` 端点的访问密钥。可在配置中心 UI 填写或切换为本地 Ollama/vLLM 端点；云端端点未配置有效密钥或调用失败时将严格暂停并展示报错 |
-| `SCIENTIST_DATA_DIR` | 可选 | `./data` | 持久化根目录，存放 `state.json`、`security.json`、`mount-policy.json`、`projects/` 与日志 |
-| `ALLOWED_MOUNT_ROOTS` | 可选 | `/data,./data/projects,/workspace` | 宿主机挂载目录白名单种子配置（逗号分隔），可在 **配置中心 -> 容器模板与 GPU** 中实时增删 |
-| `GPU_EXTERNAL_BUSY_MIB` | 可选 | `512` | 外部宿主机进程显存占用达到该阈值（MiB）时，实时标记对应 GPU 为外部占用并禁止冲突调度 |
+| `MOBIUS_API_KEY` | 推荐填写 | 空 | 预置 `qwen4-35b-a3b` 与 `qwen3.8-27b` 端点的访问密钥，也可直接在配置中心 UI 维护 |
+| `PAPER_FACTORY_STORAGE_ROOT` | 可选 | `./storage` | 统一工程存储根目录（内含 `.meta/`、`projects/`、`shared/`、`tasks/`） |
+| `PAPER_FACTORY_SHARED_SUBDIR` | 可选 | `shared` | 跨任务共享存储子目录名（自动挂载容器 `/shared`） |
+| `PAPER_FACTORY_TASKS_SUBDIR` | 可选 | `tasks` | 任务独立工作目录根子目录名（`<run_id>/workspace` 自动挂载容器 `/workspace`） |
+| `GPU_EXTERNAL_BUSY_MIB` | 可选 | `512` | 外部宿主机进程显存占用达到该阈值（MiB）时标记对应 GPU 为外部占用 |
 | `PORT` | 可选 | `3000` | HTTP 与 WebSocket 共用监听端口 |
-| `HOST` | 可选 | `0.0.0.0` | 监听网卡地址（设为 `0.0.0.0` 允许局域网/远端访问） |
+| `HOST` | 可选 | `0.0.0.0` | 监听网卡地址 |
 
 ---
 
-## 配置与使用说明
-
-### 1. 配置 LLM 模型端点与角色提示词
-
-1. 打开 Web 控制台，进入顶部 **「配置中心」** -> **「LLM 端点配置」**。
-2. 系统已预置两个 Mobius 端点（`qwen4-35b-a3b` 与 `qwen3.8-27b`）：
-   - 若 `.env` 中未填 `MOBIUS_API_KEY`，直接在此填入 Key 并保存；
-   - 点击 **「测试端点连通性」** 可实时验证 HTTP 状态码、延迟与返回模型名；
-   - 如需新增其他模型，填写 `provider`（`openai` / `anthropic`）、`base_url`、`model` 与 `api_key` 保存即可。
-3. 切换至 **「Agent 模型与 Prompt」** 页签，可按四大能力分组（调研与构思 / 编程与实验 / 评审 / 写作与终审）一键绑定默认模型，或展开单个子 Agent 微调 `system_prompt`、`temperature`、`max_tokens`。
-
-### 2. 配置动态 IP 访问白名单
-
-白名单策略保存在 `${SCIENTIST_DATA_DIR}/security.json` 中，**默认关闭**（`"enabled": false`），支持在不重启服务的前提下动态热生效。
-
-- **通过 Web 界面配置（推荐）**：
-  1. 进入 **「配置中心」** -> **「访问控制（IP 白名单）」**；
-  2. 点击 **「一键加入当前 IP」**，将你的办公机/管理终端 IP 加入白名单；
-  3. 再切换启用开关即可生效。界面同时支持查看近期被拦截的来源 IP 与路径记录。
-- **防误锁与应急解锁**：
-  若在部署机上误封了自己的来源 IP，无需重启服务，直接在服务器编辑 `${SCIENTIST_DATA_DIR}/security.json`：
-  ```json
-  {
-    "enabled": false,
-    "allowed_cidrs": ["127.0.0.1/32", "::1/128", "你的IP/32"],
-    "trust_proxy_headers": false,
-    "trusted_proxies": ["127.0.0.1/32", "::1/128"]
-  }
-  ```
-  保存文件后约 0.5 秒内自动热生效。
-
-### 3. 通过 Nginx 反向代理暴露 HTTPS（可选）
-
-如果在公网或校内网关后通过 Nginx 转发本服务，需启用 WebSocket Upgrade 转发，并在访问控制中开启 `trust_proxy_headers`（将 Nginx 所在网关 IP 加入 `trusted_proxies`）：
-
-```nginx
-server {
-    listen 443 ssl;
-    server_name scientist.example.com;
-
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # WebSocket 支持（实时终端与 Agent 日志流）
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 3600s;
-    }
-}
-```
-
----
-
-## 数据持久化与目录结构
+## 目录结构
 
 ```text
 .
@@ -201,24 +109,19 @@ server {
 ├── .env.example              # 环境变量模板
 ├── server.ts                 # Express + WebSocket + SPA 服务入口
 ├── server/
-│   ├── dockerRuntime.ts      # 真实 Docker 容器与 setsid 进程组控制封装
-│   ├── gpuMonitor.ts         # nvidia-smi 真实 GPU 与外部进程显存探测
-│   ├── mountPolicy.ts        # 动态宿主机挂载目录白名单校验与持久化
-│   ├── fileStore.ts          # 宿主机项目工作区文件树与真实 Git 快照
+│   ├── dockerRuntime.ts      # Docker 容器控制与自动 /shared、/workspace 挂载
+│   ├── gpuMonitor.ts         # nvidia-smi GPU 与外部进程显存探测
+│   ├── fileStore.ts          # 宿主机工作区文件工具与 Git 快照
 │   ├── llmClient.ts          # OpenAI / Anthropic 流式调用、代理与连通性检测
-│   ├── pipelineEngine.ts     # ScientistTwo 六阶段引擎、重试恢复与 CoE 报告
+│   ├── pipelineEngine.ts     # Paper Factory 六阶段引擎、暂停/重启与 CoE 报告
 │   ├── roles.ts              # 26 个子 Agent 定义与默认 System Prompt
 │   ├── security.ts           # 动态热加载 IP 白名单引擎
-│   ├── persistence.ts        # 原子文件落盘工具
-│   └── store.ts              # 项目/容器/GPU 租约/配置中心存储
+│   ├── persistence.ts        # 存储根目录规划与原子文件落盘工具
+│   └── store.ts              # 项目/方案/任务 CRUD、GPU 租约与配置中心存储
 ├── frontend/                 # React + Tailwind + xterm.js 前端控制台
-└── data/                     # 运行时持久化目录 (SCIENTIST_DATA_DIR)
-    ├── state.json            # 项目、任务、会话与配置快照
-    ├── security.json         # 动态 IP 白名单策略
-    ├── mount-policy.json     # 动态宿主机挂载目录白名单
-    ├── projects/             # 真实宿主机工作区与 Git 仓库
-    ├── server.pid            # 后台进程 PID (由 deploy.sh 管理)
-    └── server.log            # 服务运行日志
+└── storage/                  # 统一持久化根目录 (PAPER_FACTORY_STORAGE_ROOT)
+    ├── .meta/                # state.json、security.json、server.pid、server.log
+    ├── projects/             # 项目工作区 (research/ & experiments/)
+    ├── shared/               # 跨任务共享存储 (hf_cache/, datasets/, models/)
+    └── tasks/                # 任务独立目录 (<run_id>/stages|artifacts|workspace|logs)
 ```
-
-**数据备份**：定时备份 `${SCIENTIST_DATA_DIR}/state.json` 与 `security.json` 即可保留完整历史项目与配置；如需完全重置，停止服务后删除 `data/state.json` 重启即可。

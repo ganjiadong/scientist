@@ -1,0 +1,1111 @@
+import { DatabaseSync } from 'node:sqlite'
+import fs from 'node:fs'
+import path from 'node:path'
+import type {
+  AgentRoleParamConfig,
+  ContainerBaselineConfig,
+  ContainerTemplateView,
+  EffectiveConfigView,
+  ExecTaskView,
+  LLMProfileView,
+  PipelineLogEntry,
+  ProjectContainerSpec,
+  ProjectView,
+  ProposalView,
+  SessionView,
+  TimelineEventView,
+} from '../frontend/src/api/types'
+import type { SerializedPipelineRecord } from './pipelineEngine'
+
+export interface DbProfileRow extends LLMProfileView {
+  raw_api_key: string
+}
+
+export interface DbTemplateRow extends ContainerTemplateView {
+  raw_secret_env: Record<string, string>
+}
+
+export interface DbProjectRow {
+  id: string
+  name: string
+  description: string
+  default_template: string | null
+  default_llm_profile: string | null
+  task_dir_path: string
+  container_session_id: string | null
+  container_name: string
+  container_id: string | null
+  container_status: string
+  config_dirty: boolean
+  container_spec: ProjectContainerSpec
+  created_at: string
+  updated_at: string
+}
+
+export interface DbSessionRow extends SessionView {
+  effective_config: EffectiveConfigView
+  gpu_ids: string[]
+  allow_shell: boolean
+}
+
+export interface DbExecTaskRow extends ExecTaskView {
+  project_id: string
+  log_file_path: string
+}
+
+export interface LegacyDiskState {
+  version?: number
+  profiles?: DbProfileRow[]
+  templates?: DbTemplateRow[]
+  agentBindings?: Record<string, string>
+  roleParams?: Record<string, Partial<AgentRoleParamConfig>>
+  projects?: Array<ProjectView & { task_dir_path?: string; root_path?: string }>
+  proposals?: ProposalView[]
+  sessions?: DbSessionRow[]
+  tasks?: Array<ExecTaskView & { project_id: string; log_file_path?: string; logText?: string }>
+  timeline?: TimelineEventView[]
+  pipelines?: SerializedPipelineRecord[]
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback
+  try {
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
+  }
+}
+
+export class PaperFactoryDb {
+  readonly dbPath: string
+  readonly db: DatabaseSync
+  journalMode = 'wal'
+  private txDepth = 0
+
+  constructor(dbPath: string) {
+    this.dbPath = path.resolve(dbPath)
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true })
+    this.db = new DatabaseSync(this.dbPath)
+    this.initPragmasAndSchema()
+  }
+
+  private initPragmasAndSchema(): void {
+    const modeRow = this.db.prepare('PRAGMA journal_mode = WAL').get() as
+      | { journal_mode?: string }
+      | undefined
+    this.journalMode = String(modeRow?.journal_mode ?? 'wal').toLowerCase()
+    this.db.exec(`
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+
+      CREATE TABLE IF NOT EXISTS app_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS llm_profiles (
+        name TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        raw_api_key TEXT NOT NULL,
+        model TEXT NOT NULL,
+        http_proxy TEXT NOT NULL,
+        timeout_sec INTEGER NOT NULL,
+        extra_params_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS container_templates (
+        name TEXT PRIMARY KEY,
+        image TEXT NOT NULL,
+        gpu_ids_json TEXT NOT NULL,
+        shm_size TEXT NOT NULL,
+        mem_limit TEXT,
+        timeout_sec INTEGER NOT NULL,
+        shell_prefix TEXT NOT NULL,
+        default_cwd TEXT NOT NULL,
+        env_json TEXT NOT NULL,
+        raw_secret_env_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_bindings (
+        role_key TEXT PRIMARY KEY,
+        profile_name TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_role_params (
+        role_id TEXT PRIMARY KEY,
+        params_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        default_template TEXT,
+        default_llm_profile TEXT,
+        task_dir_path TEXT NOT NULL,
+        container_session_id TEXT,
+        container_name TEXT NOT NULL DEFAULT '',
+        container_id TEXT,
+        container_status TEXT NOT NULL DEFAULT 'stopped',
+        config_dirty INTEGER NOT NULL DEFAULT 0,
+        container_spec_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS proposals (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        doc_path TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        source_proposal_id TEXT,
+        parent_exp_id TEXT,
+        pipeline_run_id TEXT,
+        container_id TEXT,
+        status TEXT NOT NULL,
+        workspace_path TEXT,
+        effective_config_json TEXT NOT NULL,
+        gpu_ids_json TEXT NOT NULL,
+        allow_shell INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS exec_tasks (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        source_role TEXT,
+        command TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        status TEXT NOT NULL,
+        exit_code INTEGER,
+        log_path TEXT,
+        log_file_path TEXT NOT NULL,
+        pgid INTEGER,
+        started_at TEXT,
+        finished_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS timeline_events (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        session_id TEXT,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS pipelines (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        problem_statement TEXT NOT NULL,
+        status TEXT NOT NULL,
+        execution_mode TEXT NOT NULL,
+        current_stage INTEGER NOT NULL,
+        current_role TEXT,
+        failed_role_id TEXT,
+        awaiting_step_id TEXT,
+        linked_session_id TEXT,
+        workspace_path TEXT NOT NULL,
+        step_mode INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        budget_json TEXT NOT NULL,
+        stub_script_json TEXT NOT NULL,
+        overrides_json TEXT NOT NULL,
+        prompt_overrides_json TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        stage_entered_json TEXT NOT NULL,
+        pending_queue_json TEXT NOT NULL,
+        generation INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS pipeline_steps (
+        step_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        stage INTEGER NOT NULL,
+        role_id TEXT NOT NULL,
+        role_display_name TEXT NOT NULL,
+        llm_profile_name TEXT NOT NULL,
+        model TEXT NOT NULL,
+        model_source TEXT NOT NULL,
+        execution_kind TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        output_type TEXT NOT NULL,
+        output_summary_json TEXT NOT NULL,
+        output_json TEXT NOT NULL,
+        conversation_json TEXT NOT NULL,
+        duration_ms REAL NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS pipeline_logs (
+        pipeline_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        timestamp TEXT NOT NULL,
+        stage INTEGER NOT NULL,
+        role_id TEXT,
+        level TEXT NOT NULL,
+        message TEXT NOT NULL,
+        PRIMARY KEY (pipeline_id, seq),
+        FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS pipeline_events (
+        id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_proposals_project ON proposals(project_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
+      CREATE INDEX IF NOT EXISTS idx_exec_tasks_session ON exec_tasks(session_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_timeline_project ON timeline_events(project_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_pipelines_project ON pipelines(project_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_pipeline_steps_pipe ON pipeline_steps(pipeline_id, step_index);
+      CREATE INDEX IF NOT EXISTS idx_pipeline_events_pipe ON pipeline_events(pipeline_id, created_at);
+    `)
+  }
+
+  runTransaction(fn: () => void): void {
+    const depth = this.txDepth
+    const sp = `sp_${depth}`
+    if (depth === 0) {
+      this.db.exec('BEGIN IMMEDIATE')
+    } else {
+      this.db.exec(`SAVEPOINT ${sp}`)
+    }
+    this.txDepth += 1
+    try {
+      fn()
+      this.txDepth -= 1
+      if (depth === 0) {
+        this.db.exec('COMMIT')
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`)
+      }
+    } catch (err) {
+      this.txDepth -= 1
+      if (depth === 0) {
+        this.db.exec('ROLLBACK')
+      } else {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`)
+      }
+      throw err
+    }
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(key) as
+      | { value?: string }
+      | undefined
+    return row?.value ?? null
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db
+      .prepare('INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, value)
+  }
+
+  isEmpty(): boolean {
+    const p = this.db.prepare('SELECT COUNT(*) AS cnt FROM projects').get() as { cnt: number }
+    const l = this.db.prepare('SELECT COUNT(*) AS cnt FROM llm_profiles').get() as { cnt: number }
+    const r = this.db.prepare('SELECT COUNT(*) AS cnt FROM pipelines').get() as { cnt: number }
+    return (p?.cnt ?? 0) === 0 && (l?.cnt ?? 0) === 0 && (r?.cnt ?? 0) === 0
+  }
+
+  getRecordCounts(): {
+    projects: number
+    sessions: number
+    pipelines: number
+    exec_tasks: number
+    llm_profiles: number
+  } {
+    const countOf = (table: string) =>
+      ((this.db.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt: number } | undefined)?.cnt ?? 0)
+    return {
+      projects: countOf('projects'),
+      sessions: countOf('sessions'),
+      pipelines: countOf('pipelines'),
+      exec_tasks: countOf('exec_tasks'),
+      llm_profiles: countOf('llm_profiles'),
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Baseline Container Config
+  // -------------------------------------------------------------------------
+  loadBaseline(defaultVal: ContainerBaselineConfig): ContainerBaselineConfig {
+    const raw = this.getMeta('container_baseline')
+    if (!raw) return defaultVal
+    const parsed = safeJsonParse<Partial<ContainerBaselineConfig>>(raw, {})
+    return {
+      ...defaultVal,
+      ...parsed,
+      default_proxy: {
+        ...defaultVal.default_proxy,
+        ...(parsed.default_proxy ?? {}),
+      },
+    }
+  }
+
+  saveBaseline(cfg: ContainerBaselineConfig): void {
+    this.setMeta('container_baseline', JSON.stringify(cfg))
+  }
+
+  // -------------------------------------------------------------------------
+  // LLM Profiles
+  // -------------------------------------------------------------------------
+  loadProfiles(): DbProfileRow[] {
+    const rows = this.db.prepare('SELECT * FROM llm_profiles').all() as Array<{
+      name: string
+      provider: string
+      base_url: string
+      raw_api_key: string
+      model: string
+      http_proxy: string
+      timeout_sec: number
+      extra_params_json: string
+      enabled: number
+    }>
+    return rows.map((r) => ({
+      name: r.name,
+      provider: r.provider,
+      base_url: r.base_url,
+      raw_api_key: r.raw_api_key,
+      api_key: '',
+      has_api_key: Boolean(r.raw_api_key),
+      model: r.model,
+      http_proxy: r.http_proxy ?? '',
+      timeout_sec: r.timeout_sec,
+      extra_params: safeJsonParse<Record<string, unknown>>(r.extra_params_json, {}),
+      enabled: r.enabled !== 0,
+    }))
+  }
+
+  upsertProfile(p: DbProfileRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO llm_profiles (name, provider, base_url, raw_api_key, model, http_proxy, timeout_sec, extra_params_json, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           provider = excluded.provider,
+           base_url = excluded.base_url,
+           raw_api_key = excluded.raw_api_key,
+           model = excluded.model,
+           http_proxy = excluded.http_proxy,
+           timeout_sec = excluded.timeout_sec,
+           extra_params_json = excluded.extra_params_json,
+           enabled = excluded.enabled`,
+      )
+      .run(
+        p.name,
+        p.provider,
+        p.base_url,
+        p.raw_api_key,
+        p.model,
+        p.http_proxy ?? '',
+        p.timeout_sec,
+        JSON.stringify(p.extra_params ?? {}),
+        p.enabled !== false ? 1 : 0,
+      )
+  }
+
+  deleteProfile(name: string): void {
+    this.db.prepare('DELETE FROM llm_profiles WHERE name = ?').run(name)
+  }
+
+  // -------------------------------------------------------------------------
+  // Container Templates
+  // -------------------------------------------------------------------------
+  loadTemplates(): DbTemplateRow[] {
+    const rows = this.db.prepare('SELECT * FROM container_templates').all() as Array<{
+      name: string
+      image: string
+      gpu_ids_json: string
+      shm_size: string
+      mem_limit: string | null
+      timeout_sec: number
+      shell_prefix: string
+      default_cwd: string
+      env_json: string
+      raw_secret_env_json: string
+    }>
+    return rows.map((r) => ({
+      name: r.name,
+      image: r.image,
+      gpu_ids: safeJsonParse<string[]>(r.gpu_ids_json, []),
+      shm_size: r.shm_size,
+      mem_limit: r.mem_limit ?? null,
+      timeout_sec: r.timeout_sec,
+      shell_prefix: r.shell_prefix ?? '',
+      default_cwd: r.default_cwd || '/workspace',
+      mounts: [],
+      env: safeJsonParse<Record<string, string>>(r.env_json, {}),
+      secret_env: {},
+      raw_secret_env: safeJsonParse<Record<string, string>>(r.raw_secret_env_json, {}),
+    }))
+  }
+
+  upsertTemplate(t: DbTemplateRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO container_templates (name, image, gpu_ids_json, shm_size, mem_limit, timeout_sec, shell_prefix, default_cwd, env_json, raw_secret_env_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           image = excluded.image,
+           gpu_ids_json = excluded.gpu_ids_json,
+           shm_size = excluded.shm_size,
+           mem_limit = excluded.mem_limit,
+           timeout_sec = excluded.timeout_sec,
+           shell_prefix = excluded.shell_prefix,
+           default_cwd = excluded.default_cwd,
+           env_json = excluded.env_json,
+           raw_secret_env_json = excluded.raw_secret_env_json`,
+      )
+      .run(
+        t.name,
+        t.image,
+        JSON.stringify(t.gpu_ids ?? []),
+        t.shm_size,
+        t.mem_limit,
+        t.timeout_sec,
+        t.shell_prefix ?? '',
+        t.default_cwd || '/workspace',
+        JSON.stringify(t.env ?? {}),
+        JSON.stringify(t.raw_secret_env ?? {}),
+      )
+  }
+
+  deleteTemplate(name: string): void {
+    this.db.prepare('DELETE FROM container_templates WHERE name = ?').run(name)
+  }
+
+  // -------------------------------------------------------------------------
+  // Agent Bindings & Role Params
+  // -------------------------------------------------------------------------
+  loadAgentBindings(): Record<string, string> {
+    const rows = this.db.prepare('SELECT role_key, profile_name FROM agent_bindings').all() as Array<{
+      role_key: string
+      profile_name: string
+    }>
+    const out: Record<string, string> = {}
+    for (const r of rows) out[r.role_key] = r.profile_name
+    return out
+  }
+
+  replaceAllBindings(bindings: Map<string, string>): void {
+    this.runTransaction(() => {
+      this.db.prepare('DELETE FROM agent_bindings').run()
+      const stmt = this.db.prepare('INSERT INTO agent_bindings (role_key, profile_name) VALUES (?, ?)')
+      for (const [k, v] of bindings.entries()) {
+        stmt.run(k, v)
+      }
+    })
+  }
+
+  loadRoleParams(): Record<string, Partial<AgentRoleParamConfig>> {
+    const rows = this.db.prepare('SELECT role_id, params_json FROM agent_role_params').all() as Array<{
+      role_id: string
+      params_json: string
+    }>
+    const out: Record<string, Partial<AgentRoleParamConfig>> = {}
+    for (const r of rows) {
+      out[r.role_id] = safeJsonParse<Partial<AgentRoleParamConfig>>(r.params_json, {})
+    }
+    return out
+  }
+
+  replaceAllRoleParams(roleParams: Map<string, Partial<AgentRoleParamConfig>>): void {
+    this.runTransaction(() => {
+      this.db.prepare('DELETE FROM agent_role_params').run()
+      const stmt = this.db.prepare('INSERT INTO agent_role_params (role_id, params_json) VALUES (?, ?)')
+      for (const [k, v] of roleParams.entries()) {
+        stmt.run(k, JSON.stringify(v))
+      }
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Projects
+  // -------------------------------------------------------------------------
+  loadProjects(defaultSpecFactory: () => ProjectContainerSpec): DbProjectRow[] {
+    const rows = this.db.prepare('SELECT * FROM projects ORDER BY created_at DESC').all() as Array<{
+      id: string
+      name: string
+      description: string
+      default_template: string | null
+      default_llm_profile: string | null
+      task_dir_path: string
+      container_session_id: string | null
+      container_name: string
+      container_id: string | null
+      container_status: string
+      config_dirty: number
+      container_spec_json: string
+      created_at: string
+      updated_at: string
+    }>
+    return rows.map((r) => {
+      const def = defaultSpecFactory()
+      const parsed = safeJsonParse<Partial<ProjectContainerSpec>>(r.container_spec_json, {})
+      return {
+        id: r.id,
+        name: r.name,
+        description: r.description ?? '',
+        default_template: r.default_template ?? null,
+        default_llm_profile: r.default_llm_profile ?? null,
+        task_dir_path: r.task_dir_path,
+        container_session_id: r.container_session_id ?? null,
+        container_name: r.container_name || `pf_${r.id}`,
+        container_id: r.container_id ?? null,
+        container_status: r.container_status || 'stopped',
+        config_dirty: r.config_dirty !== 0,
+        container_spec: {
+          ...def,
+          ...parsed,
+          proxy: { ...def.proxy, ...(parsed.proxy ?? {}) },
+          env: { ...def.env, ...(parsed.env ?? {}) },
+          gpu_ids: Array.isArray(parsed.gpu_ids) ? parsed.gpu_ids : def.gpu_ids,
+        },
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      }
+    })
+  }
+
+  upsertProject(p: DbProjectRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO projects (id, name, description, default_template, default_llm_profile, task_dir_path, container_session_id, container_name, container_id, container_status, config_dirty, container_spec_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           default_template = excluded.default_template,
+           default_llm_profile = excluded.default_llm_profile,
+           task_dir_path = excluded.task_dir_path,
+           container_session_id = excluded.container_session_id,
+           container_name = excluded.container_name,
+           container_id = excluded.container_id,
+           container_status = excluded.container_status,
+           config_dirty = excluded.config_dirty,
+           container_spec_json = excluded.container_spec_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        p.id,
+        p.name,
+        p.description,
+        p.default_template,
+        p.default_llm_profile,
+        p.task_dir_path,
+        p.container_session_id,
+        p.container_name,
+        p.container_id,
+        p.container_status,
+        p.config_dirty ? 1 : 0,
+        JSON.stringify(p.container_spec),
+        p.created_at,
+        p.updated_at,
+      )
+  }
+
+  deleteProject(projectId: string): void {
+    this.runTransaction(() => {
+      this.db.prepare('DELETE FROM exec_tasks WHERE project_id = ?').run(projectId)
+      this.db.prepare('DELETE FROM timeline_events WHERE project_id = ?').run(projectId)
+      this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId)
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Proposals
+  // -------------------------------------------------------------------------
+  loadProposals(): ProposalView[] {
+    return this.db.prepare('SELECT * FROM proposals ORDER BY created_at DESC').all() as unknown as ProposalView[]
+  }
+
+  upsertProposal(prop: ProposalView): void {
+    this.db
+      .prepare(
+        `INSERT INTO proposals (id, project_id, title, doc_path, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           doc_path = excluded.doc_path,
+           status = excluded.status`,
+      )
+      .run(prop.id, prop.project_id, prop.title, prop.doc_path, prop.status, prop.created_at)
+  }
+
+  deleteProposal(proposalId: string): void {
+    this.db.prepare('DELETE FROM proposals WHERE id = ?').run(proposalId)
+  }
+
+  // -------------------------------------------------------------------------
+  // Sessions
+  // -------------------------------------------------------------------------
+  loadSessions(): DbSessionRow[] {
+    const rows = this.db.prepare('SELECT * FROM sessions ORDER BY created_at DESC').all() as Array<{
+      id: string
+      project_id: string
+      source_proposal_id: string | null
+      parent_exp_id: string | null
+      pipeline_run_id: string | null
+      container_id: string | null
+      status: string
+      workspace_path: string | null
+      effective_config_json: string
+      gpu_ids_json: string
+      allow_shell: number
+      created_at: string
+      updated_at: string
+    }>
+    return rows.map((r) => ({
+      id: r.id,
+      project_id: r.project_id,
+      source_proposal_id: r.source_proposal_id ?? null,
+      parent_exp_id: r.parent_exp_id ?? null,
+      pipeline_run_id: r.pipeline_run_id ?? null,
+      container_id: r.container_id ?? null,
+      status: r.status,
+      workspace_path: r.workspace_path ?? null,
+      effective_config: safeJsonParse<EffectiveConfigView>(r.effective_config_json, {}),
+      gpu_ids: safeJsonParse<string[]>(r.gpu_ids_json, []),
+      allow_shell: r.allow_shell !== 0,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    }))
+  }
+
+  upsertSession(s: DbSessionRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, project_id, source_proposal_id, parent_exp_id, pipeline_run_id, container_id, status, workspace_path, effective_config_json, gpu_ids_json, allow_shell, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           source_proposal_id = excluded.source_proposal_id,
+           parent_exp_id = excluded.parent_exp_id,
+           pipeline_run_id = excluded.pipeline_run_id,
+           container_id = excluded.container_id,
+           status = excluded.status,
+           workspace_path = excluded.workspace_path,
+           effective_config_json = excluded.effective_config_json,
+           gpu_ids_json = excluded.gpu_ids_json,
+           allow_shell = excluded.allow_shell,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        s.id,
+        s.project_id,
+        s.source_proposal_id,
+        s.parent_exp_id,
+        s.pipeline_run_id,
+        s.container_id,
+        s.status,
+        s.workspace_path,
+        JSON.stringify(s.effective_config ?? {}),
+        JSON.stringify(s.gpu_ids ?? []),
+        s.allow_shell ? 1 : 0,
+        s.created_at,
+        s.updated_at,
+      )
+  }
+
+  deleteSession(sessionId: string): void {
+    this.runTransaction(() => {
+      this.db.prepare('DELETE FROM exec_tasks WHERE session_id = ?').run(sessionId)
+      this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId)
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Exec Tasks & Timeline
+  // -------------------------------------------------------------------------
+  loadExecTasks(limit = 500): DbExecTaskRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM exec_tasks ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<{
+      id: string
+      session_id: string
+      project_id: string
+      source_role: string | null
+      command: string
+      cwd: string
+      status: string
+      exit_code: number | null
+      log_path: string | null
+      log_file_path: string
+      pgid: number | null
+      started_at: string | null
+      finished_at: string | null
+      created_at: string
+    }>
+    return rows.reverse().map((r) => ({
+      id: r.id,
+      session_id: r.session_id,
+      project_id: r.project_id,
+      source_role: r.source_role ?? null,
+      command: r.command,
+      cwd: r.cwd,
+      status: r.status,
+      exit_code: r.exit_code ?? null,
+      log_path: r.log_path ?? null,
+      log_file_path: r.log_file_path,
+      pgid: r.pgid ?? null,
+      started_at: r.started_at ?? null,
+      finished_at: r.finished_at ?? null,
+      created_at: r.created_at,
+    }))
+  }
+
+  upsertExecTask(t: DbExecTaskRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO exec_tasks (id, session_id, project_id, source_role, command, cwd, status, exit_code, log_path, log_file_path, pgid, started_at, finished_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           exit_code = excluded.exit_code,
+           pgid = excluded.pgid,
+           finished_at = excluded.finished_at`,
+      )
+      .run(
+        t.id,
+        t.session_id,
+        t.project_id,
+        t.source_role ?? null,
+        t.command,
+        t.cwd,
+        t.status,
+        t.exit_code,
+        t.log_path,
+        t.log_file_path,
+        t.pgid,
+        t.started_at,
+        t.finished_at,
+        t.created_at,
+      )
+  }
+
+  loadTimeline(limit = 600): TimelineEventView[] {
+    const rows = this.db
+      .prepare('SELECT * FROM timeline_events ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<{
+      id: string
+      project_id: string
+      session_id: string | null
+      event_type: string
+      payload_json: string
+      created_at: string
+    }>
+    return rows.map((r) => ({
+      id: r.id,
+      project_id: r.project_id,
+      session_id: r.session_id ?? null,
+      event_type: r.event_type,
+      payload: safeJsonParse<Record<string, unknown>>(r.payload_json, {}),
+      created_at: r.created_at,
+    }))
+  }
+
+  insertTimelineEvent(ev: TimelineEventView): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO timeline_events (id, project_id, session_id, event_type, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ev.id,
+        ev.project_id,
+        ev.session_id,
+        ev.event_type,
+        JSON.stringify(ev.payload ?? {}),
+        ev.created_at,
+      )
+  }
+
+  deleteTimelineBySession(sessionId: string): void {
+    this.db.prepare('DELETE FROM timeline_events WHERE session_id = ?').run(sessionId)
+  }
+
+  // -------------------------------------------------------------------------
+  // Pipelines, Steps, Logs, Events
+  // -------------------------------------------------------------------------
+  loadPipelines(): SerializedPipelineRecord[] {
+    const pipeRows = this.db.prepare('SELECT * FROM pipelines ORDER BY created_at DESC').all() as Array<
+      Record<string, unknown>
+    >
+    const stepRows = this.db
+      .prepare('SELECT * FROM pipeline_steps ORDER BY step_index ASC')
+      .all() as Array<Record<string, unknown>>
+    const logRows = this.db
+      .prepare('SELECT * FROM pipeline_logs ORDER BY pipeline_id ASC, seq ASC')
+      .all() as Array<{
+      pipeline_id: string
+      seq: number
+      timestamp: string
+      stage: number
+      role_id: string | null
+      level: PipelineLogEntry['level']
+      message: string
+    }>
+    const eventRows = this.db
+      .prepare('SELECT * FROM pipeline_events ORDER BY created_at ASC')
+      .all() as Array<{
+      id: string
+      pipeline_id: string
+      event_type: string
+      payload_json: string
+      created_at: string
+    }>
+
+    const stepsByPipe = new Map<string, SerializedPipelineRecord['steps']>()
+    for (const r of stepRows) {
+      const pid = String(r.pipeline_id)
+      const list = stepsByPipe.get(pid) ?? []
+      list.push({
+        step_id: String(r.step_id),
+        step_index: Number(r.step_index),
+        stage: Number(r.stage),
+        role_id: String(r.role_id),
+        role_display_name: String(r.role_display_name),
+        llm_profile_name: String(r.llm_profile_name),
+        model: String(r.model),
+        model_source: String(r.model_source),
+        execution_kind: (r.execution_kind === 'simulation' ? 'simulation' : 'live') as
+          | 'live'
+          | 'simulation',
+        verdict: String(r.verdict),
+        output_type: String(r.output_type),
+        output_summary: safeJsonParse(String(r.output_summary_json ?? '{}'), {}),
+        output: safeJsonParse(String(r.output_json ?? '{}'), {}),
+        conversation: safeJsonParse(String(r.conversation_json ?? '[]'), []),
+        duration_ms: Number(r.duration_ms),
+        created_at: String(r.created_at),
+        updated_at: String(r.updated_at),
+      })
+      stepsByPipe.set(pid, list)
+    }
+
+    const logsByPipe = new Map<string, PipelineLogEntry[]>()
+    for (const r of logRows) {
+      const list = logsByPipe.get(r.pipeline_id) ?? []
+      list.push({
+        seq: r.seq,
+        timestamp: r.timestamp,
+        stage: r.stage,
+        role_id: r.role_id ?? null,
+        level: r.level,
+        message: r.message,
+      })
+      logsByPipe.set(r.pipeline_id, list)
+    }
+
+    const eventsByPipe = new Map<string, SerializedPipelineRecord['events']>()
+    for (const r of eventRows) {
+      const list = eventsByPipe.get(r.pipeline_id) ?? []
+      list.push({
+        id: r.id,
+        event_type: r.event_type,
+        payload: safeJsonParse(r.payload_json, {}),
+        created_at: r.created_at,
+      })
+      eventsByPipe.set(r.pipeline_id, list)
+    }
+
+    return pipeRows.map((r) => {
+      const id = String(r.id)
+      return {
+        id,
+        project_id: String(r.project_id),
+        title: String(r.title),
+        problem_statement: String(r.problem_statement ?? ''),
+        status: String(r.status) as SerializedPipelineRecord['status'],
+        execution_mode: (r.execution_mode === 'manual' ? 'manual' : 'auto') as
+          | 'auto'
+          | 'manual',
+        current_stage: Number(r.current_stage),
+        current_role: (r.current_role as string | null) ?? null,
+        failed_role_id: (r.failed_role_id as string | null) ?? null,
+        awaiting_step_id: (r.awaiting_step_id as string | null) ?? null,
+        linked_session_id: (r.linked_session_id as string | null) ?? null,
+        workspace_path: String(r.workspace_path ?? ''),
+        step_mode: Boolean(r.step_mode),
+        error_message: (r.error_message as string | null) ?? null,
+        created_at: String(r.created_at),
+        updated_at: String(r.updated_at),
+        budget: safeJsonParse(String(r.budget_json), {} as SerializedPipelineRecord['budget']),
+        stub_script: safeJsonParse(String(r.stub_script_json), {}),
+        overrides: safeJsonParse(String(r.overrides_json), {}),
+        prompt_overrides: safeJsonParse(String(r.prompt_overrides_json), {}),
+        state: safeJsonParse(String(r.state_json), {} as SerializedPipelineRecord['state']),
+        stageEntered: safeJsonParse(String(r.stage_entered_json), {}),
+        pendingQueue: safeJsonParse(String(r.pending_queue_json), []),
+        generation: Number(r.generation ?? 0),
+        steps: stepsByPipe.get(id) ?? [],
+        logEntries: logsByPipe.get(id) ?? [],
+        events: eventsByPipe.get(id) ?? [],
+      }
+    })
+  }
+
+  upsertPipelineRecord(run: SerializedPipelineRecord): void {
+    this.runTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO pipelines (id, project_id, title, problem_statement, status, execution_mode, current_stage, current_role, failed_role_id, awaiting_step_id, linked_session_id, workspace_path, step_mode, error_message, created_at, updated_at, budget_json, stub_script_json, overrides_json, prompt_overrides_json, state_json, stage_entered_json, pending_queue_json, generation)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             title = excluded.title,
+             problem_statement = excluded.problem_statement,
+             status = excluded.status,
+             execution_mode = excluded.execution_mode,
+             current_stage = excluded.current_stage,
+             current_role = excluded.current_role,
+             failed_role_id = excluded.failed_role_id,
+             awaiting_step_id = excluded.awaiting_step_id,
+             linked_session_id = excluded.linked_session_id,
+             workspace_path = excluded.workspace_path,
+             step_mode = excluded.step_mode,
+             error_message = excluded.error_message,
+             updated_at = excluded.updated_at,
+             budget_json = excluded.budget_json,
+             stub_script_json = excluded.stub_script_json,
+             overrides_json = excluded.overrides_json,
+             prompt_overrides_json = excluded.prompt_overrides_json,
+             state_json = excluded.state_json,
+             stage_entered_json = excluded.stage_entered_json,
+             pending_queue_json = excluded.pending_queue_json,
+             generation = excluded.generation`,
+        )
+        .run(
+          run.id,
+          run.project_id,
+          run.title,
+          run.problem_statement,
+          run.status,
+          run.execution_mode,
+          run.current_stage,
+          run.current_role,
+          run.failed_role_id,
+          run.awaiting_step_id,
+          run.linked_session_id,
+          run.workspace_path,
+          run.step_mode ? 1 : 0,
+          run.error_message,
+          run.created_at,
+          run.updated_at,
+          JSON.stringify(run.budget),
+          JSON.stringify(run.stub_script ?? {}),
+          JSON.stringify(run.overrides ?? {}),
+          JSON.stringify(run.prompt_overrides ?? {}),
+          JSON.stringify(run.state),
+          JSON.stringify(run.stageEntered ?? {}),
+          JSON.stringify(run.pendingQueue ?? []),
+          run.generation ?? 0,
+        )
+
+      this.db.prepare('DELETE FROM pipeline_steps WHERE pipeline_id = ?').run(run.id)
+      const stepStmt = this.db.prepare(
+        `INSERT INTO pipeline_steps (step_id, pipeline_id, step_index, stage, role_id, role_display_name, llm_profile_name, model, model_source, execution_kind, verdict, output_type, output_summary_json, output_json, conversation_json, duration_ms, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      for (const s of run.steps) {
+        stepStmt.run(
+          s.step_id,
+          run.id,
+          s.step_index,
+          s.stage,
+          s.role_id,
+          s.role_display_name,
+          s.llm_profile_name,
+          s.model,
+          s.model_source,
+          s.execution_kind,
+          s.verdict,
+          s.output_type,
+          JSON.stringify(s.output_summary ?? {}),
+          JSON.stringify(s.output ?? {}),
+          JSON.stringify(s.conversation ?? []),
+          s.duration_ms,
+          s.created_at,
+          s.updated_at,
+        )
+      }
+
+      this.db.prepare('DELETE FROM pipeline_logs WHERE pipeline_id = ?').run(run.id)
+      const logStmt = this.db.prepare(
+        `INSERT INTO pipeline_logs (pipeline_id, seq, timestamp, stage, role_id, level, message)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      for (const entry of run.logEntries.slice(-2000)) {
+        logStmt.run(
+          run.id,
+          entry.seq,
+          entry.timestamp,
+          entry.stage,
+          entry.role_id,
+          entry.level,
+          entry.message,
+        )
+      }
+
+      this.db.prepare('DELETE FROM pipeline_events WHERE pipeline_id = ?').run(run.id)
+      const evStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO pipeline_events (id, pipeline_id, event_type, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      for (const ev of run.events.slice(-600)) {
+        evStmt.run(ev.id, run.id, ev.event_type, JSON.stringify(ev.payload ?? {}), ev.created_at)
+      }
+    })
+  }
+
+  deletePipeline(runId: string): void {
+    this.db.prepare('DELETE FROM pipelines WHERE id = ?').run(runId)
+  }
+
+  appendPipelineLog(runId: string, entry: PipelineLogEntry): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO pipeline_logs (pipeline_id, seq, timestamp, stage, role_id, level, message)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(runId, entry.seq, entry.timestamp, entry.stage, entry.role_id, entry.level, entry.message)
+  }
+
+  close(): void {
+    try {
+      this.db.close()
+    } catch {
+      /* ignore close errors */
+    }
+  }
+}

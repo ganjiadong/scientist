@@ -6,37 +6,62 @@ import type {
   AgentModelSource,
   AgentRoleBindingView,
   AgentRoleParamConfig,
+  CoeAuditReport,
+  ContainerActionResponse,
+  ContainerBaselineConfig,
+  ContainerProxyConfig,
   ContainerTemplateView,
   EffectiveConfigView,
   ExecTaskView,
+  FindEntry,
+  FindResult,
   GpuLeaseView,
   LLMProfilePayload,
   LLMProfileView,
-  MountRule,
   PipelineCreateRequest,
   PipelineDetailResponse,
+  PipelineStepArtifact,
+  PipelineUpdateRequest,
+  ProjectContainerSpec,
+  ProjectCreatePayload,
   ProjectDetailResponse,
+  ProjectUpdatePayload,
   ProjectView,
   ProposalView,
   SessionCreateRequest,
   SessionDetailResponse,
   SessionStopResponse,
   SessionView,
+  StorageLayoutView,
+  StoragePathStatus,
   TaskKillResult,
   TaskLogsResponse,
   TaskSnapshot,
   TimelineEventView,
+  ViewFileResult,
 } from '../frontend/src/api/types'
-import { DockerRuntime, type ContainerExecHandle } from './dockerRuntime'
-import { DiskFileWorkspace, type SerializedWorkspace } from './fileStore'
+import { PaperFactoryDb, type DbProjectRow, type LegacyDiskState } from './db'
+import {
+  buildExternalCliBridgeCommand,
+  buildSecurityFlagsList,
+  DockerRuntime,
+  type ContainerExecHandle,
+} from './dockerRuntime'
+import { DiskFileWorkspace, WorkspaceFileError } from './fileStore'
 import { GpuMonitor } from './gpuMonitor'
 import { type LlmCallConfig } from './llmClient'
-import { DynamicMountPolicy } from './mountPolicy'
-import { atomicWriteJson, atomicWriteJsonAsync, getDataDir, readJsonSafe } from './persistence'
+import {
+  ensureStorageLayout,
+  getDataDir,
+  isPathInside,
+  readJsonSafe,
+  type StorageLayout,
+} from './persistence'
 import {
   PipelineEngine,
   type ContainerActionExecResult,
   type ContainerHookAction,
+  type PipelineRecord,
   type ResolvedRoleExecution,
   type SerializedPipelineRecord,
 } from './pipelineEngine'
@@ -53,6 +78,52 @@ function newId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`
 }
 
+function defaultProxyConfig(): ContainerProxyConfig {
+  return {
+    http_proxy: (process.env.PAPER_FACTORY_DEFAULT_HTTP_PROXY ?? '').trim(),
+    https_proxy: (process.env.PAPER_FACTORY_DEFAULT_HTTPS_PROXY ?? '').trim(),
+    all_proxy: (process.env.PAPER_FACTORY_DEFAULT_ALL_PROXY ?? '').trim(),
+    no_proxy:
+      (process.env.PAPER_FACTORY_DEFAULT_NO_PROXY ?? '').trim() ||
+      'localhost,127.0.0.1,host.docker.internal',
+  }
+}
+
+function defaultBaselineConfig(): ContainerBaselineConfig {
+  const pids = Number(process.env.PAPER_FACTORY_DEFAULT_PIDS_LIMIT ?? 512)
+  return {
+    default_proxy: defaultProxyConfig(),
+    pids_limit: Number.isFinite(pids) ? Math.max(64, Math.min(8192, Math.round(pids))) : 512,
+    drop_all_caps: true,
+    no_new_privileges: true,
+    add_host_gateway: true,
+    default_shm_size: '16g',
+    default_mem_limit: '64g',
+    auto_start_on_project_create: true,
+  }
+}
+
+function normalizeProxy(
+  raw: Partial<ContainerProxyConfig> | undefined,
+  fallback: ContainerProxyConfig,
+): ContainerProxyConfig {
+  return {
+    http_proxy: raw?.http_proxy !== undefined ? String(raw.http_proxy).trim() : fallback.http_proxy,
+    https_proxy:
+      raw?.https_proxy !== undefined ? String(raw.https_proxy).trim() : fallback.https_proxy,
+    all_proxy: raw?.all_proxy !== undefined ? String(raw.all_proxy).trim() : fallback.all_proxy,
+    no_proxy: raw?.no_proxy !== undefined ? String(raw.no_proxy).trim() : fallback.no_proxy,
+  }
+}
+
+function globToRegex(glob: string): RegExp {
+  const escaped = glob
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.')
+  return new RegExp(`^${escaped}$`, 'i')
+}
+
 export interface StoredProfile extends LLMProfileView {
   raw_api_key: string
 }
@@ -62,7 +133,7 @@ export interface StoredTemplate extends ContainerTemplateView {
 }
 
 export interface StoredProject extends ProjectView {
-  researchWorkspace: DiskFileWorkspace
+  taskWorkspace: DiskFileWorkspace
 }
 
 export interface StoredSession extends SessionView {
@@ -92,33 +163,12 @@ export class HttpError extends Error {
   }
 }
 
-interface DiskState {
-  version: number
-  profiles: StoredProfile[]
-  templates: StoredTemplate[]
-  agentBindings: Record<string, string>
-  roleParams: Record<string, Partial<AgentRoleParamConfig>>
-  projects: Array<ProjectView & { researchWorkspace: SerializedWorkspace }>
-  proposals: ProposalView[]
-  sessions: Array<
-    SessionView & {
-      effective_config: EffectiveConfigView
-      gpu_ids: string[]
-      allow_shell: boolean
-      workspace: SerializedWorkspace
-    }
-  >
-  tasks: Array<ExecTaskView & { project_id: string; log_file_path?: string; logText?: string }>
-  timeline: TimelineEventView[]
-  pipelines: SerializedPipelineRecord[]
-}
-
 export class ScientistStore {
+  readonly storageLayout: StorageLayout
   readonly dataDir: string
-  readonly stateFilePath: string
+  readonly db: PaperFactoryDb
   readonly dockerRuntime = new DockerRuntime()
   readonly gpuMonitor = new GpuMonitor(2000)
-  readonly mountPolicy: DynamicMountPolicy
   readonly profiles = new Map<string, StoredProfile>()
   readonly templates = new Map<string, StoredTemplate>()
   readonly agentBindings = new Map<string, string>()
@@ -129,182 +179,426 @@ export class ScientistStore {
   readonly tasks = new Map<string, StoredTask>()
   readonly timeline: TimelineEventView[] = []
   readonly pipelines: PipelineEngine
-  private persistTimer: ReturnType<typeof setTimeout> | null = null
+  baseline: ContainerBaselineConfig
+  migratedFromJson: string | null = null
+  private dirtyPipelineTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
-  constructor(dataDir = getDataDir()) {
-    this.dataDir = dataDir
-    this.stateFilePath = path.join(dataDir, 'state.json')
-    this.mountPolicy = new DynamicMountPolicy(dataDir)
+  constructor(dataDir?: string) {
+    this.storageLayout = ensureStorageLayout()
+    this.dataDir = dataDir ?? this.storageLayout.meta_dir ?? getDataDir()
+    const dbPath = dataDir ? path.join(this.dataDir, 'paper_factory.db') : this.storageLayout.db_path
+    this.db = new PaperFactoryDb(dbPath)
+    this.baseline = this.db.loadBaseline(defaultBaselineConfig())
+
     this.pipelines = new PipelineEngine({
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
         this.resolveRoleExecution(roleId, overrides, promptOverrides),
       onContainerAction: (sessionId, action) => this.handlePipelineContainerAction(sessionId, action),
+      ensureProjectContainerReady: (projectId) => this.ensureProjectContainerReady(projectId),
       getSessionDetail: (sessionId) => {
         const found = this.sessions.get(sessionId)
         return found ? this.toSessionDetail(found) : null
       },
-      getResearchSummary: (projectId) => this.getResearchSummary(projectId),
+      getTaskSummary: (projectId) => this.getProjectTaskSummary(projectId),
       getWorkspaceFiles: (sessionId) => {
         const found = this.sessions.get(sessionId)
         return found ? found.workspace.listRawFiles() : []
       },
-      onDirty: () => this.schedulePersist(),
+      resolveTaskWorkspacePath: (projectId, runId) => this.resolveProjectTaskDir(projectId, runId),
+      getTaskSharedFiles: (run) => this.getTaskWorkspace(run.id).listRawFiles(),
+      onTaskStepSaved: (run, step) => this.saveTaskStepArtifact(run, step),
+      onTaskCoeSaved: (run, report) => this.saveTaskCoeArtifact(run, report),
+      onTaskResetWorkspace: (run, cleanCodeWorkspace) =>
+        this.resetTaskWorkspaceDir(run, Boolean(cleanCodeWorkspace)),
+      onLogAppended: (runId, entry) => {
+        try {
+          this.db.appendPipelineLog(runId, entry)
+        } catch {
+          /* non-fatal */
+        }
+      },
+      onDirty: (runId) => {
+        if (runId) {
+          this.schedulePipelinePersist(runId)
+        } else {
+          for (const run of this.pipelines.listAll()) {
+            this.schedulePipelinePersist(run.id)
+          }
+        }
+      },
     })
 
-    const loaded = this.loadFromDisk()
-    if (!loaded) {
-      this.seedDefaults()
-      this.persistNow()
+    if (this.db.isEmpty()) {
+      const migrated = this.tryMigrateLegacyJsonState()
+      if (!migrated) {
+        this.seedDefaults()
+      }
     }
+
+    this.loadFromDb()
+    this.migratedFromJson = this.db.getMeta('migrated_from_state_json')
   }
 
-  private schedulePersist(): void {
-    if (this.persistTimer) return
-    this.persistTimer = setTimeout(() => {
-      this.persistTimer = null
-      const payload = this.buildDiskState()
-      void atomicWriteJsonAsync(this.stateFilePath, payload).catch((err) => {
-        console.error('[ScientistTwo] Async persist failed:', err)
-      })
-    }, 300)
-  }
-
-  private buildDiskState(): DiskState {
-    return {
-      version: 3,
-      profiles: Array.from(this.profiles.values()),
-      templates: Array.from(this.templates.values()),
-      agentBindings: Object.fromEntries(this.agentBindings.entries()),
-      roleParams: Object.fromEntries(this.roleParams.entries()),
-      projects: Array.from(this.projects.values()).map((p) => ({
-        ...this.toProjectView(p),
-        researchWorkspace: p.researchWorkspace.serialize(),
-      })),
-      proposals: Array.from(this.proposals.values()),
-      sessions: Array.from(this.sessions.values()).map((s) => ({
-        ...this.toSessionView(s),
-        effective_config: s.effective_config,
-        gpu_ids: [...s.gpu_ids],
-        allow_shell: s.allow_shell,
-        workspace: s.workspace.serialize(),
-      })),
-      tasks: Array.from(this.tasks.values())
-        .slice(-200)
-        .map((t) => ({
-          ...this.toTaskView(t),
-          project_id: t.project_id,
-          status: t.status === 'running' ? 'killed' : t.status,
-          log_file_path: t.log_file_path,
-        })),
-      timeline: this.timeline.slice(0, 500),
-      pipelines: this.pipelines.serializeAll(),
-    }
+  private schedulePipelinePersist(runId: string): void {
+    const existing = this.dirtyPipelineTimers.get(runId)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.dirtyPipelineTimers.delete(runId)
+      const serialized = this.pipelines.serializeOne(runId)
+      if (serialized) {
+        try {
+          this.db.upsertPipelineRecord(serialized)
+        } catch (err) {
+          console.error('[Paper Factory] Failed to persist pipeline:', err)
+        }
+      }
+    }, 250)
+    this.dirtyPipelineTimers.set(runId, timer)
   }
 
   persistNow(): void {
-    if (this.persistTimer) {
-      clearTimeout(this.persistTimer)
-      this.persistTimer = null
+    for (const [runId, timer] of this.dirtyPipelineTimers.entries()) {
+      clearTimeout(timer)
+      this.dirtyPipelineTimers.delete(runId)
+      const serialized = this.pipelines.serializeOne(runId)
+      if (serialized) {
+        try {
+          this.db.upsertPipelineRecord(serialized)
+        } catch {
+          /* ignore */
+        }
+      }
     }
-    atomicWriteJson(this.stateFilePath, this.buildDiskState())
   }
 
-  private loadFromDisk(): boolean {
-    const disk = readJsonSafe<DiskState>(this.stateFilePath)
+  close(): void {
+    this.persistNow()
+    this.db.close()
+  }
+
+  private tryMigrateLegacyJsonState(): boolean {
+    const candidates = [
+      path.join(this.dataDir, 'state.json'),
+      path.join(this.storageLayout.meta_dir, 'state.json'),
+      path.resolve(process.cwd(), 'data', 'state.json'),
+    ]
+    const sourcePath = candidates.find((p) => fs.existsSync(p))
+    if (!sourcePath) return false
+    const disk = readJsonSafe<LegacyDiskState>(sourcePath)
     if (!disk || !Array.isArray(disk.profiles)) return false
 
+    this.db.runTransaction(() => {
+      this.db.saveBaseline(this.baseline)
+
+      for (const p of disk.profiles ?? []) {
+        this.db.upsertProfile({
+          name: p.name,
+          provider: p.provider ?? 'openai',
+          base_url: p.base_url ?? '',
+          raw_api_key: p.raw_api_key ?? '',
+          api_key: '',
+          has_api_key: Boolean(p.raw_api_key),
+          model: p.model ?? '',
+          http_proxy: p.http_proxy ?? '',
+          timeout_sec: p.timeout_sec ?? 120,
+          extra_params: p.extra_params ?? {},
+          enabled: p.enabled !== false,
+        })
+      }
+
+      for (const t of disk.templates ?? []) {
+        this.db.upsertTemplate({
+          name: t.name,
+          image: t.image ?? 'python:3.11-slim',
+          gpu_ids: t.gpu_ids ?? [],
+          shm_size: t.shm_size ?? '16g',
+          mem_limit: t.mem_limit ?? null,
+          timeout_sec: t.timeout_sec ?? 3600,
+          shell_prefix: t.shell_prefix ?? '',
+          default_cwd: t.default_cwd ?? '/workspace',
+          mounts: [],
+          env: t.env ?? {},
+          secret_env: {},
+          raw_secret_env: t.raw_secret_env ?? {},
+        })
+      }
+
+      if (disk.agentBindings) {
+        const map = new Map<string, string>(Object.entries(disk.agentBindings))
+        this.db.replaceAllBindings(map)
+      }
+      if (disk.roleParams) {
+        const map = new Map<string, Partial<AgentRoleParamConfig>>(Object.entries(disk.roleParams))
+        this.db.replaceAllRoleParams(map)
+      }
+
+      const sessionByProject = new Map<string, string>()
+      for (const s of disk.sessions ?? []) {
+        if (!sessionByProject.has(s.project_id)) {
+          sessionByProject.set(s.project_id, s.id)
+        }
+      }
+
+      for (const p of disk.projects ?? []) {
+        const taskDirPath = path.resolve(this.storageLayout.tasks_root, p.id)
+        const spec = this.buildProjectContainerSpec(p.default_template ?? null, p.container_spec)
+        const sessId = p.container_session_id ?? sessionByProject.get(p.id) ?? `sess_${p.id}`
+        this.db.upsertProject({
+          id: p.id,
+          name: p.name,
+          description: p.description ?? '',
+          default_template: p.default_template ?? null,
+          default_llm_profile: p.default_llm_profile ?? null,
+          task_dir_path: taskDirPath,
+          container_session_id: sessId,
+          container_name: p.container_name || `pf_${p.id}`,
+          container_id: p.container_id ?? null,
+          container_status: p.container_status || 'stopped',
+          config_dirty: Boolean(p.config_dirty),
+          container_spec: spec,
+          created_at: p.created_at ?? nowIso(),
+          updated_at: p.updated_at ?? nowIso(),
+        })
+      }
+
+      for (const prop of disk.proposals ?? []) {
+        this.db.upsertProposal(prop)
+      }
+
+      for (const s of disk.sessions ?? []) {
+        const taskDirPath = path.resolve(this.storageLayout.tasks_root, s.project_id)
+        this.db.upsertSession({
+          ...s,
+          workspace_path: taskDirPath,
+          effective_config: s.effective_config ?? {},
+          gpu_ids: s.gpu_ids ?? [],
+          allow_shell: s.allow_shell !== false,
+        })
+      }
+
+      for (const t of disk.tasks ?? []) {
+        const taskDirPath = path.resolve(this.storageLayout.tasks_root, t.project_id)
+        const logFilePath = t.log_file_path
+          ? path.resolve(process.cwd(), t.log_file_path)
+          : path.join(taskDirPath, 'logs', `${t.id}.log`)
+        this.db.upsertExecTask({
+          id: t.id,
+          session_id: t.session_id,
+          project_id: t.project_id,
+          source_role: t.source_role ?? 'terminal',
+          command: t.command,
+          cwd: t.cwd,
+          status: t.status === 'running' ? 'killed' : t.status,
+          exit_code: t.status === 'running' ? -15 : t.exit_code,
+          log_path: t.log_path,
+          log_file_path: logFilePath,
+          pgid: t.pgid,
+          started_at: t.started_at,
+          finished_at: t.finished_at ?? (t.status === 'running' ? nowIso() : null),
+          created_at: t.created_at,
+        })
+      }
+
+      for (const ev of disk.timeline ?? []) {
+        this.db.insertTimelineEvent(ev)
+      }
+
+      for (const run of disk.pipelines ?? []) {
+        const taskDirPath = path.resolve(this.storageLayout.tasks_root, run.project_id)
+        this.db.upsertPipelineRecord({
+          ...run,
+          workspace_path: taskDirPath,
+          linked_session_id:
+            run.linked_session_id ?? sessionByProject.get(run.project_id) ?? `sess_${run.project_id}`,
+        })
+      }
+
+      this.db.setMeta('migrated_from_state_json', sourcePath)
+    })
+
+    try {
+      fs.renameSync(sourcePath, `${sourcePath}.migrated.bak`)
+    } catch {
+      /* ignore backup rename error */
+    }
+    return true
+  }
+
+  private defaultSpecTemplate(templateName: string | null = null): ProjectContainerSpec {
+    const tpl =
+      (templateName ? this.templates.get(templateName) : undefined) ??
+      this.templates.get('pytorch-cu121') ??
+      this.templates.values().next().value
+    return {
+      template: tpl?.name ?? templateName ?? 'pytorch-cu121',
+      image: tpl?.image ?? 'pytorch/pytorch:2.3.0-cuda12.1-cudnn8-devel',
+      gpu_ids: [...(tpl?.gpu_ids ?? [])],
+      shm_size: tpl?.shm_size ?? this.baseline.default_shm_size ?? '16g',
+      mem_limit: tpl?.mem_limit ?? this.baseline.default_mem_limit ?? '64g',
+      timeout_sec: tpl?.timeout_sec ?? 7200,
+      shell_prefix: tpl?.shell_prefix ?? '',
+      default_cwd: tpl?.default_cwd ?? '/workspace',
+      proxy: { ...this.baseline.default_proxy },
+      env: { ...(tpl?.env ?? {}) },
+    }
+  }
+
+  private buildProjectContainerSpec(
+    templateName: string | null,
+    patch?: Partial<ProjectContainerSpec> | null,
+  ): ProjectContainerSpec {
+    const base = this.defaultSpecTemplate(patch?.template ?? templateName)
+    return {
+      template: patch?.template !== undefined ? patch.template : base.template,
+      image: patch?.image?.trim() || base.image,
+      gpu_ids: Array.isArray(patch?.gpu_ids)
+        ? patch.gpu_ids.map((g) => String(g).trim()).filter(Boolean)
+        : [...base.gpu_ids],
+      shm_size: patch?.shm_size?.trim() || base.shm_size,
+      mem_limit: patch?.mem_limit !== undefined ? patch.mem_limit : base.mem_limit,
+      timeout_sec:
+        typeof patch?.timeout_sec === 'number' && patch.timeout_sec > 0
+          ? patch.timeout_sec
+          : base.timeout_sec,
+      shell_prefix: patch?.shell_prefix !== undefined ? patch.shell_prefix : base.shell_prefix,
+      default_cwd: patch?.default_cwd?.trim() || base.default_cwd || '/workspace',
+      proxy: normalizeProxy(patch?.proxy, base.proxy),
+      env: patch?.env ? { ...patch.env } : { ...base.env },
+    }
+  }
+
+  private loadFromDb(): void {
+    this.baseline = this.db.loadBaseline(defaultBaselineConfig())
+
     this.profiles.clear()
-    for (const p of disk.profiles) {
+    for (const p of this.db.loadProfiles()) {
       this.profiles.set(p.name, {
         ...p,
-        http_proxy: p.http_proxy ?? '',
-        has_api_key: Boolean(p.raw_api_key),
         api_key: p.raw_api_key ? REDACTED_MARKER : '',
+        has_api_key: Boolean(p.raw_api_key),
       })
     }
     this.ensureMobiusProfiles()
 
     this.templates.clear()
-    for (const t of disk.templates ?? []) {
+    for (const t of this.db.loadTemplates()) {
       this.templates.set(t.name, t)
     }
 
     this.agentBindings.clear()
-    for (const [k, v] of Object.entries(disk.agentBindings ?? {})) {
+    for (const [k, v] of Object.entries(this.db.loadAgentBindings())) {
       this.agentBindings.set(k, v)
     }
 
     this.roleParams.clear()
-    for (const [k, v] of Object.entries(disk.roleParams ?? {})) {
+    for (const [k, v] of Object.entries(this.db.loadRoleParams())) {
       this.roleParams.set(k, v)
     }
 
+    const dbSessions = this.db.loadSessions()
+    const rawSessionsByProject = new Map<string, (typeof dbSessions)[number]>()
+    for (const s of dbSessions) {
+      if (!rawSessionsByProject.has(s.project_id)) {
+        rawSessionsByProject.set(s.project_id, s)
+      }
+    }
+
     this.projects.clear()
-    for (const p of disk.projects ?? []) {
-      const resolvedRoot = p.root_path
-        ? path.resolve(process.cwd(), p.root_path)
-        : path.resolve(this.dataDir, 'projects', p.id)
-      const researchDir = path.join(resolvedRoot, 'research')
-      this.projects.set(p.id, {
-        ...p,
-        root_path: resolvedRoot,
-        researchWorkspace: DiskFileWorkspace.fromDirOrLegacy(researchDir, p.researchWorkspace),
+    this.sessions.clear()
+
+    const dbProjects = this.db.loadProjects(() => this.defaultSpecTemplate())
+    for (const p of dbProjects) {
+      const taskDirPath = path.resolve(this.storageLayout.tasks_root, p.id)
+      this.ensureProjectTaskDirs(taskDirPath)
+      const taskWorkspace = new DiskFileWorkspace(taskDirPath, {})
+
+      const existingSessRow =
+        (p.container_session_id
+          ? dbSessions.find((s) => s.id === p.container_session_id)
+          : undefined) ?? rawSessionsByProject.get(p.id)
+
+      const sessId = existingSessRow?.id ?? p.container_session_id ?? `sess_${p.id}`
+      const containerName = p.container_name || `pf_${p.id}`
+      const effectiveConfig = this.buildEffectiveConfigFromSpec(containerName, p.container_spec)
+
+      const storedSession: StoredSession = {
+        id: sessId,
+        project_id: p.id,
+        source_proposal_id: existingSessRow?.source_proposal_id ?? null,
+        parent_exp_id: existingSessRow?.parent_exp_id ?? null,
+        pipeline_run_id: existingSessRow?.pipeline_run_id ?? null,
+        container_id: existingSessRow?.container_id ?? p.container_id ?? null,
+        status: existingSessRow?.status ?? p.container_status ?? 'stopped',
+        workspace_path: taskDirPath,
+        created_at: existingSessRow?.created_at ?? p.created_at,
+        updated_at: existingSessRow?.updated_at ?? p.updated_at,
+        effective_config: effectiveConfig,
+        gpu_ids: existingSessRow?.gpu_ids ?? [],
+        allow_shell: true,
+        workspace: taskWorkspace,
+      }
+      this.sessions.set(sessId, storedSession)
+
+      const storedProj: StoredProject = {
+        id: p.id,
+        name: p.name,
+        description: p.description,
+        default_template: p.default_template,
+        default_llm_profile: p.default_llm_profile,
+        root_path: taskDirPath,
+        task_dir_path: taskDirPath,
+        container_session_id: sessId,
+        container_name: containerName,
+        container_id: storedSession.container_id,
+        container_status: storedSession.status,
+        config_dirty: p.config_dirty,
+        container_spec: p.container_spec,
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+        taskWorkspace,
+      }
+      this.projects.set(p.id, storedProj)
+
+      if (!existingSessRow) {
+        this.db.upsertSession(this.toDbSessionRow(storedSession))
+        this.db.upsertProject(this.toDbProjectRow(storedProj))
+      }
+    }
+
+    // Keep any legacy extra sessions pointing to their project task workspace
+    for (const s of dbSessions) {
+      if (this.sessions.has(s.id)) continue
+      const proj = this.projects.get(s.project_id)
+      const wsPath = proj ? proj.task_dir_path : path.resolve(this.storageLayout.tasks_root, s.project_id)
+      const ws = proj ? proj.taskWorkspace : new DiskFileWorkspace(wsPath, {})
+      this.sessions.set(s.id, {
+        ...s,
+        workspace_path: wsPath,
+        workspace: ws,
       })
     }
 
     this.proposals.clear()
-    for (const prop of disk.proposals ?? []) {
+    for (const prop of this.db.loadProposals()) {
       this.proposals.set(prop.id, prop)
     }
 
-    this.sessions.clear()
-    for (const s of disk.sessions ?? []) {
-      const wsPath = s.workspace_path
-        ? path.resolve(process.cwd(), s.workspace_path)
-        : path.resolve(this.dataDir, 'projects', s.project_id, 'experiments', s.id)
-      this.sessions.set(s.id, {
-        ...s,
-        workspace_path: wsPath,
-        pipeline_run_id: s.pipeline_run_id ?? null,
-        workspace: DiskFileWorkspace.fromDirOrLegacy(wsPath, s.workspace),
-      })
-    }
-
     this.tasks.clear()
-    for (const t of disk.tasks ?? []) {
-      const sess = this.sessions.get(t.session_id)
-      const fallbackDir = sess?.workspace_path
-        ? path.join(sess.workspace_path, '.logs')
-        : path.join(this.dataDir, 'logs')
-      const logFilePath = t.log_file_path
-        ? path.resolve(process.cwd(), t.log_file_path)
-        : path.join(fallbackDir, `${t.id}.log`)
-
-      if (!fs.existsSync(logFilePath) && t.logText) {
-        try {
-          fs.mkdirSync(path.dirname(logFilePath), { recursive: true })
-          fs.writeFileSync(logFilePath, t.logText, 'utf-8')
-        } catch {
-          /* ignore */
-        }
-      }
-
+    for (const t of this.db.loadExecTasks(500)) {
       let diskSize = 0
       try {
-        if (fs.existsSync(logFilePath)) {
-          diskSize = fs.statSync(logFilePath).size
+        if (fs.existsSync(t.log_file_path)) {
+          diskSize = fs.statSync(t.log_file_path).size
         }
       } catch {
         diskSize = 0
       }
-
       const wasRunning = t.status === 'running'
       this.tasks.set(t.id, {
         ...t,
         status: wasRunning ? 'killed' : t.status,
         exit_code: wasRunning ? -15 : t.exit_code,
         finished_at: wasRunning ? (t.finished_at ?? nowIso()) : t.finished_at,
-        log_file_path: logFilePath,
         logChunks: [],
         logSize: diskSize,
         listeners: new Set(),
@@ -314,78 +608,99 @@ export class ScientistStore {
     }
 
     this.timeline.length = 0
-    for (const ev of disk.timeline ?? []) {
+    for (const ev of this.db.loadTimeline(600)) {
       this.timeline.push(ev)
     }
 
-    this.pipelines.loadSerialized(disk.pipelines ?? [])
-    return true
+    const loadedPipes = this.db.loadPipelines()
+    this.pipelines.loadSerialized(loadedPipes)
+    for (const run of this.pipelines.listAll()) {
+      const proj = this.projects.get(run.project_id)
+      if (proj) {
+        run.workspace_path = proj.task_dir_path
+        if (!run.linked_session_id && proj.container_session_id) {
+          run.linked_session_id = proj.container_session_id
+        }
+      }
+    }
   }
 
   /**
-   * 服务端启动时将持久化状态中的 running 会话与宿主机真实 Docker 容器对齐。
+   * 服务端启动时将数据库状态中的容器与宿主机真实 Docker 容器对齐。
    */
   async reconcileContainers(): Promise<void> {
     const health = await this.dockerRuntime.checkHealth(true)
     const managed = health.docker_available ? await this.dockerRuntime.listManagedContainers() : []
     const bySessionId = new Map<string, (typeof managed)[number]>()
+    const byProjectId = new Map<string, (typeof managed)[number]>()
     const byContainerId = new Map<string, (typeof managed)[number]>()
     for (const row of managed) {
       if (row.session_id) bySessionId.set(row.session_id, row)
+      if (row.project_id) byProjectId.set(row.project_id, row)
       if (row.id) byContainerId.set(row.id, row)
     }
 
-    let changed = false
     for (const s of this.sessions.values()) {
+      const proj = this.projects.get(s.project_id)
       if (s.status !== 'running') continue
+
       if (!health.docker_available) {
         s.status = 'stopped'
         s.gpu_ids = []
         s.updated_at = nowIso()
+        this.db.upsertSession(this.toDbSessionRow(s))
+        if (proj && proj.container_session_id === s.id) {
+          proj.container_status = 'stopped'
+          proj.updated_at = s.updated_at
+          this.db.upsertProject(this.toDbProjectRow(proj))
+        }
         this.addTimeline(s.project_id, s.id, 'session_reconciled', {
           reason: 'docker_unavailable_on_startup',
         })
-        changed = true
         continue
       }
 
-      let match = bySessionId.get(s.id)
+      let match = bySessionId.get(s.id) ?? byProjectId.get(s.project_id)
       if (!match && s.container_id) {
         match =
           byContainerId.get(s.container_id) ??
           managed.find(
-            (row) =>
-              row.id.startsWith(s.container_id!) || s.container_id!.startsWith(row.id),
+            (row) => row.id.startsWith(s.container_id!) || s.container_id!.startsWith(row.id),
           )
       }
 
       if (match && match.state === 'running') {
         if (s.container_id !== match.id) {
           s.container_id = match.id
-          changed = true
+          this.db.upsertSession(this.toDbSessionRow(s))
+          if (proj && proj.container_session_id === s.id) {
+            proj.container_id = match.id
+            this.db.upsertProject(this.toDbProjectRow(proj))
+          }
         }
       } else {
         const released = [...s.gpu_ids]
         s.status = 'stopped'
         s.gpu_ids = []
         s.updated_at = nowIso()
+        this.db.upsertSession(this.toDbSessionRow(s))
+        if (proj && proj.container_session_id === s.id) {
+          proj.container_status = 'stopped'
+          proj.updated_at = s.updated_at
+          this.db.upsertProject(this.toDbProjectRow(proj))
+        }
         this.addTimeline(s.project_id, s.id, 'session_reconciled', {
           reason: match ? `container_state_${match.state}` : 'container_missing',
           released_gpus: released,
         })
-        changed = true
       }
-    }
-
-    if (changed) {
-      this.schedulePersist()
     }
   }
 
   private ensureMobiusProfiles(): void {
     const defaultMobiusKey = (process.env.MOBIUS_API_KEY || '').trim()
-    if (!this.profiles.has('qwen4-35b-a3b')) {
-      this.profiles.set('qwen4-35b-a3b', {
+    const seeds: StoredProfile[] = [
+      {
         name: 'qwen4-35b-a3b',
         provider: 'openai',
         base_url: 'https://mobius.sea-group.org/v1',
@@ -396,10 +711,9 @@ export class ScientistStore {
         http_proxy: '',
         timeout_sec: 120,
         extra_params: { temperature: 0.2 },
-      })
-    }
-    if (!this.profiles.has('qwen3.8-27b')) {
-      this.profiles.set('qwen3.8-27b', {
+        enabled: true,
+      },
+      {
         name: 'qwen3.8-27b',
         provider: 'openai',
         base_url: 'https://mobius.sea-group.org/v1',
@@ -410,16 +724,22 @@ export class ScientistStore {
         http_proxy: '',
         timeout_sec: 120,
         extra_params: { temperature: 0.2 },
-      })
+        enabled: true,
+      },
+    ]
+    for (const seed of seeds) {
+      if (!this.profiles.has(seed.name)) {
+        this.profiles.set(seed.name, seed)
+        this.db.upsertProfile(seed)
+      }
     }
   }
 
   private seedDefaults(): void {
-    // 1. Pre-seeded Mobius Qwen endpoints (no hardcoded secrets; reads optional MOBIUS_API_KEY env)
+    this.db.saveBaseline(this.baseline)
     this.ensureMobiusProfiles()
 
-    // 2. Container Templates (do NOT allocate GPU or start fake container on boot)
-    this.templates.set('pytorch-cu121', {
+    const tpl1: StoredTemplate = {
       name: 'pytorch-cu121',
       image: 'pytorch/pytorch:2.3.0-cuda12.1-cudnn8-devel',
       gpu_ids: ['0'],
@@ -428,68 +748,181 @@ export class ScientistStore {
       timeout_sec: 7200,
       shell_prefix: '',
       default_cwd: '/workspace',
-      mounts: [
-        { host_path: '/data/datasets', container_path: '/datasets', mode: 'ro', layer: 'dataset' },
-        { host_path: '/data/cache', container_path: '/cache', mode: 'rw', layer: 'cache' },
-      ],
+      mounts: [],
       env: { PYTHONUNBUFFERED: '1', CUDA_DEVICE_ORDER: 'PCI_BUS_ID' },
       secret_env: { WANDB_API_KEY: '', HF_TOKEN: '' },
       raw_secret_env: { WANDB_API_KEY: '', HF_TOKEN: '' },
-    })
-    this.templates.set('cpu-debug', {
+    }
+    const tpl2: StoredTemplate = {
       name: 'cpu-debug',
       image: 'python:3.11-slim',
       gpu_ids: [],
       shm_size: '1g',
-      mem_limit: null,
+      mem_limit: '16g',
       timeout_sec: 1800,
       shell_prefix: '',
       default_cwd: '/workspace',
       mounts: [],
-      env: {},
+      env: { PYTHONUNBUFFERED: '1' },
       secret_env: {},
       raw_secret_env: {},
-    })
+    }
+    this.templates.set(tpl1.name, tpl1)
+    this.templates.set(tpl2.name, tpl2)
+    this.db.upsertTemplate(tpl1)
+    this.db.upsertTemplate(tpl2)
 
-    // 3. Default agent model binding -> qwen4-35b-a3b
     this.agentBindings.set(DEFAULT_BINDING_KEY, 'qwen4-35b-a3b')
+    this.db.replaceAllBindings(this.agentBindings)
 
-    // 4. Sample Project + Proposal + Ready Pending Pipeline (NO fake container session / NO GPU lease)
-    const project = this.createProject({
+    // Sample 1:1 Project + Task Dir + Session + Proposal + Pipeline
+    const id = newId('proj')
+    const now = nowIso()
+    const taskDirPath = path.resolve(this.storageLayout.tasks_root, id)
+    this.ensureProjectTaskDirs(taskDirPath)
+    const ws = this.createInitialTaskWorkspace(
+      taskDirPath,
+      'Adaptive-Sparse-Attention',
+      '面向长上下文 Transformer 的动态路由块稀疏注意力研究与自动化消融验证。',
+    )
+    const spec = this.buildProjectContainerSpec('pytorch-cu121', { gpu_ids: ['0'] })
+    const sessId = `sess_${id}`
+    const containerName = `pf_${id}`
+    const sampleSession: StoredSession = {
+      id: sessId,
+      project_id: id,
+      source_proposal_id: null,
+      parent_exp_id: null,
+      pipeline_run_id: null,
+      container_id: null,
+      status: 'stopped',
+      workspace_path: taskDirPath,
+      created_at: now,
+      updated_at: now,
+      effective_config: this.buildEffectiveConfigFromSpec(containerName, spec),
+      gpu_ids: [],
+      allow_shell: true,
+      workspace: ws,
+    }
+    const sampleProject: StoredProject = {
+      id,
       name: 'Adaptive-Sparse-Attention',
       description: '面向长上下文 Transformer 的动态路由块稀疏注意力研究与自动化消融验证。',
       default_template: 'pytorch-cu121',
       default_llm_profile: 'qwen4-35b-a3b',
-    })
+      root_path: taskDirPath,
+      task_dir_path: taskDirPath,
+      container_session_id: sessId,
+      container_name: containerName,
+      container_id: null,
+      container_status: 'stopped',
+      config_dirty: false,
+      container_spec: spec,
+      created_at: now,
+      updated_at: now,
+      taskWorkspace: ws,
+    }
+    this.db.upsertProject(this.toDbProjectRow(sampleProject))
+    this.db.upsertSession(this.toDbSessionRow(sampleSession))
 
-    this.createProposal(project.id, {
+    const prop: ProposalView = {
+      id: newId('prop'),
+      project_id: id,
       title: 'DR-BSA：动态路由块稀疏注意力方案 v1',
       doc_path: 'research/proposals/dr_bsa_v1.md',
       status: 'approved',
-    })
+      created_at: now,
+    }
+    this.db.upsertProposal(prop)
 
-    this.pipelines.create({
-      project_id: project.id,
+    const samplePipe = this.pipelines.create({
+      project_id: id,
       title: 'DR-BSA 六阶段自动科研流水线',
       problem_statement:
         '设计一种低显存开销、可泛化的动态路由块稀疏注意力算子，并在 32k 长上下文基准上严格超越 Dense Baseline。',
       execution_mode: 'manual',
-      linked_session_id: null,
+      linked_session_id: sessId,
       step_mode: false,
+    })
+    samplePipe.workspace_path = taskDirPath
+    const ser = this.pipelines.serializeOne(samplePipe.id)
+    if (ser) this.db.upsertPipelineRecord(ser)
+  }
+
+  private ensureProjectTaskDirs(taskDirPath: string): void {
+    for (const sub of ['', 'research', 'research/proposals', 'research/notes', 'workspace', 'stages', 'artifacts', 'logs']) {
+      fs.mkdirSync(sub ? path.join(taskDirPath, sub) : taskDirPath, { recursive: true })
+    }
+  }
+
+  private createInitialTaskWorkspace(
+    taskDirPath: string,
+    projectName: string,
+    description: string,
+  ): DiskFileWorkspace {
+    return new DiskFileWorkspace(taskDirPath, {
+      'research/README.md':
+        `# ${projectName}\n\n` +
+        `${description || 'Paper Factory 容器隔离科研任务工作区。'}\n\n` +
+        '## 容器挂载说明\n' +
+        '- `/workspace`：当前项目独立读写目录（含 `research/`、`workspace/`、`stages/`、`artifacts/`、`logs/`）\n' +
+        '- `/share`：跨任务共享读写缓存目录（HuggingFace 模型与数据集缓存在此持久化）\n',
+      'research/proposals/dr_bsa_v1.md':
+        '# 动态路由块稀疏注意力 (DR-BSA)\n\n' +
+        '## 1. 核心假设\n在 32k 长序列推理中，通过轻量级路由头动态选择 Top-K 注意力块，可在保持 >99% 全注意力精度的同时降低 60% 显存占用。\n\n' +
+        '## 2. 评测指标\n- Primary Metric: `val_score` (LongBench / RULER 平均分)\n- Efficiency: 峰值显存 (GB) 与吞吐量 (tokens/s)\n',
+      'research/notes/literature_notes.md':
+        '# 文献笔记\n\n' +
+        '- FlashAttention-2: IO-aware exact attention，但时间复杂度仍为 O(N^2)。\n' +
+        '- Sliding Window / Sink Attention: 固定稀疏模式在跨段落检索任务上掉点明显。\n',
     })
   }
 
-  private getResearchSummary(projectId: string): string {
+  private buildEffectiveConfigFromSpec(
+    containerName: string,
+    spec: ProjectContainerSpec,
+  ): EffectiveConfigView {
+    return {
+      container_name: containerName,
+      image: spec.image,
+      gpu_ids: [...spec.gpu_ids],
+      shm_size: spec.shm_size,
+      mem_limit: spec.mem_limit,
+      timeout_sec: spec.timeout_sec,
+      shell_prefix: spec.shell_prefix,
+      default_cwd: spec.default_cwd || '/workspace',
+      proxy: { ...spec.proxy },
+      security_flags: buildSecurityFlagsList({
+        dropAllCaps: this.baseline.drop_all_caps,
+        noNewPrivileges: this.baseline.no_new_privileges,
+        pidsLimit: this.baseline.pids_limit,
+        addHostGateway: this.baseline.add_host_gateway,
+      }),
+      mounts: [],
+      env: { ...spec.env },
+    }
+  }
+
+  private resolveProjectTaskDir(projectId: string, runId?: string): string {
+    const project = this.projects.get(projectId)
+    if (project) return project.task_dir_path
+    return path.resolve(this.storageLayout.tasks_root, projectId || runId || 'default')
+  }
+
+  private getProjectTaskSummary(projectId: string): string {
     const project = this.projects.get(projectId)
     if (!project) return ''
-    const files = project.researchWorkspace.listRawFiles().slice(0, 4)
+    const files = project.taskWorkspace
+      .listRawFiles()
+      .filter((f) => f.startsWith('research/') || f.startsWith('workspace/'))
+      .slice(0, 6)
     const snippets: string[] = []
     for (const rel of files) {
       try {
-        const view = project.researchWorkspace.viewFile(rel, 1, 25)
-        snippets.push(`### ${rel}\n${view.content}`)
+        const view = project.taskWorkspace.viewFile(rel, 1, 25)
+        snippets.push(`### /workspace/${rel}\n${view.content}`)
       } catch {
-        /* ignore unreadable file */
+        /* ignore unreadable */
       }
     }
     return snippets.join('\n\n').slice(0, 2400)
@@ -504,7 +937,7 @@ export class ScientistStore {
       return {
         type: action.type,
         ok: false,
-        error: `绑定的实验容器会话 ${sessionId} 未处于运行状态`,
+        error: `绑定的 1:1 项目容器会话 ${sessionId} 未处于运行状态`,
       }
     }
 
@@ -521,7 +954,6 @@ export class ScientistStore {
           commit_sha: res.commit_sha,
           by_role: action.role_id,
         })
-        this.schedulePersist()
         return {
           type: 'patch',
           ok: true,
@@ -543,6 +975,7 @@ export class ScientistStore {
         const snap = await this.execInSessionAndWait(session.id, {
           cmd: action.cmd,
           cwd: action.cwd,
+          source_role: `agent:${action.role_id}`,
         })
         return {
           type: 'exec',
@@ -591,8 +1024,337 @@ export class ScientistStore {
     if (this.timeline.length > 600) {
       this.timeline.length = 600
     }
-    this.schedulePersist()
+    try {
+      this.db.insertTimelineEvent(evt)
+    } catch {
+      /* non-fatal */
+    }
     return evt
+  }
+
+  // -------------------------------------------------------------------------
+  // Unified .env Storage Layout & SQLite Status & Read-Only /share Inspector
+  // -------------------------------------------------------------------------
+  private probeStoragePath(
+    key: string,
+    label: string,
+    hostPath: string,
+    containerPath: string | null,
+    description: string,
+  ): StoragePathStatus {
+    const exists = fs.existsSync(hostPath)
+    let writable = false
+    if (exists) {
+      try {
+        fs.accessSync(hostPath, fs.constants.W_OK)
+        writable = true
+      } catch {
+        writable = false
+      }
+    }
+    return {
+      key,
+      label,
+      host_path: hostPath,
+      container_path: containerPath,
+      exists,
+      writable,
+      description,
+    }
+  }
+
+  getStorageLayoutView(): StorageLayoutView {
+    const l = this.storageLayout
+    const counts = this.db.getRecordCounts()
+    return {
+      storage_root: l.storage_root,
+      env_var_name: l.env_var_name,
+      meta_dir: l.meta_dir,
+      db_path: this.db.dbPath,
+      sqlite_wal_enabled: true,
+      journal_mode: this.db.journalMode,
+      migrated_from_json: this.migratedFromJson,
+      shared_root: l.shared_root,
+      hf_cache_dir: l.hf_cache_dir,
+      datasets_dir: l.datasets_dir,
+      models_dir: l.models_dir,
+      tasks_root: l.tasks_root,
+      record_counts: counts,
+      paths: [
+        this.probeStoragePath(
+          'storage_root',
+          '工程存储根目录 (.env)',
+          l.storage_root,
+          null,
+          '由环境变量 PAPER_FACTORY_ROOT_DIR 指定的宿主机磁盘根目录，启动自动检查并建目录',
+        ),
+        this.probeStoragePath(
+          'shared_root',
+          '跨任务共享存储根目录 (share)',
+          l.shared_root,
+          '/share',
+          '所有 1:1 项目容器均自动读写挂载至 /share，用于跨任务持久化 HF 模型与数据集缓存',
+        ),
+        this.probeStoragePath(
+          'hf_cache_dir',
+          'HuggingFace 模型/Hub 缓存',
+          l.hf_cache_dir,
+          '/share/huggingface',
+          '自动注入 HF_HOME / TRANSFORMERS_CACHE / HUGGINGFACE_HUB_CACHE',
+        ),
+        this.probeStoragePath(
+          'datasets_dir',
+          '共享数据集缓存目录',
+          l.datasets_dir,
+          '/share/datasets',
+          '自动注入 HF_DATASETS_CACHE，供各项目容器共享访问',
+        ),
+        this.probeStoragePath(
+          'models_dir',
+          '共享权重与 Torch 缓存',
+          l.models_dir,
+          '/share/models',
+          '自动注入 TORCH_HOME，存放预训练权重检查点',
+        ),
+        this.probeStoragePath(
+          'tasks_root',
+          '项目独立任务目录根路径 (tasks)',
+          l.tasks_root,
+          '/workspace (按项目 1:1 挂载)',
+          '每新建一个项目自动创建 <tasks_root>/<project_id>/ 并 1:1 挂载至容器 /workspace',
+        ),
+        this.probeStoragePath(
+          'meta_dir',
+          '平台 SQLite 元数据目录（宿主机隔离）',
+          l.meta_dir,
+          null,
+          '存放 paper_factory.db (WAL 模式) 与安全策略 security.json，严禁挂载进容器',
+        ),
+      ],
+    }
+  }
+
+  getBaselineConfig(): ContainerBaselineConfig {
+    return {
+      ...this.baseline,
+      default_proxy: { ...this.baseline.default_proxy },
+    }
+  }
+
+  saveBaselineConfig(patch: Partial<ContainerBaselineConfig>): ContainerBaselineConfig {
+    const pids =
+      patch.pids_limit !== undefined
+        ? Math.max(64, Math.min(8192, Math.round(Number(patch.pids_limit) || 512)))
+        : this.baseline.pids_limit
+    this.baseline = {
+      default_proxy: normalizeProxy(patch.default_proxy, this.baseline.default_proxy),
+      pids_limit: pids,
+      drop_all_caps: patch.drop_all_caps !== undefined ? Boolean(patch.drop_all_caps) : this.baseline.drop_all_caps,
+      no_new_privileges:
+        patch.no_new_privileges !== undefined
+          ? Boolean(patch.no_new_privileges)
+          : this.baseline.no_new_privileges,
+      add_host_gateway:
+        patch.add_host_gateway !== undefined
+          ? Boolean(patch.add_host_gateway)
+          : this.baseline.add_host_gateway,
+      default_shm_size: patch.default_shm_size?.trim() || this.baseline.default_shm_size || '16g',
+      default_mem_limit:
+        patch.default_mem_limit !== undefined
+          ? (patch.default_mem_limit?.trim() || null)
+          : this.baseline.default_mem_limit,
+      auto_start_on_project_create:
+        patch.auto_start_on_project_create !== undefined
+          ? Boolean(patch.auto_start_on_project_create)
+          : this.baseline.auto_start_on_project_create,
+    }
+    this.db.saveBaseline(this.baseline)
+    return this.getBaselineConfig()
+  }
+
+  private resolveSharePath(relPath: string): { abs: string; rel: string } {
+    const root = fs.realpathSync(this.storageLayout.shared_root)
+    const cleaned = (relPath || '.').trim().replace(/\\/g, '/').replace(/^\/+/, '') || '.'
+    if (cleaned.includes('\0')) throw new WorkspaceFileError(403, '非法共享路径')
+    const candidate = cleaned === '.' ? root : path.resolve(root, cleaned)
+    if (candidate !== root && !isPathInside(root, candidate)) {
+      throw new WorkspaceFileError(403, `路径越界，禁止访问共享根目录之外: ${relPath}`)
+    }
+    if (fs.existsSync(candidate)) {
+      const realTarget = fs.realpathSync(candidate)
+      if (realTarget !== root && !isPathInside(root, realTarget)) {
+        throw new WorkspaceFileError(403, `符号链接越界，拒绝访问: ${relPath}`)
+      }
+    }
+    const normRel = path.relative(root, candidate).replace(/\\/g, '/') || '.'
+    return { abs: candidate, rel: normRel }
+  }
+
+  findShareFiles(globPattern = '*', relDir = '.', maxResults = 400): FindResult {
+    const { abs: startAbs } = this.resolveSharePath(relDir)
+    const root = fs.realpathSync(this.storageLayout.shared_root)
+    const matcher = globToRegex(globPattern || '*')
+    const entriesList: FindEntry[] = []
+    let truncated = false
+
+    const walk = (dir: string) => {
+      if (entriesList.length >= maxResults) {
+        truncated = true
+        return
+      }
+      let dirEntries: fs.Dirent[]
+      try {
+        dirEntries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+      } catch {
+        return
+      }
+      for (const entry of dirEntries) {
+        if (entriesList.length >= maxResults) {
+          truncated = true
+          return
+        }
+        const full = path.join(dir, entry.name)
+        if (entry.isSymbolicLink()) continue
+        if (entry.isDirectory()) {
+          walk(full)
+        } else if (entry.isFile()) {
+          const rel = path.relative(root, full).replace(/\\/g, '/')
+          if (matcher.test(entry.name) || matcher.test(rel)) {
+            let size = 0
+            try {
+              size = fs.statSync(full).size
+            } catch {
+              size = 0
+            }
+            entriesList.push({ path: rel, size_bytes: size, is_dir: false })
+          }
+        }
+      }
+    }
+
+    if (fs.existsSync(startAbs) && fs.statSync(startAbs).isDirectory()) {
+      walk(startAbs)
+    }
+    return {
+      pattern: globPattern || '*',
+      root: this.storageLayout.shared_root,
+      entries: entriesList,
+      truncated,
+    }
+  }
+
+  viewShareFile(relPath: string, startLine = 1, endLine = 2000): ViewFileResult {
+    const { abs, rel } = this.resolveSharePath(relPath)
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new WorkspaceFileError(404, `共享文件不存在: ${relPath}`)
+    }
+    const stat = fs.statSync(abs)
+    if (stat.size > 512 * 1024) {
+      throw new WorkspaceFileError(413, `共享文件过大 (${Math.round(stat.size / 1024)} KB)，请使用容器内脚本查看`)
+    }
+    const raw = fs.readFileSync(abs)
+    if (raw.includes(0)) {
+      throw new WorkspaceFileError(415, `二进制模型/权重文件暂不支持文本预览: ${rel}`)
+    }
+    const lines = raw.toString('utf-8').split(/\r?\n/)
+    const total = lines.length
+    const s = Math.max(1, Math.min(startLine, total))
+    const e = Math.max(s, Math.min(endLine, total))
+    return {
+      path: rel,
+      start_line: s,
+      end_line: e,
+      total_lines: total,
+      truncated: e < total,
+      size_bytes: stat.size,
+      content: lines.slice(s - 1, e).join('\n'),
+    }
+  }
+
+  private resetTaskWorkspaceDir(run: PipelineRecord, cleanCodeWorkspace = false): void {
+    const project = this.projects.get(run.project_id)
+    const wsPath = project?.task_dir_path || run.workspace_path || path.join(this.storageLayout.tasks_root, run.project_id)
+    run.workspace_path = wsPath
+
+    if (isPathInside(this.storageLayout.tasks_root, wsPath)) {
+      const subDirsToClean = ['stages', 'artifacts', 'logs', '.logs']
+      if (cleanCodeWorkspace) {
+        subDirsToClean.push('workspace')
+      }
+      for (const sub of subDirsToClean) {
+        const target = path.join(wsPath, sub)
+        if (isPathInside(wsPath, target) && fs.existsSync(target)) {
+          try {
+            fs.rmSync(target, { recursive: true, force: true })
+          } catch {
+            /* ignore cleanup errors */
+          }
+        }
+      }
+    }
+    this.ensureProjectTaskDirs(wsPath)
+    if (project) {
+      project.taskWorkspace = new DiskFileWorkspace(wsPath, {})
+      const sess = project.container_session_id ? this.sessions.get(project.container_session_id) : undefined
+      if (sess) sess.workspace = project.taskWorkspace
+    }
+  }
+
+  private saveTaskStepArtifact(run: PipelineRecord, step: PipelineStepArtifact): void {
+    try {
+      const ws = this.getTaskWorkspace(run.id)
+      const stagesDir = path.join(ws.rootDir, 'stages')
+      fs.mkdirSync(stagesDir, { recursive: true })
+      const prefix = `S${step.stage}_${String(step.step_index + 1).padStart(2, '0')}_${step.role_id}`
+      const mdContent =
+        `# Stage ${step.stage} · ${step.role_display_name} (${step.role_id})\n\n` +
+        `- 模型: ${step.llm_profile_name || 'default'} (${step.model})\n` +
+        `- 判决: ${step.verdict || '—'}\n` +
+        `- 时间: ${step.updated_at}\n\n` +
+        `## 摘要\n\n${String(step.output_summary?.text ?? '')}\n\n` +
+        `## 输出正文\n\n${String(step.output?.llm_response ?? JSON.stringify(step.output, null, 2))}\n`
+      fs.writeFileSync(path.join(stagesDir, `${prefix}.md`), mdContent, 'utf-8')
+      fs.writeFileSync(
+        path.join(stagesDir, `${prefix}.json`),
+        JSON.stringify(step.output, null, 2),
+        'utf-8',
+      )
+    } catch {
+      /* ignore non-fatal artifact write failure */
+    }
+  }
+
+  private saveTaskCoeArtifact(run: PipelineRecord, report: CoeAuditReport): void {
+    try {
+      const ws = this.getTaskWorkspace(run.id)
+      const artDir = path.join(ws.rootDir, 'artifacts')
+      fs.mkdirSync(artDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(artDir, 'coe_audit_report.json'),
+        JSON.stringify(report, null, 2),
+        'utf-8',
+      )
+      const sectionMd = Object.entries(report.draft_sections)
+        .map(([sec, body]) => `## ${sec}\n\n${body}`)
+        .join('\n\n')
+      const paperMd = `# ${report.draft_title}\n\n${sectionMd}\n`
+      fs.writeFileSync(path.join(artDir, 'paper_draft.md'), paperMd, 'utf-8')
+    } catch {
+      /* ignore non-fatal artifact write failure */
+    }
+  }
+
+  getTaskWorkspace(runId: string): DiskFileWorkspace {
+    const run = this.pipelines.get(runId)
+    if (!run) throw new HttpError(404, `流水线任务不存在: ${runId}`)
+    const proj = this.projects.get(run.project_id)
+    if (proj) {
+      this.ensureProjectTaskDirs(proj.task_dir_path)
+      return proj.taskWorkspace
+    }
+    const wsPath = run.workspace_path || path.join(this.storageLayout.tasks_root, run.project_id)
+    this.ensureProjectTaskDirs(wsPath)
+    return new DiskFileWorkspace(wsPath, {})
   }
 
   // -------------------------------------------------------------------------
@@ -613,6 +1375,7 @@ export class ScientistStore {
       http_proxy: p.http_proxy,
       timeout_sec: p.timeout_sec,
       extra_params: { ...p.extra_params },
+      enabled: p.enabled !== false,
     }
   }
 
@@ -625,10 +1388,8 @@ export class ScientistStore {
     if (!cleanName) throw new HttpError(422, 'Profile 名称不能为空')
     const existing = this.profiles.get(cleanName)
     let nextKey = existing?.raw_api_key ?? ''
-    if (payload.api_key !== undefined) {
-      if (payload.api_key !== REDACTED_MARKER) {
-        nextKey = payload.api_key.trim()
-      }
+    if (payload.api_key !== undefined && payload.api_key !== REDACTED_MARKER) {
+      nextKey = payload.api_key.trim()
     }
     const updated: StoredProfile = {
       name: cleanName,
@@ -641,10 +1402,53 @@ export class ScientistStore {
       http_proxy: payload.http_proxy ?? existing?.http_proxy ?? '',
       timeout_sec: payload.timeout_sec ?? existing?.timeout_sec ?? 120,
       extra_params: payload.extra_params ?? existing?.extra_params ?? {},
+      enabled: payload.enabled !== undefined ? Boolean(payload.enabled) : (existing?.enabled ?? true),
     }
     this.profiles.set(cleanName, updated)
-    this.schedulePersist()
+    this.db.upsertProfile(updated)
     return this.maskProfile(updated)
+  }
+
+  setProfileEnabled(name: string, enabled: boolean): LLMProfileView {
+    const profile = this.profiles.get(name)
+    if (!profile) {
+      throw new HttpError(404, `LLM Profile 不存在: ${name}`)
+    }
+    profile.enabled = Boolean(enabled)
+    this.db.upsertProfile(profile)
+    return this.maskProfile(profile)
+  }
+
+  duplicateProfile(sourceName: string, newName?: string): LLMProfileView {
+    const source = this.profiles.get(sourceName)
+    if (!source) {
+      throw new HttpError(404, `LLM Profile 不存在: ${sourceName}`)
+    }
+    let targetName = (newName ?? '').trim()
+    if (targetName) {
+      if (this.profiles.has(targetName)) {
+        throw new HttpError(409, `目标 LLM Profile 标识名称已存在: ${targetName}`)
+      }
+    } else {
+      let candidate = `${source.name}-copy`
+      let index = 2
+      while (this.profiles.has(candidate)) {
+        candidate = `${source.name}-copy-${index}`
+        index += 1
+      }
+      targetName = candidate
+    }
+    const cloned: StoredProfile = {
+      ...source,
+      name: targetName,
+      api_key: source.raw_api_key ? REDACTED_MARKER : '',
+      has_api_key: Boolean(source.raw_api_key),
+      extra_params: { ...source.extra_params },
+      enabled: source.enabled !== false,
+    }
+    this.profiles.set(targetName, cloned)
+    this.db.upsertProfile(cloned)
+    return this.maskProfile(cloned)
   }
 
   deleteProfile(name: string): void {
@@ -652,7 +1456,7 @@ export class ScientistStore {
       throw new HttpError(404, `LLM Profile 不存在: ${name}`)
     }
     this.profiles.delete(name)
-    this.schedulePersist()
+    this.db.deleteProfile(name)
   }
 
   // -------------------------------------------------------------------------
@@ -676,18 +1480,9 @@ export class ScientistStore {
       timeout_sec: t.timeout_sec,
       shell_prefix: t.shell_prefix,
       default_cwd: t.default_cwd,
-      mounts: t.mounts.map((m) => ({ ...m })),
+      mounts: [],
       env: { ...t.env },
       secret_env: maskedSecrets,
-    }
-  }
-
-  private validateMounts(templateName: string, mounts: MountRule[]): void {
-    try {
-      this.mountPolicy.validateMounts(templateName, mounts)
-    } catch (err) {
-      const typed = err as Error & { status?: number; detail?: unknown }
-      throw new HttpError(typed.status ?? 422, typed.detail ?? typed.message)
     }
   }
 
@@ -695,8 +1490,6 @@ export class ScientistStore {
     const cleanName = name.trim()
     if (!cleanName) throw new HttpError(422, '模板名称不能为空')
     const existing = this.templates.get(cleanName)
-    const mounts = payload.mounts ?? existing?.mounts ?? []
-    this.validateMounts(cleanName, mounts)
 
     const nextSecrets: Record<string, string> = { ...(existing?.raw_secret_env ?? {}) }
     if (payload.secret_env !== undefined) {
@@ -721,13 +1514,13 @@ export class ScientistStore {
       timeout_sec: payload.timeout_sec ?? existing?.timeout_sec ?? 3600,
       shell_prefix: payload.shell_prefix ?? existing?.shell_prefix ?? '',
       default_cwd: payload.default_cwd ?? existing?.default_cwd ?? '/workspace',
-      mounts: mounts.map((m) => ({ ...m })),
+      mounts: [],
       env: payload.env ?? existing?.env ?? {},
       secret_env: {},
       raw_secret_env: nextSecrets,
     }
     this.templates.set(cleanName, updated)
-    this.schedulePersist()
+    this.db.upsertTemplate(updated)
     return this.maskTemplate(updated)
   }
 
@@ -736,7 +1529,7 @@ export class ScientistStore {
       throw new HttpError(404, `容器模板不存在: ${name}`)
     }
     this.templates.delete(name)
-    this.schedulePersist()
+    this.db.deleteTemplate(name)
   }
 
   // -------------------------------------------------------------------------
@@ -758,40 +1551,90 @@ export class ScientistStore {
     return out
   }
 
+  private findEnabledFallbackProfile(excludeName?: string): StoredProfile | undefined {
+    const defaultKey = this.agentBindings.get(DEFAULT_BINDING_KEY)
+    if (defaultKey && defaultKey !== excludeName) {
+      const defProfile = this.profiles.get(defaultKey)
+      if (defProfile && defProfile.enabled !== false) {
+        return defProfile
+      }
+    }
+    for (const p of this.profiles.values()) {
+      if (p.enabled !== false && p.name !== excludeName) {
+        return p
+      }
+    }
+    for (const p of this.profiles.values()) {
+      if (p.enabled !== false) {
+        return p
+      }
+    }
+    return undefined
+  }
+
   resolveRoleExecution(
     roleId: string,
     overrides: Record<string, string | null> = {},
     promptOverrides: Record<string, Partial<AgentRoleParamConfig>> = {},
   ): ResolvedRoleExecution {
     const role = ROLE_MAP.get(roleId)
-    let profileName: string | null = null
+    let profile: StoredProfile | undefined
     let source: AgentModelSource = 'unbound'
+    let configuredProfileName: string | null = null
+    let configuredProfileDisabled = false
+    let fallbackReason: string | null = null
 
     const sessionOverride = overrides[roleId]
+    const globalBound = this.agentBindings.get(roleId) ?? null
+    const defaultBound = this.agentBindings.get(DEFAULT_BINDING_KEY) ?? null
+
     if (sessionOverride && this.profiles.has(sessionOverride)) {
-      profileName = sessionOverride
-      source = 'session_override'
-    } else if (this.agentBindings.has(roleId)) {
-      const bound = this.agentBindings.get(roleId) ?? null
-      if (bound && this.profiles.has(bound)) {
-        profileName = bound
-        source = 'global_default'
+      const target = this.profiles.get(sessionOverride)!
+      configuredProfileName = target.name
+      if (target.enabled !== false) {
+        profile = target
+        source = 'session_override'
+      } else {
+        configuredProfileDisabled = true
+        profile = this.findEnabledFallbackProfile(target.name)
+        source = profile ? 'fallback' : 'unbound'
+        fallbackReason = profile
+          ? `原绑定端点 ${target.name} 已停用，已自动回退至 ${profile.name}`
+          : `原绑定端点 ${target.name} 已停用，且无可用的启用端点`
       }
-    } else if (this.agentBindings.has(DEFAULT_BINDING_KEY)) {
-      const fallback = this.agentBindings.get(DEFAULT_BINDING_KEY) ?? null
-      if (fallback && this.profiles.has(fallback)) {
-        profileName = fallback
+    } else if (globalBound && this.profiles.has(globalBound)) {
+      const target = this.profiles.get(globalBound)!
+      configuredProfileName = target.name
+      if (target.enabled !== false) {
+        profile = target
+        source = 'global_default'
+      } else {
+        configuredProfileDisabled = true
+        profile = this.findEnabledFallbackProfile(target.name)
+        source = profile ? 'fallback' : 'unbound'
+        fallbackReason = profile
+          ? `原绑定端点 ${target.name} 已停用，已自动回退至 ${profile.name}`
+          : `原绑定端点 ${target.name} 已停用，且无可用的启用端点`
+      }
+    } else if (defaultBound && this.profiles.has(defaultBound)) {
+      const target = this.profiles.get(defaultBound)!
+      configuredProfileName = target.name
+      if (target.enabled !== false) {
+        profile = target
         source = 'fallback'
+      } else {
+        configuredProfileDisabled = true
+        profile = this.findEnabledFallbackProfile(target.name)
+        source = profile ? 'fallback' : 'unbound'
+        fallbackReason = profile
+          ? `全局默认端点 ${target.name} 已停用，已自动回退至 ${profile.name}`
+          : `全局默认端点 ${target.name} 已停用，且无可用的启用端点`
       }
     } else {
-      const first = this.profiles.keys().next().value as string | undefined
-      if (first) {
-        profileName = first
-        source = 'fallback'
-      }
+      profile = this.findEnabledFallbackProfile()
+      source = profile ? 'fallback' : 'unbound'
     }
 
-    const profile = profileName ? this.profiles.get(profileName) : undefined
     const globalParam = this.roleParams.get(roleId)
     const sessionParam = promptOverrides[roleId]
 
@@ -825,6 +1668,9 @@ export class ScientistStore {
       provider: profile?.provider ?? '',
       has_api_key: Boolean(profile?.raw_api_key),
       source,
+      configured_profile_name: configuredProfileName,
+      configured_profile_disabled: configuredProfileDisabled,
+      fallback_reason: fallbackReason,
       system_prompt: systemPrompt,
       temperature,
       max_tokens: maxTokens,
@@ -909,53 +1755,494 @@ export class ScientistStore {
         }
       }
     }
-    this.schedulePersist()
+    this.db.replaceAllBindings(this.agentBindings)
+    this.db.replaceAllRoleParams(this.roleParams)
   }
 
   // -------------------------------------------------------------------------
-  // Projects & Proposals
+  // Projects (1:1 Task Dir + 1:1 Docker Container) & Proposals
   // -------------------------------------------------------------------------
-  createProject(payload: {
-    name: string
-    description?: string
-    default_template?: string | null
-    default_llm_profile?: string | null
-  }): ProjectDetailResponse {
+  private toDbProjectRow(p: StoredProject): DbProjectRow {
+    return {
+      id: p.id,
+      name: p.name,
+      description: p.description,
+      default_template: p.default_template,
+      default_llm_profile: p.default_llm_profile,
+      task_dir_path: p.task_dir_path,
+      container_session_id: p.container_session_id,
+      container_name: p.container_name,
+      container_id: p.container_id,
+      container_status: p.container_status,
+      config_dirty: p.config_dirty,
+      container_spec: p.container_spec,
+      created_at: p.created_at,
+      updated_at: p.updated_at,
+    }
+  }
+
+  private toDbSessionRow(s: StoredSession) {
+    return {
+      id: s.id,
+      project_id: s.project_id,
+      source_proposal_id: s.source_proposal_id,
+      parent_exp_id: s.parent_exp_id,
+      pipeline_run_id: s.pipeline_run_id,
+      container_id: s.container_id,
+      status: s.status,
+      workspace_path: s.workspace_path,
+      effective_config: s.effective_config,
+      gpu_ids: [...s.gpu_ids],
+      allow_shell: s.allow_shell,
+      created_at: s.created_at,
+      updated_at: s.updated_at,
+    }
+  }
+
+  async createProject(payload: ProjectCreatePayload): Promise<ProjectDetailResponse> {
     const cleanName = payload.name.trim()
     if (!cleanName) throw new HttpError(422, '项目名称不能为空')
+
     const id = newId('proj')
     const now = nowIso()
-    const rootPath = path.resolve(this.dataDir, 'projects', id)
-    const researchWorkspace = new DiskFileWorkspace(path.join(rootPath, 'research'), {
-      'README.md':
-        `# ${cleanName}\n\n` +
-        `${payload.description || '科研自动化实验调研工作区。'}\n\n` +
-        '## 目录结构\n- `proposals/`：研究方案与假设文档\n- `notes/`：文献调研与实验记录\n',
-      'proposals/dr_bsa_v1.md':
-        '# 动态路由块稀疏注意力 (DR-BSA)\n\n' +
-        '## 1. 核心假设\n在 32k 长序列推理中，通过轻量级路由头动态选择 Top-K 注意力块，可在保持 >99% 全注意力精度的同时降低 60% 显存占用。\n\n' +
-        '## 2. 评测指标\n- Primary Metric: `val_score` (LongBench / RULER 平均分)\n- Efficiency: 峰值显存 (GB) 与吞吐量 (tokens/s)\n',
-      'notes/literature_notes.md':
-        '# 文献笔记\n\n' +
-        '- FlashAttention-2: IO-aware exact attention，但时间复杂度仍为 O(N^2)。\n' +
-        '- Sliding Window / Sink Attention: 固定稀疏模式在跨段落检索任务上掉点明显。\n',
-    })
+    const taskDirPath = path.resolve(this.storageLayout.tasks_root, id)
+    this.ensureProjectTaskDirs(taskDirPath)
+    const taskWorkspace = this.createInitialTaskWorkspace(
+      taskDirPath,
+      cleanName,
+      payload.description ?? '',
+    )
+
+    const spec = this.buildProjectContainerSpec(
+      payload.default_template ?? null,
+      payload.container_spec,
+    )
+    const sessId = `sess_${id}`
+    const containerName = `pf_${id}`
+
+    const storedSession: StoredSession = {
+      id: sessId,
+      project_id: id,
+      source_proposal_id: null,
+      parent_exp_id: null,
+      pipeline_run_id: null,
+      container_id: null,
+      status: 'stopped',
+      workspace_path: taskDirPath,
+      created_at: now,
+      updated_at: now,
+      effective_config: this.buildEffectiveConfigFromSpec(containerName, spec),
+      gpu_ids: [],
+      allow_shell: true,
+      workspace: taskWorkspace,
+    }
 
     const stored: StoredProject = {
       id,
       name: cleanName,
       description: payload.description ?? '',
-      default_template: payload.default_template ?? null,
+      default_template: spec.template ?? payload.default_template ?? null,
       default_llm_profile: payload.default_llm_profile ?? null,
-      root_path: rootPath,
+      root_path: taskDirPath,
+      task_dir_path: taskDirPath,
+      container_session_id: sessId,
+      container_name: containerName,
+      container_id: null,
+      container_status: 'stopped',
+      config_dirty: false,
+      container_spec: spec,
       created_at: now,
       updated_at: now,
-      researchWorkspace,
+      taskWorkspace,
     }
+
+    this.sessions.set(sessId, storedSession)
     this.projects.set(id, stored)
-    this.addTimeline(id, null, 'project_created', { name: cleanName })
-    this.schedulePersist()
+    this.db.upsertProject(this.toDbProjectRow(stored))
+    this.db.upsertSession(this.toDbSessionRow(storedSession))
+    this.addTimeline(id, sessId, 'project_created', {
+      name: cleanName,
+      task_dir_path: taskDirPath,
+      container_name: containerName,
+    })
+
+    const shouldAutoStart =
+      payload.auto_start !== undefined
+        ? Boolean(payload.auto_start)
+        : this.baseline.auto_start_on_project_create
+
+    if (shouldAutoStart) {
+      try {
+        await this.startProjectContainer(id)
+      } catch (err) {
+        this.addTimeline(id, sessId, 'container_auto_start_skipped', {
+          reason: (err as Error).message,
+        })
+      }
+    }
+
     return this.toProjectDetail(stored)
+  }
+
+  async updateProject(projectId: string, payload: ProjectUpdatePayload): Promise<ProjectDetailResponse> {
+    const project = this.requireProject(projectId)
+    if (payload.name !== undefined) {
+      const cleanName = payload.name.trim()
+      if (!cleanName) throw new HttpError(422, '项目名称不能为空')
+      project.name = cleanName
+    }
+    if (payload.description !== undefined) {
+      project.description = payload.description
+    }
+    if (payload.default_template !== undefined) {
+      project.default_template = payload.default_template || null
+    }
+    if (payload.default_llm_profile !== undefined) {
+      project.default_llm_profile = payload.default_llm_profile || null
+    }
+
+    if (payload.container_spec) {
+      const prevJson = JSON.stringify(project.container_spec)
+      const nextSpec: ProjectContainerSpec = {
+        ...project.container_spec,
+        ...payload.container_spec,
+        proxy: normalizeProxy(payload.container_spec.proxy, project.container_spec.proxy),
+        env:
+          payload.container_spec.env !== undefined
+            ? { ...payload.container_spec.env }
+            : { ...project.container_spec.env },
+        gpu_ids:
+          payload.container_spec.gpu_ids !== undefined
+            ? payload.container_spec.gpu_ids.map((g) => String(g).trim()).filter(Boolean)
+            : [...project.container_spec.gpu_ids],
+      }
+      if (JSON.stringify(nextSpec) !== prevJson) {
+        project.container_spec = nextSpec
+        if (nextSpec.template !== undefined) {
+          project.default_template = nextSpec.template
+        }
+        project.config_dirty = Boolean(project.container_id)
+      }
+    }
+
+    project.updated_at = nowIso()
+    this.db.upsertProject(this.toDbProjectRow(project))
+    this.addTimeline(projectId, project.container_session_id, 'project_updated', {
+      name: project.name,
+      config_dirty: project.config_dirty,
+    })
+    return this.toProjectDetail(project)
+  }
+
+  async startProjectContainer(projectId: string): Promise<ContainerActionResponse> {
+    const project = this.requireProject(projectId)
+    const sess = this.ensureProjectSessionRecord(project)
+    const dockerHealth = await this.dockerRuntime.checkHealth(true)
+    if (!dockerHealth.docker_available) {
+      throw new HttpError(
+        503,
+        `Docker 引擎不可用，无法启动项目 1:1 容器：${dockerHealth.docker_error ?? '请检查 Docker Daemon'}`,
+      )
+    }
+
+    if (sess.status === 'running' && sess.container_id) {
+      const alive = await this.dockerRuntime.isContainerRunning(sess.container_id)
+      if (alive) {
+        return {
+          project_id: project.id,
+          session_id: sess.id,
+          container_id: sess.container_id,
+          container_name: project.container_name,
+          status: 'running',
+          gpu_ids: [...sess.gpu_ids],
+          config_dirty: project.config_dirty,
+          detail: '项目容器已在运行中',
+          error: null,
+        }
+      }
+    }
+
+    const spec = project.container_spec
+    await this.assertGpusAvailable(spec.gpu_ids, sess.id)
+
+    // Try resuming existing container if configuration isn't dirty
+    let containerId = sess.container_id
+    let resumed = false
+    if (containerId && !project.config_dirty) {
+      resumed = await this.dockerRuntime.startExistingContainer(containerId)
+      if (resumed) {
+        resumed = await this.dockerRuntime.isContainerRunning(containerId)
+      }
+    }
+
+    const tpl = spec.template ? this.templates.get(spec.template) : undefined
+    if (!resumed) {
+      containerId = await this.dockerRuntime.createAndStartContainer({
+        sessionId: sess.id,
+        projectId: project.id,
+        containerName: project.container_name,
+        image: spec.image,
+        gpuIds: spec.gpu_ids,
+        shmSize: spec.shm_size || this.baseline.default_shm_size || '16g',
+        memLimit: spec.mem_limit,
+        defaultCwd: spec.default_cwd || '/workspace',
+        workspaceHostPath: project.task_dir_path,
+        sharedHostPath: this.storageLayout.shared_root,
+        proxy: spec.proxy,
+        security: {
+          dropAllCaps: this.baseline.drop_all_caps,
+          noNewPrivileges: this.baseline.no_new_privileges,
+          pidsLimit: this.baseline.pids_limit,
+          addHostGateway: this.baseline.add_host_gateway,
+        },
+        env: spec.env ?? {},
+        secretEnv: tpl?.raw_secret_env ?? {},
+      })
+      project.config_dirty = false
+    }
+
+    const now = nowIso()
+    sess.container_id = containerId
+    sess.status = 'running'
+    sess.gpu_ids = [...spec.gpu_ids]
+    sess.effective_config = this.buildEffectiveConfigFromSpec(project.container_name, spec)
+    sess.updated_at = now
+
+    project.container_id = containerId
+    project.container_status = 'running'
+    project.updated_at = now
+
+    this.db.upsertSession(this.toDbSessionRow(sess))
+    this.db.upsertProject(this.toDbProjectRow(project))
+    this.addTimeline(project.id, sess.id, 'session_started', {
+      session_id: sess.id,
+      container_id: containerId,
+      container_name: project.container_name,
+      image: spec.image,
+      gpu_ids: spec.gpu_ids,
+      resumed,
+    })
+
+    return {
+      project_id: project.id,
+      session_id: sess.id,
+      container_id: containerId,
+      container_name: project.container_name,
+      status: 'running',
+      gpu_ids: [...sess.gpu_ids],
+      config_dirty: project.config_dirty,
+      detail: resumed ? '已恢复运行现有项目容器' : '已启动 1:1 项目隔离容器',
+      error: null,
+    }
+  }
+
+  async stopProjectContainer(projectId: string): Promise<ContainerActionResponse> {
+    const project = this.requireProject(projectId)
+    const sess = this.ensureProjectSessionRecord(project)
+    const res = await this.stopSession(sess.id, false, true)
+    project.container_status = 'stopped'
+    project.updated_at = nowIso()
+    this.db.upsertProject(this.toDbProjectRow(project))
+
+    return {
+      project_id: project.id,
+      session_id: sess.id,
+      container_id: res.container_id,
+      container_name: project.container_name,
+      status: 'stopped',
+      gpu_ids: [],
+      config_dirty: project.config_dirty,
+      detail: `已停止项目容器（工作区 /workspace 与缓存 /share 已保留）`,
+      error: null,
+    }
+  }
+
+  async rebuildProjectContainer(projectId: string): Promise<ContainerActionResponse> {
+    const project = this.requireProject(projectId)
+    const sess = this.ensureProjectSessionRecord(project)
+    const dockerHealth = await this.dockerRuntime.checkHealth(true)
+    if (!dockerHealth.docker_available) {
+      throw new HttpError(
+        503,
+        `Docker 引擎不可用，无法重建容器：${dockerHealth.docker_error ?? '请检查 Docker Daemon'}`,
+      )
+    }
+
+    for (const task of this.tasks.values()) {
+      if (task.session_id === sess.id && task.status === 'running') {
+        await this.killTask(task.id).catch(() => undefined)
+      }
+    }
+
+    await this.dockerRuntime.stopContainer(sess.container_id || project.container_name, true)
+    sess.status = 'stopped'
+    sess.gpu_ids = []
+    sess.container_id = null
+    project.container_id = null
+    project.container_status = 'stopped'
+
+    const spec = project.container_spec
+    await this.assertGpusAvailable(spec.gpu_ids, sess.id)
+    const tpl = spec.template ? this.templates.get(spec.template) : undefined
+
+    const newContainerId = await this.dockerRuntime.createAndStartContainer({
+      sessionId: sess.id,
+      projectId: project.id,
+      containerName: project.container_name,
+      image: spec.image,
+      gpuIds: spec.gpu_ids,
+      shmSize: spec.shm_size || this.baseline.default_shm_size || '16g',
+      memLimit: spec.mem_limit,
+      defaultCwd: spec.default_cwd || '/workspace',
+      workspaceHostPath: project.task_dir_path,
+      sharedHostPath: this.storageLayout.shared_root,
+      proxy: spec.proxy,
+      security: {
+        dropAllCaps: this.baseline.drop_all_caps,
+        noNewPrivileges: this.baseline.no_new_privileges,
+        pidsLimit: this.baseline.pids_limit,
+        addHostGateway: this.baseline.add_host_gateway,
+      },
+      env: spec.env ?? {},
+      secretEnv: tpl?.raw_secret_env ?? {},
+    })
+
+    const now = nowIso()
+    sess.container_id = newContainerId
+    sess.status = 'running'
+    sess.gpu_ids = [...spec.gpu_ids]
+    sess.effective_config = this.buildEffectiveConfigFromSpec(project.container_name, spec)
+    sess.updated_at = now
+
+    project.container_id = newContainerId
+    project.container_status = 'running'
+    project.config_dirty = false
+    project.updated_at = now
+
+    this.db.upsertSession(this.toDbSessionRow(sess))
+    this.db.upsertProject(this.toDbProjectRow(project))
+    this.addTimeline(project.id, sess.id, 'container_rebuilt', {
+      container_id: newContainerId,
+      container_name: project.container_name,
+      image: spec.image,
+      gpu_ids: spec.gpu_ids,
+      proxy: spec.proxy,
+    })
+
+    return {
+      project_id: project.id,
+      session_id: sess.id,
+      container_id: newContainerId,
+      container_name: project.container_name,
+      status: 'running',
+      gpu_ids: [...sess.gpu_ids],
+      config_dirty: false,
+      detail: '已应用最新环境变量、代理与 GPU 配置并重建容器（/workspace 与 /share 数据完整保留）',
+      error: null,
+    }
+  }
+
+  private ensureProjectSessionRecord(project: StoredProject): StoredSession {
+    if (project.container_session_id && this.sessions.has(project.container_session_id)) {
+      return this.sessions.get(project.container_session_id)!
+    }
+    const sessId = project.container_session_id ?? `sess_${project.id}`
+    const now = nowIso()
+    const created: StoredSession = {
+      id: sessId,
+      project_id: project.id,
+      source_proposal_id: null,
+      parent_exp_id: null,
+      pipeline_run_id: null,
+      container_id: project.container_id,
+      status: project.container_status || 'stopped',
+      workspace_path: project.task_dir_path,
+      created_at: now,
+      updated_at: now,
+      effective_config: this.buildEffectiveConfigFromSpec(
+        project.container_name,
+        project.container_spec,
+      ),
+      gpu_ids: [],
+      allow_shell: true,
+      workspace: project.taskWorkspace,
+    }
+    this.sessions.set(sessId, created)
+    project.container_session_id = sessId
+    this.db.upsertSession(this.toDbSessionRow(created))
+    this.db.upsertProject(this.toDbProjectRow(project))
+    return created
+  }
+
+  async ensureProjectContainerReady(projectId: string): Promise<string | null> {
+    const project = this.requireProject(projectId)
+    const sess = this.ensureProjectSessionRecord(project)
+    if (sess.status !== 'running' || !sess.container_id) {
+      await this.startProjectContainer(projectId)
+    } else {
+      const alive = await this.dockerRuntime.isContainerRunning(sess.container_id)
+      if (!alive) {
+        await this.startProjectContainer(projectId)
+      }
+    }
+    return sess.id
+  }
+
+  async deleteProject(projectId: string): Promise<{ detail: string; deleted_project_id: string }> {
+    const project = this.requireProject(projectId)
+
+    const projectPipelines = this.pipelines.listAll().filter((p) => p.project_id === projectId)
+    for (const run of projectPipelines) {
+      await this.deletePipeline(run.id)
+    }
+
+    const projectSessions = Array.from(this.sessions.values()).filter(
+      (s) => s.project_id === projectId,
+    )
+    for (const sess of projectSessions) {
+      for (const task of this.tasks.values()) {
+        if (task.session_id === sess.id && task.status === 'running') {
+          await this.killTask(task.id).catch(() => undefined)
+        }
+      }
+      await this.dockerRuntime
+        .stopContainer(sess.container_id || project.container_name, true)
+        .catch(() => undefined)
+      this.sessions.delete(sess.id)
+      this.db.deleteSession(sess.id)
+    }
+
+    for (const [propId, prop] of this.proposals.entries()) {
+      if (prop.project_id === projectId) {
+        this.proposals.delete(propId)
+      }
+    }
+    for (const [taskId, task] of this.tasks.entries()) {
+      if (task.project_id === projectId) {
+        this.tasks.delete(taskId)
+      }
+    }
+    for (let i = this.timeline.length - 1; i >= 0; i -= 1) {
+      if (this.timeline[i].project_id === projectId) {
+        this.timeline.splice(i, 1)
+      }
+    }
+
+    this.db.deleteProject(projectId)
+
+    if (
+      project.task_dir_path &&
+      isPathInside(this.storageLayout.tasks_root, project.task_dir_path)
+    ) {
+      try {
+        fs.rmSync(project.task_dir_path, { recursive: true, force: true })
+      } catch {
+        /* ignore cleanup errors */
+      }
+    }
+
+    this.projects.delete(projectId)
+    return { detail: `已删除项目及 1:1 容器与任务目录: ${project.name}`, deleted_project_id: projectId }
   }
 
   toProjectView(p: StoredProject): ProjectView {
@@ -965,20 +2252,40 @@ export class ScientistStore {
       description: p.description,
       default_template: p.default_template,
       default_llm_profile: p.default_llm_profile,
-      root_path: p.root_path,
+      root_path: p.task_dir_path,
+      task_dir_path: p.task_dir_path,
+      container_session_id: p.container_session_id,
+      container_name: p.container_name,
+      container_id: p.container_id,
+      container_status: p.container_status,
+      config_dirty: p.config_dirty,
+      container_spec: {
+        ...p.container_spec,
+        proxy: { ...p.container_spec.proxy },
+        env: { ...p.container_spec.env },
+        gpu_ids: [...p.container_spec.gpu_ids],
+      },
       created_at: p.created_at,
       updated_at: p.updated_at,
     }
   }
 
   toProjectDetail(p: StoredProject): ProjectDetailResponse {
+    const sess = p.container_session_id ? this.sessions.get(p.container_session_id) : undefined
     return {
       ...this.toProjectView(p),
       workspace: {
-        research_root: path.join(p.root_path, 'research'),
-        experiments_root: path.join(p.root_path, 'experiments'),
-        directories: ['research', 'research/proposals', 'research/notes', 'experiments'],
+        task_dir: p.task_dir_path,
+        shared_dir: this.storageLayout.shared_root,
+        container_workspace: '/workspace',
+        container_share: '/share',
+        directories: ['research', 'research/proposals', 'research/notes', 'workspace', 'stages', 'artifacts', 'logs'],
+        external_cli_cmd: buildExternalCliBridgeCommand(
+          p.container_name,
+          p.container_spec.default_cwd || '/workspace',
+        ),
       },
+      container_session: sess ? this.toSessionDetail(sess) : null,
     }
   }
 
@@ -1003,11 +2310,11 @@ export class ScientistStore {
       created_at: nowIso(),
     }
     this.proposals.set(id, proposal)
+    this.db.upsertProposal(proposal)
     this.addTimeline(projectId, null, 'proposal_created', {
       proposal_id: id,
       title: proposal.title,
     })
-    this.schedulePersist()
     return proposal
   }
 
@@ -1020,21 +2327,41 @@ export class ScientistStore {
     if (!proposal || proposal.project_id !== projectId) {
       throw new HttpError(404, `方案不存在: ${proposalId}`)
     }
-    if (payload.title !== undefined) proposal.title = payload.title
-    if (payload.doc_path !== undefined) proposal.doc_path = payload.doc_path
+    if (payload.title !== undefined) proposal.title = payload.title.trim() || proposal.title
+    if (payload.doc_path !== undefined) proposal.doc_path = payload.doc_path.trim()
     if (payload.status !== undefined) proposal.status = payload.status
+    this.db.upsertProposal(proposal)
     this.addTimeline(projectId, null, 'proposal_updated', {
       proposal_id: proposalId,
       status: proposal.status,
     })
-    this.schedulePersist()
     return proposal
+  }
+
+  deleteProposal(projectId: string, proposalId: string): void {
+    const proposal = this.proposals.get(proposalId)
+    if (!proposal || proposal.project_id !== projectId) {
+      throw new HttpError(404, `方案不存在: ${proposalId}`)
+    }
+    for (const sess of this.sessions.values()) {
+      if (sess.source_proposal_id === proposalId) {
+        sess.source_proposal_id = null
+        sess.updated_at = nowIso()
+        this.db.upsertSession(this.toDbSessionRow(sess))
+      }
+    }
+    this.proposals.delete(proposalId)
+    this.db.deleteProposal(proposalId)
+    this.addTimeline(projectId, null, 'proposal_deleted', {
+      proposal_id: proposalId,
+      title: proposal.title,
+    })
   }
 
   // -------------------------------------------------------------------------
   // Sessions & Real GPU Leases
   // -------------------------------------------------------------------------
-  private async assertGpusAvailable(gpuIds: string[]): Promise<void> {
+  private async assertGpusAvailable(gpuIds: string[], ignoreSessionId?: string): Promise<void> {
     if (gpuIds.length === 0) return
     const leases = await this.getGpuLeases(true)
     if (!leases.nvidia_available) {
@@ -1054,8 +2381,8 @@ export class ScientistStore {
     const conflictMsgs: string[] = []
     for (const gid of gpuIds) {
       const dev = byId.get(gid)!
-      if (dev.owner_session_id) {
-        conflictMsgs.push(`GPU ${gid} (已被平台会话 ${dev.owner_session_id} 占用)`)
+      if (dev.owner_session_id && dev.owner_session_id !== ignoreSessionId) {
+        conflictMsgs.push(`GPU ${gid} (已被项目容器会话 ${dev.owner_session_id} 占用)`)
       } else if (dev.external_busy) {
         const procDesc =
           dev.external_processes.length > 0
@@ -1080,120 +2407,49 @@ export class ScientistStore {
     payload: SessionCreateRequest,
   ): Promise<SessionDetailResponse> {
     const project = this.requireProject(projectId)
-    const dockerHealth = await this.dockerRuntime.checkHealth(true)
-    if (!dockerHealth.docker_available) {
-      throw new HttpError(
-        503,
-        `Docker 引擎不可用，无法启动真实实验容器：${dockerHealth.docker_error ?? '请检查 Docker Daemon'}`,
-      )
-    }
-
-    const tplName = payload.template || project.default_template || 'pytorch-cu121'
-    const tpl = this.templates.get(tplName) ?? this.templates.values().next().value
-    const gpuIds = (payload.gpu_ids ?? tpl?.gpu_ids ?? []).map((g) => String(g).trim()).filter(Boolean)
-
-    if (gpuIds.length > 0 && !dockerHealth.nvidia_runtime_ready) {
-      // Allow attempting docker run --gpus if nvidia-smi is ok, or check GPUs first
-      await this.assertGpusAvailable(gpuIds)
-    } else {
-      await this.assertGpusAvailable(gpuIds)
-    }
-
-    const id = newId('exp')
-    const now = nowIso()
-    const mounts = tpl?.mounts ?? []
-    this.validateMounts(tplName, mounts)
-
-    const effectiveConfig: EffectiveConfigView = {
-      image: payload.image || tpl?.image || 'python:3.11-slim',
-      gpu_ids: [...gpuIds],
-      shm_size: tpl?.shm_size ?? '16g',
-      mem_limit: tpl?.mem_limit ?? null,
-      timeout_sec: tpl?.timeout_sec ?? 3600,
-      shell_prefix: payload.shell_prefix ?? tpl?.shell_prefix ?? '',
-      default_cwd: tpl?.default_cwd ?? '/workspace',
-      mounts: mounts.map((m) => ({ ...m })),
-      env: { ...(tpl?.env ?? {}), ...(payload.env ?? {}) },
-    }
-
-    const workspacePath = path.resolve(project.root_path, 'experiments', id)
-    const workspace = new DiskFileWorkspace(workspacePath, {})
-
-    let containerId: string
-    try {
-      containerId = await this.dockerRuntime.createAndStartContainer({
-        sessionId: id,
-        projectId,
-        image: String(effectiveConfig.image),
-        gpuIds,
-        shmSize: effectiveConfig.shm_size ?? '16g',
-        memLimit: effectiveConfig.mem_limit ?? null,
-        defaultCwd: effectiveConfig.default_cwd ?? '/workspace',
-        workspaceHostPath: workspacePath,
-        mounts,
-        env: effectiveConfig.env ?? {},
-        secretEnv: tpl?.raw_secret_env ?? {},
+    if (
+      payload.image ||
+      payload.gpu_ids ||
+      payload.proxy ||
+      payload.env ||
+      payload.template ||
+      payload.shm_size ||
+      payload.mem_limit !== undefined ||
+      payload.shell_prefix !== undefined
+    ) {
+      await this.updateProject(projectId, {
+        default_template: payload.template ?? undefined,
+        container_spec: {
+          template: payload.template ?? undefined,
+          image: payload.image ?? undefined,
+          gpu_ids: payload.gpu_ids,
+          shm_size: payload.shm_size ?? undefined,
+          mem_limit: payload.mem_limit,
+          shell_prefix: payload.shell_prefix ?? undefined,
+          proxy: payload.proxy
+            ? normalizeProxy(payload.proxy, project.container_spec.proxy)
+            : undefined,
+          env: payload.env ?? undefined,
+        },
       })
-    } catch (err) {
-      fs.rmSync(workspacePath, { recursive: true, force: true })
-      throw new HttpError(500, (err as Error).message)
+      if (project.config_dirty && project.container_id) {
+        await this.rebuildProjectContainer(projectId)
+        return this.toSessionDetail(this.ensureProjectSessionRecord(project))
+      }
     }
-
-    const stored: StoredSession = {
-      id,
-      project_id: projectId,
-      source_proposal_id: payload.source_proposal_id ?? null,
-      parent_exp_id: payload.parent_exp_id ?? null,
-      pipeline_run_id: payload.pipeline_run_id ?? null,
-      container_id: containerId,
-      status: 'running',
-      workspace_path: workspacePath,
-      created_at: now,
-      updated_at: now,
-      effective_config: effectiveConfig,
-      gpu_ids: [...gpuIds],
-      allow_shell: true,
-      workspace,
-    }
-    this.sessions.set(id, stored)
-    this.addTimeline(projectId, id, 'session_started', {
-      session_id: id,
-      container_id: containerId,
-      image: effectiveConfig.image,
-      gpu_ids: gpuIds,
-    })
-    this.schedulePersist()
-    return this.toSessionDetail(stored)
+    await this.startProjectContainer(projectId)
+    return this.toSessionDetail(this.ensureProjectSessionRecord(project))
   }
 
   async createPipelineWithContainerBinding(
     projectId: string,
     body: PipelineCreateRequest,
   ): Promise<PipelineDetailResponse> {
-    this.requireProject(projectId)
+    const project = this.requireProject(projectId)
+    const sess = this.ensureProjectSessionRecord(project)
     const title = String(body.title ?? '').trim()
     if (!title) {
       throw new HttpError(422, '流水线标题不能为空')
-    }
-
-    let linkedSessionId: string | null = null
-    let createdSession: StoredSession | null = null
-    const binding = body.container_binding
-
-    if (binding?.mode === 'bind_existing' && binding.existing_session_id) {
-      const existing = this.requireSession(binding.existing_session_id)
-      if (existing.project_id !== projectId) {
-        throw new HttpError(422, '所选容器会话不属于当前项目')
-      }
-      linkedSessionId = existing.id
-    } else if (binding?.mode === 'auto_create') {
-      const detail = await this.createSession(projectId, {
-        template: binding.template ?? undefined,
-        image: binding.image ?? undefined,
-        gpu_ids: binding.gpu_ids ?? undefined,
-      })
-      linkedSessionId = detail.id
-      createdSession = this.requireSession(detail.id)
     }
 
     const pipe = this.pipelines.create({
@@ -1202,26 +2458,63 @@ export class ScientistStore {
       problem_statement: String(body.problem_statement ?? ''),
       execution_mode: body.execution_mode === 'manual' ? 'manual' : 'auto',
       step_mode: Boolean(body.step_mode),
-      linked_session_id: linkedSessionId,
+      linked_session_id: sess.id,
       budget_config: body.budget_config ?? null,
       agent_model_overrides: body.agent_model_overrides ?? null,
       prompt_overrides: body.prompt_overrides ?? null,
       stub_script: body.stub_script ?? null,
     })
+    pipe.workspace_path = project.task_dir_path
+    sess.pipeline_run_id = pipe.id
+    sess.updated_at = nowIso()
 
-    if (linkedSessionId) {
-      const sess = createdSession ?? this.requireSession(linkedSessionId)
-      sess.pipeline_run_id = pipe.id
-      sess.updated_at = nowIso()
-    }
+    const serialized = this.pipelines.serializeOne(pipe.id)
+    if (serialized) this.db.upsertPipelineRecord(serialized)
+    this.db.upsertSession(this.toDbSessionRow(sess))
 
-    this.schedulePersist()
     return this.pipelines.toDetail(pipe, this.getGlobalBindingsRecord())
+  }
+
+  updatePipeline(runId: string, payload: PipelineUpdateRequest): PipelineDetailResponse {
+    const updated = this.pipelines.update(runId, payload)
+    const serialized = this.pipelines.serializeOne(updated.id)
+    if (serialized) this.db.upsertPipelineRecord(serialized)
+    return this.pipelines.toDetail(updated, this.getGlobalBindingsRecord())
+  }
+
+  async restartPipeline(
+    runId: string,
+    autoStart = false,
+    cleanCodeWorkspace = false,
+  ): Promise<PipelineDetailResponse> {
+    const run = this.pipelines.get(runId)
+    if (!run) {
+      throw new HttpError(404, `流水线任务不存在: ${runId}`)
+    }
+    const project = this.projects.get(run.project_id)
+    const restarted = this.pipelines.restart(runId, autoStart, {
+      keepLinkedSessionId: project?.container_session_id ?? run.linked_session_id,
+      cleanCodeWorkspace,
+    })
+    const serialized = this.pipelines.serializeOne(restarted.id)
+    if (serialized) this.db.upsertPipelineRecord(serialized)
+    return this.pipelines.toDetail(restarted, this.getGlobalBindingsRecord())
+  }
+
+  async deletePipeline(runId: string): Promise<{ detail: string; deleted_run_id: string }> {
+    const run = this.pipelines.get(runId)
+    if (!run) {
+      throw new HttpError(404, `流水线任务不存在: ${runId}`)
+    }
+    run.generation += 1
+    this.pipelines.delete(runId)
+    this.db.deletePipeline(runId)
+    return { detail: `已删除流水线任务: ${runId}`, deleted_run_id: runId }
   }
 
   requireSession(sessionId: string): StoredSession {
     const found = this.sessions.get(sessionId)
-    if (!found) throw new HttpError(404, `实验会话不存在: ${sessionId}`)
+    if (!found) throw new HttpError(404, `实验容器会话不存在: ${sessionId}`)
     return found
   }
 
@@ -1259,15 +2552,18 @@ export class ScientistStore {
     keepWorkspace = true,
   ): Promise<SessionStopResponse> {
     const session = this.requireSession(sessionId)
+    const project = this.projects.get(session.project_id)
 
-    // Kill any active tasks inside this session
     for (const task of this.tasks.values()) {
       if (task.session_id === sessionId && task.status === 'running') {
         await this.killTask(task.id).catch(() => undefined)
       }
     }
 
-    await this.dockerRuntime.stopContainer(session.container_id, removeContainer)
+    await this.dockerRuntime.stopContainer(
+      session.container_id || project?.container_name || null,
+      removeContainer,
+    )
 
     const released = [...session.gpu_ids]
     session.gpu_ids = []
@@ -1276,11 +2572,18 @@ export class ScientistStore {
     if (removeContainer) {
       session.container_id = null
     }
+    this.db.upsertSession(this.toDbSessionRow(session))
+    if (project && project.container_session_id === session.id) {
+      project.container_status = 'stopped'
+      if (removeContainer) project.container_id = null
+      project.updated_at = session.updated_at
+      this.db.upsertProject(this.toDbProjectRow(project))
+    }
+
     this.addTimeline(session.project_id, session.id, 'session_stopped', {
       session_id: session.id,
       released_gpus: released,
     })
-    this.schedulePersist()
     return {
       session_id: session.id,
       status: session.status,
@@ -1292,22 +2595,19 @@ export class ScientistStore {
 
   async deleteSession(sessionId: string): Promise<SessionStopResponse> {
     const session = this.requireSession(sessionId)
-    const wsPath = session.workspace_path
-    const result = await this.stopSession(sessionId, true, false)
+    const project = this.projects.get(session.project_id)
+    if (project && project.container_session_id === sessionId) {
+      // For 1:1 project container, "deleting" resets/removes the container without erasing project linkage
+      return this.stopSession(sessionId, true, true)
+    }
+    const result = await this.stopSession(sessionId, true, true)
     this.sessions.delete(sessionId)
-    for (const run of this.pipelines.listAll()) {
-      if (run.linked_session_id === sessionId) {
-        run.linked_session_id = null
+    this.db.deleteSession(sessionId)
+    for (const [taskId, task] of this.tasks.entries()) {
+      if (task.session_id === sessionId) {
+        this.tasks.delete(taskId)
       }
     }
-    if (wsPath) {
-      try {
-        fs.rmSync(wsPath, { recursive: true, force: true })
-      } catch {
-        /* ignore cleanup errors */
-      }
-    }
-    this.schedulePersist()
     return result
   }
 
@@ -1341,13 +2641,18 @@ export class ScientistStore {
   }
 
   // -------------------------------------------------------------------------
-  // Command Execution & Streaming Disk Logs
+  // Command Execution & Streaming Disk Logs (docker exec)
   // -------------------------------------------------------------------------
-  private createTaskRecord(session: StoredSession, command: string, cwd: string): StoredTask {
+  private createTaskRecord(
+    session: StoredSession,
+    command: string,
+    cwd: string,
+    sourceRole: string | null = 'terminal',
+  ): StoredTask {
     const id = newId('task')
     const now = nowIso()
-    const baseDir = session.workspace_path || path.join(this.dataDir, 'logs')
-    const logDir = path.join(baseDir, '.logs')
+    const baseDir = session.workspace_path || path.join(this.storageLayout.tasks_root, session.project_id)
+    const logDir = path.join(baseDir, 'logs')
     fs.mkdirSync(logDir, { recursive: true })
     const logFilePath = path.join(logDir, `${id}.log`)
     fs.writeFileSync(logFilePath, '', 'utf-8')
@@ -1356,11 +2661,12 @@ export class ScientistStore {
       id,
       session_id: session.id,
       project_id: session.project_id,
+      source_role: sourceRole,
       command,
       cwd,
       status: 'running',
       exit_code: null,
-      log_path: `/workspace/.logs/${id}.log`,
+      log_path: `/workspace/logs/${id}.log`,
       log_file_path: logFilePath,
       pgid: null,
       started_at: now,
@@ -1373,6 +2679,11 @@ export class ScientistStore {
       execHandle: null,
     }
     this.tasks.set(id, task)
+    this.db.upsertExecTask({
+      ...this.toTaskView(task),
+      project_id: task.project_id,
+      log_file_path: task.log_file_path,
+    })
     return task
   }
 
@@ -1388,7 +2699,6 @@ export class ScientistStore {
     if (task.logSize <= MAX_MEM_LOG_BYTES) {
       task.logChunks.push(buf)
     } else if (task.logChunks.length > 0) {
-      // Drop in-memory chunk cache for huge logs; disk remains canonical source
       task.logChunks = []
     }
     task.listeners.forEach((fn) => fn())
@@ -1408,7 +2718,11 @@ export class ScientistStore {
     return Buffer.concat(task.logChunks)
   }
 
-  private readTaskLogRange(task: StoredTask, offset: number, limit: number): {
+  private readTaskLogRange(
+    task: StoredTask,
+    offset: number,
+    limit: number,
+  ): {
     totalSize: number
     slice: Buffer
     start: number
@@ -1459,27 +2773,38 @@ export class ScientistStore {
     cmd: string,
     cwd: string,
     timeoutSec?: number,
+    sourceRole: string | null = 'terminal',
   ): Promise<StoredTask> {
     if (session.status !== 'running' || !session.container_id) {
-      throw new HttpError(409, `会话当前状态为 ${session.status}，无法执行命令`)
+      throw new HttpError(409, `项目 1:1 容器当前状态为 ${session.status}，请先启动容器再执行命令`)
     }
     const alive = await this.dockerRuntime.isContainerRunning(session.container_id)
     if (!alive) {
       session.status = 'stopped'
       session.gpu_ids = []
       session.updated_at = nowIso()
-      this.schedulePersist()
-      throw new HttpError(409, `底层 Docker 容器已退出 (${session.container_id})，请重新启动实验容器`)
+      this.db.upsertSession(this.toDbSessionRow(session))
+      const proj = this.projects.get(session.project_id)
+      if (proj && proj.container_session_id === session.id) {
+        proj.container_status = 'stopped'
+        proj.updated_at = session.updated_at
+        this.db.upsertProject(this.toDbProjectRow(proj))
+      }
+      throw new HttpError(409, `底层 Docker 容器已退出 (${session.container_id})，请重新启动项目容器`)
     }
 
-    const task = this.createTaskRecord(session, cmd, cwd)
+    const task = this.createTaskRecord(session, cmd, cwd, sourceRole)
     this.addTimeline(session.project_id, session.id, 'exec_started', {
       task_id: task.id,
+      source_role: sourceRole,
       command: cmd,
       cwd,
     })
 
-    this.appendTaskLog(task, `\x1b[38;5;244m[${cwd}] $ ${cmd.trim()}\x1b[0m\n`)
+    this.appendTaskLog(
+      task,
+      `\x1b[38;5;244m[${sourceRole || 'terminal'} @ docker exec ${cwd}] $ ${cmd.trim()}\x1b[0m\n`,
+    )
 
     const handle = this.dockerRuntime.execInContainer({
       containerId: session.container_id,
@@ -1498,13 +2823,18 @@ export class ScientistStore {
           task.status = !timedOut && exitCode === 0 ? 'succeeded' : 'failed'
           task.exit_code = exitCode ?? (timedOut ? -14 : 1)
           task.finished_at = nowIso()
+          this.db.upsertExecTask({
+            ...this.toTaskView(task),
+            project_id: task.project_id,
+            log_file_path: task.log_file_path,
+          })
           this.addTimeline(session.project_id, session.id, 'exec_finished', {
             task_id: task.id,
+            source_role: sourceRole,
             command: task.command,
             status: task.status,
             exit_code: task.exit_code,
           })
-          this.schedulePersist()
         }
         task.listeners.forEach((fn) => fn())
         task.doneWaiters.forEach((fn) => fn())
@@ -1513,17 +2843,27 @@ export class ScientistStore {
 
     task.pgid = handle.child.pid ?? null
     task.execHandle = handle
-    this.schedulePersist()
+    this.db.upsertExecTask({
+      ...this.toTaskView(task),
+      project_id: task.project_id,
+      log_file_path: task.log_file_path,
+    })
     return task
   }
 
   async execInSession(
     sessionId: string,
-    payload: { cmd: string; cwd?: string; wait_ms?: number },
+    payload: { cmd: string; cwd?: string; wait_ms?: number; source_role?: string },
   ): Promise<TaskSnapshot> {
     const session = this.requireSession(sessionId)
     const cwd = payload.cwd || session.effective_config.default_cwd || '/workspace'
-    const task = await this.startContainerExecTask(session, payload.cmd, cwd)
+    const task = await this.startContainerExecTask(
+      session,
+      payload.cmd,
+      cwd,
+      undefined,
+      payload.source_role ?? 'terminal',
+    )
     const waitMs =
       typeof payload.wait_ms === 'number' && payload.wait_ms > 0
         ? Math.min(payload.wait_ms, 15000)
@@ -1534,12 +2874,18 @@ export class ScientistStore {
 
   async execInSessionAndWait(
     sessionId: string,
-    payload: { cmd: string; cwd?: string; timeoutSec?: number },
+    payload: { cmd: string; cwd?: string; timeoutSec?: number; source_role?: string },
   ): Promise<TaskSnapshot> {
     const session = this.requireSession(sessionId)
     const cwd = payload.cwd || session.effective_config.default_cwd || '/workspace'
     const maxSec = payload.timeoutSec ?? session.effective_config.timeout_sec ?? 3600
-    const task = await this.startContainerExecTask(session, payload.cmd, cwd, maxSec)
+    const task = await this.startContainerExecTask(
+      session,
+      payload.cmd,
+      cwd,
+      maxSec,
+      payload.source_role ?? 'agent',
+    )
     await this.waitForTask(task, Math.max(maxSec * 1000, 1000))
     return this.toTaskSnapshot(task)
   }
@@ -1548,6 +2894,7 @@ export class ScientistStore {
     return {
       id: task.id,
       session_id: task.session_id,
+      source_role: task.source_role ?? 'terminal',
       command: task.command,
       cwd: task.cwd,
       status: task.status,
@@ -1567,6 +2914,7 @@ export class ScientistStore {
       task_id: task.id,
       session_id: task.session_id,
       project_id: task.project_id,
+      source_role: task.source_role ?? 'terminal',
       command: task.command,
       cwd: task.cwd,
       status: task.status,
@@ -1593,8 +2941,12 @@ export class ScientistStore {
       task.exit_code = -15
       task.finished_at = nowIso()
       this.appendTaskLog(task, '\n\x1b[31m[SIGTERM] Task terminated by user.\x1b[0m\n')
+      this.db.upsertExecTask({
+        ...this.toTaskView(task),
+        project_id: task.project_id,
+        log_file_path: task.log_file_path,
+      })
       task.doneWaiters.forEach((fn) => fn())
-      this.schedulePersist()
     }
     return {
       task_id: task.id,
@@ -1634,7 +2986,13 @@ export class ScientistStore {
     )
   }
 
-  markDirty(): void {
-    this.schedulePersist()
+  markDirty(runId?: string): void {
+    if (runId) {
+      this.schedulePipelinePersist(runId)
+    } else {
+      for (const run of this.pipelines.listAll()) {
+        this.schedulePipelinePersist(run.id)
+      }
+    }
   }
 }

@@ -1,23 +1,28 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
   Bot,
   Boxes,
   CheckCircle2,
+  Copy,
   Cpu,
+  Database,
   Eye,
   EyeOff,
   FolderOpen,
+  HardDrive,
   KeyRound,
   Loader2,
-  Lock,
   Plus,
+  Power,
+  PowerOff,
   RefreshCw,
   RotateCcw,
   Save,
   Settings2,
   Shield,
+  ShieldCheck,
   ShieldOff,
   Sliders,
   Trash2,
@@ -27,36 +32,37 @@ import {
 import {
   deleteLlmProfile,
   deleteTemplate,
+  duplicateLlmProfile,
   fetchAgentRoles,
+  fetchContainerBaseline,
   fetchGpuLeases,
-  fetchMountPolicy,
   fetchSecurityPolicy,
+  fetchStorageLayout,
   listLlmProfiles,
   listTemplates,
   saveAgentModelBindings,
+  saveContainerBaseline,
   saveLlmProfile,
   saveTemplate,
+  setLlmProfileEnabled,
   testLlmProfile,
-  updateMountPolicy,
   updateSecurityPolicy,
 } from '../api'
-import { ApiError, errorText } from '../api/client'
+import { errorText } from '../api/client'
 import type {
   AgentGroupKey,
   AgentRoleListResponse,
   AgentRoleParamConfig,
+  ContainerBaselineConfig,
   ContainerTemplateView,
   GpuLeaseView,
   LLMProfileView,
   LlmTestResponse,
-  MountLayer,
-  MountMode,
-  MountPolicyView,
-  MountRule,
-  MountViolationDetail,
   SecurityPolicyView,
+  StorageLayoutView,
 } from '../api/types'
 import EnvEditor from '../components/EnvEditor'
+import Modal from '../components/Modal'
 import type { ToastApi } from '../components/Toast'
 import { cx, formatTime } from '../lib/format'
 
@@ -76,6 +82,7 @@ interface LlmDraft {
   http_proxy: string
   timeout_sec: number
   extraParamsText: string
+  enabled: boolean
 }
 
 interface TemplateDraft {
@@ -87,7 +94,6 @@ interface TemplateDraft {
   timeout_sec: number
   shell_prefix: string
   default_cwd: string
-  mounts: MountRule[]
   env: Record<string, string>
   secret_env: Record<string, string>
 }
@@ -101,6 +107,7 @@ const EMPTY_LLM: LlmDraft = {
   http_proxy: '',
   timeout_sec: 120,
   extraParamsText: '{"temperature": 0.2}',
+  enabled: true,
 }
 
 const EMPTY_TEMPLATE: TemplateDraft = {
@@ -112,7 +119,6 @@ const EMPTY_TEMPLATE: TemplateDraft = {
   timeout_sec: 3600,
   shell_prefix: '',
   default_cwd: '/workspace',
-  mounts: [],
   env: {},
   secret_env: {},
 }
@@ -127,6 +133,7 @@ function llmToDraft(profile: LLMProfileView): LlmDraft {
     http_proxy: profile.http_proxy,
     timeout_sec: profile.timeout_sec,
     extraParamsText: JSON.stringify(profile.extra_params ?? {}, null, 2),
+    enabled: profile.enabled !== false,
   }
 }
 
@@ -140,7 +147,6 @@ function templateToDraft(template: ContainerTemplateView): TemplateDraft {
     timeout_sec: template.timeout_sec,
     shell_prefix: template.shell_prefix,
     default_cwd: template.default_cwd,
-    mounts: template.mounts.map((mount) => ({ ...mount })),
     env: { ...template.env },
     secret_env: { ...template.secret_env },
   }
@@ -151,40 +157,58 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
   const [profiles, setProfiles] = useState<LLMProfileView[]>([])
   const [templates, setTemplates] = useState<ContainerTemplateView[]>([])
   const [gpuLeases, setGpuLeases] = useState<GpuLeaseView | null>(null)
+  const [storageLayout, setStorageLayout] = useState<StorageLayoutView | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [violations, setViolations] = useState<MountViolationDetail | null>(null)
 
   const [llmDraft, setLlmDraft] = useState<LlmDraft>(EMPTY_LLM)
   const [llmIsNew, setLlmIsNew] = useState(true)
   const [showKey, setShowKey] = useState(false)
   const [testingLlm, setTestingLlm] = useState(false)
   const [testResult, setTestResult] = useState<LlmTestResponse | null>(null)
+  const [togglingProfile, setTogglingProfile] = useState(false)
+
+  const [dupSourceName, setDupSourceName] = useState<string | null>(null)
+  const [dupTargetName, setDupTargetName] = useState('')
+  const [duplicating, setDuplicating] = useState(false)
 
   const [templateDraft, setTemplateDraft] = useState<TemplateDraft>(EMPTY_TEMPLATE)
   const [templateIsNew, setTemplateIsNew] = useState(true)
-
-  const [mountPolicy, setMountPolicy] = useState<MountPolicyView | null>(null)
-  const [mountRootsDraft, setMountRootsDraft] = useState<string[]>([])
-  const [newMountRoot, setNewMountRoot] = useState('')
-  const [savingMounts, setSavingMounts] = useState(false)
+  const [baselineDraft, setBaselineDraft] = useState<ContainerBaselineConfig>({
+    default_proxy: {
+      http_proxy: '',
+      https_proxy: '',
+      all_proxy: '',
+      no_proxy: 'localhost,127.0.0.1,host.docker.internal',
+    },
+    pids_limit: 512,
+    drop_all_caps: true,
+    no_new_privileges: true,
+    add_host_gateway: true,
+    default_shm_size: '16g',
+    default_mem_limit: null,
+    auto_start_on_project_create: true,
+  })
+  const [savingBaseline, setSavingBaseline] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const [profileResponse, templateResponse, leaseResponse, mountResponse] = await Promise.all([
-        listLlmProfiles(),
-        listTemplates(),
-        fetchGpuLeases(),
-        fetchMountPolicy(),
-      ])
+      const [profileResponse, templateResponse, leaseResponse, storageResponse, baselineResponse] =
+        await Promise.all([
+          listLlmProfiles(),
+          listTemplates(),
+          fetchGpuLeases(),
+          fetchStorageLayout(),
+          fetchContainerBaseline(),
+        ])
       setProfiles(profileResponse.items)
       setTemplates(templateResponse.items)
       setGpuLeases(leaseResponse)
-      setMountPolicy(mountResponse)
-      setMountRootsDraft(mountResponse.allowed_roots)
+      setStorageLayout(storageResponse)
+      setBaselineDraft(baselineResponse)
       if (profileResponse.items.length > 0 && llmIsNew && !llmDraft.name) {
         setLlmDraft(llmToDraft(profileResponse.items[0]))
         setLlmIsNew(false)
@@ -204,6 +228,20 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
     void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const saveBaseline = async () => {
+    setSavingBaseline(true)
+    try {
+      const updated = await saveContainerBaseline(baselineDraft)
+      setBaselineDraft(updated)
+      toast.push('容器默认安全加固与网络代理基线已保存', 'success')
+      onConfigChanged()
+    } catch (caught) {
+      toast.push(errorText(caught), 'error')
+    } finally {
+      setSavingBaseline(false)
+    }
+  }
 
   // ------------------------------------------------------------- LLM Profile
   const saveLlm = async () => {
@@ -232,6 +270,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
         http_proxy: llmDraft.http_proxy,
         timeout_sec: llmDraft.timeout_sec,
         extra_params: extraParams,
+        enabled: llmDraft.enabled,
       })
       toast.push(`已保存 LLM Profile：${name}`, 'success')
       setLlmDraft(llmToDraft(saved))
@@ -287,6 +326,53 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
     }
   }
 
+  const toggleProfileEnabled = async (name: string, nextEnabled: boolean) => {
+    setTogglingProfile(true)
+    try {
+      const updated = await setLlmProfileEnabled(name, nextEnabled)
+      toast.push(
+        updated.enabled
+          ? `已启用 LLM 端点：${updated.name}`
+          : `已停用 LLM 端点：${updated.name}（绑定该端点的 Agent 运行时将自动回退至启用端点）`,
+        updated.enabled ? 'success' : 'info',
+      )
+      if (!llmIsNew && llmDraft.name === updated.name) {
+        setLlmDraft(llmToDraft(updated))
+      }
+      await load()
+      onConfigChanged()
+    } catch (caught) {
+      toast.push(errorText(caught), 'error')
+    } finally {
+      setTogglingProfile(false)
+    }
+  }
+
+  const openDuplicateModal = (sourceName: string) => {
+    setDupSourceName(sourceName)
+    setDupTargetName(`${sourceName}-copy`)
+  }
+
+  const submitDuplicate = async () => {
+    if (!dupSourceName) return
+    setDuplicating(true)
+    try {
+      const cloned = await duplicateLlmProfile(dupSourceName, dupTargetName.trim() || undefined)
+      toast.push(`已复制端点「${dupSourceName}」为「${cloned.name}」`, 'success')
+      setDupSourceName(null)
+      setDupTargetName('')
+      setLlmDraft(llmToDraft(cloned))
+      setLlmIsNew(false)
+      setTestResult(null)
+      await load()
+      onConfigChanged()
+    } catch (caught) {
+      toast.push(errorText(caught), 'error')
+    } finally {
+      setDuplicating(false)
+    }
+  }
+
   // ------------------------------------------------------------- 容器模板
   const saveTemplateDraft = async () => {
     const name = templateDraft.name.trim()
@@ -296,7 +382,6 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
     }
     setSaving(true)
     setError(null)
-    setViolations(null)
     try {
       await saveTemplate(name, {
         image: templateDraft.image,
@@ -309,7 +394,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
         timeout_sec: templateDraft.timeout_sec,
         shell_prefix: templateDraft.shell_prefix,
         default_cwd: templateDraft.default_cwd,
-        mounts: templateDraft.mounts.filter((mount) => mount.host_path && mount.container_path),
+        mounts: [],
         env: templateDraft.env,
         secret_env: templateDraft.secret_env,
       })
@@ -318,12 +403,6 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       await load()
       onConfigChanged()
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 422 && caught.detailObject) {
-        const detail = caught.detailObject as unknown as MountViolationDetail
-        if (Array.isArray(detail.violations)) {
-          setViolations(detail)
-        }
-      }
       setError(errorText(caught))
       toast.push(errorText(caught), 'error')
     } finally {
@@ -346,46 +425,6 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       toast.push(errorText(caught), 'error')
     } finally {
       setSaving(false)
-    }
-  }
-
-  const updateMount = (index: number, patch: Partial<MountRule>) => {
-    setTemplateDraft((draft) => ({
-      ...draft,
-      mounts: draft.mounts.map((mount, position) =>
-        position === index ? { ...mount, ...patch } : mount,
-      ),
-    }))
-  }
-
-  // ------------------------------------------------------------- 挂载目录白名单
-  const addMountRoot = () => {
-    const candidate = newMountRoot.trim()
-    if (!candidate) return
-    if (mountRootsDraft.includes(candidate)) {
-      toast.push('该宿主机路径已在白名单中', 'info')
-      return
-    }
-    setMountRootsDraft((prev) => [...prev, candidate])
-    setNewMountRoot('')
-  }
-
-  const removeMountRoot = (target: string) => {
-    setMountRootsDraft((prev) => prev.filter((item) => item !== target))
-  }
-
-  const saveMountPolicyDraft = async () => {
-    setSavingMounts(true)
-    try {
-      const updated = await updateMountPolicy({ allowed_roots: mountRootsDraft })
-      setMountPolicy(updated)
-      setMountRootsDraft(updated.allowed_roots)
-      toast.push(`已更新宿主机挂载白名单（共 ${updated.allowed_roots.length} 个根目录）`, 'success')
-      onConfigChanged()
-    } catch (caught) {
-      toast.push(errorText(caught), 'error')
-    } finally {
-      setSavingMounts(false)
     }
   }
 
@@ -443,33 +482,6 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       {error && (
         <div className="mb-2 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[11px] text-rose-300">
           {error}
-        </div>
-      )}
-
-      {violations && (
-        <div className="mb-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-          <div className="mb-1 flex items-center gap-1 font-semibold">
-            <AlertTriangle className="h-3.5 w-3.5" />
-            挂载宿主机路径不在允许范围内（后端 422）
-          </div>
-          <ul className="space-y-0.5">
-            {violations.violations.map((violation) => (
-              <li key={`${violation.template}-${violation.container_path}-${violation.host_path}`}>
-                <code className="font-mono">{violation.host_path}</code> →{' '}
-                <code className="font-mono">{violation.container_path}</code> · {violation.reason}
-              </li>
-            ))}
-          </ul>
-          {violations.allowed_roots?.length > 0 && (
-            <div className="mt-1 text-amber-300/80">
-              允许根目录：
-              {violations.allowed_roots.map((root) => (
-                <code key={root} className="ml-1 font-mono">
-                  {root}
-                </code>
-              ))}
-            </div>
-          )}
         </div>
       )}
 
@@ -551,116 +563,247 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                 </div>
               )}
 
-              {mountPolicy && (
-                <div className="card space-y-2 px-3 py-2">
+              {storageLayout && (
+                <div className="card space-y-2 px-3 py-2.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
-                    <span className="text-xs font-semibold text-ink-900">宿主机挂载目录白名单</span>
-                    <span className="text-[11px] text-ink-500">
-                      容器绑定宿主机数据集或缓存目录前会校验是否在以下允许根路径内（同步持久化至{' '}
-                      <code className="font-mono text-sky-300">{mountPolicy.config_path}</code>）
+                    <HardDrive className="h-3.5 w-3.5 text-sky-400" />
+                    <span className="text-xs font-semibold text-ink-900">
+                      磁盘根目录自动布局（.env 驱动） &amp; SQLite 持久化
                     </span>
+                    <span className="chip border-sky-500/35 bg-sky-500/15 font-mono text-[10px] text-sky-300">
+                      {storageLayout.env_var_name} = {storageLayout.storage_root}
+                    </span>
+                    <span className="chip border-emerald-500/35 bg-emerald-500/15 font-mono text-[10px] text-emerald-300">
+                      <Database className="h-3 w-3" />
+                      SQLite ({storageLayout.journal_mode.toUpperCase()})
+                    </span>
+                    {storageLayout.migrated_from_json && (
+                      <span className="chip border-violet-500/35 bg-violet-500/15 font-mono text-[10px] text-violet-300">
+                        已从旧 JSON 自动迁移
+                      </span>
+                    )}
+                    <span className="ml-auto font-mono text-[10px] text-ink-500 tabular-nums">
+                      项目 {storageLayout.record_counts.projects} · 容器 {storageLayout.record_counts.sessions} · 流水线{' '}
+                      {storageLayout.record_counts.pipelines} · Exec {storageLayout.record_counts.exec_tasks}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-ink-500">
+                    宿主机通过 <code className="font-mono text-sky-300">{storageLayout.env_var_name}</code> 指定根目录，启动时自动检查并创建{' '}
+                    <code className="font-mono text-sky-300">share/</code> 与 <code className="font-mono text-sky-300">tasks/</code>，元数据及密钥存入{' '}
+                    <code className="font-mono text-emerald-300">{storageLayout.db_path}</code>（仅存宿主机，绝不挂载进容器）。
+                  </p>
+                  <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {storageLayout.paths.map((item) => (
+                      <div
+                        key={item.key}
+                        className="rounded border border-line bg-canvas/80 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <FolderOpen className="h-3 w-3 shrink-0 text-sky-400" />
+                          <span className="font-medium text-ink-900">{item.label}</span>
+                          {item.container_path && (
+                            <span className="chip border-sky-500/35 bg-sky-500/15 !py-0 font-mono text-[9px] text-sky-300">
+                              容器 {item.container_path}
+                            </span>
+                          )}
+                          <span
+                            className={cx(
+                              'ml-auto rounded px-1 py-0.5 text-[9px]',
+                              !item.exists
+                                ? 'bg-rose-500/15 text-rose-300'
+                                : item.writable
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-amber-500/15 text-amber-300',
+                            )}
+                          >
+                            {!item.exists ? '缺失' : item.writable ? '可读写' : '只读'}
+                          </span>
+                        </div>
+                        <div
+                          className="mt-1 truncate font-mono text-[10px] text-ink-500"
+                          title={item.host_path}
+                        >
+                          {item.host_path}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 容器默认安全加固与网络代理基线 */}
+              <details className="card px-3 py-2">
+                <summary className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-ink-900">
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>容器默认安全加固与网络代理基线（新项目默认继承）</span>
+                  <span className="ml-auto font-mono text-[10px] font-normal text-ink-500">
+                    pids_limit={baselineDraft.pids_limit} · shm={baselineDraft.default_shm_size} ·{' '}
+                    {baselineDraft.drop_all_caps ? 'cap-drop=ALL' : 'default-caps'}
+                  </span>
+                </summary>
+                <div className="mt-2.5 space-y-2.5 border-t border-line pt-2.5">
+                  <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+                    <div>
+                      <label className="label">默认 HTTP_PROXY</label>
+                      <input
+                        className="input font-mono text-[10px]"
+                        value={baselineDraft.default_proxy.http_proxy}
+                        onChange={(e) =>
+                          setBaselineDraft({
+                            ...baselineDraft,
+                            default_proxy: { ...baselineDraft.default_proxy, http_proxy: e.target.value },
+                          })
+                        }
+                        placeholder="http://host.docker.internal:7890"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">默认 HTTPS_PROXY</label>
+                      <input
+                        className="input font-mono text-[10px]"
+                        value={baselineDraft.default_proxy.https_proxy}
+                        onChange={(e) =>
+                          setBaselineDraft({
+                            ...baselineDraft,
+                            default_proxy: { ...baselineDraft.default_proxy, https_proxy: e.target.value },
+                          })
+                        }
+                        placeholder="http://host.docker.internal:7890"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">默认 ALL_PROXY</label>
+                      <input
+                        className="input font-mono text-[10px]"
+                        value={baselineDraft.default_proxy.all_proxy}
+                        onChange={(e) =>
+                          setBaselineDraft({
+                            ...baselineDraft,
+                            default_proxy: { ...baselineDraft.default_proxy, all_proxy: e.target.value },
+                          })
+                        }
+                        placeholder="socks5://host.docker.internal:7890"
+                      />
+                    </div>
+                    <div>
+                      <label className="label">默认 NO_PROXY</label>
+                      <input
+                        className="input font-mono text-[10px]"
+                        value={baselineDraft.default_proxy.no_proxy}
+                        onChange={(e) =>
+                          setBaselineDraft({
+                            ...baselineDraft,
+                            default_proxy: { ...baselineDraft.default_proxy, no_proxy: e.target.value },
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="label">pids_limit（防 fork 炸弹）</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        type="number"
+                        min={64}
+                        max={8192}
+                        value={baselineDraft.pids_limit}
+                        onChange={(e) =>
+                          setBaselineDraft({ ...baselineDraft, pids_limit: Number(e.target.value) || 512 })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="label">默认 shm_size</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={baselineDraft.default_shm_size}
+                        onChange={(e) =>
+                          setBaselineDraft({ ...baselineDraft, default_shm_size: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="label">默认 mem_limit（留空不限制）</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={baselineDraft.default_mem_limit ?? ''}
+                        onChange={(e) =>
+                          setBaselineDraft({
+                            ...baselineDraft,
+                            default_mem_limit: e.target.value.trim() || null,
+                          })
+                        }
+                        placeholder="如 64g"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4 text-[11px] text-ink-700">
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={baselineDraft.drop_all_caps}
+                        onChange={(e) =>
+                          setBaselineDraft({ ...baselineDraft, drop_all_caps: e.target.checked })
+                        }
+                      />
+                      <span className="font-mono">--cap-drop=ALL</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={baselineDraft.no_new_privileges}
+                        onChange={(e) =>
+                          setBaselineDraft({ ...baselineDraft, no_new_privileges: e.target.checked })
+                        }
+                      />
+                      <span className="font-mono">--security-opt=no-new-privileges:true</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={baselineDraft.add_host_gateway}
+                        onChange={(e) =>
+                          setBaselineDraft({ ...baselineDraft, add_host_gateway: e.target.checked })
+                        }
+                      />
+                      <span className="font-mono">--add-host=host.docker.internal:host-gateway</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={baselineDraft.auto_start_on_project_create}
+                        onChange={(e) =>
+                          setBaselineDraft({
+                            ...baselineDraft,
+                            auto_start_on_project_create: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>新建项目时默认自动启动容器</span>
+                    </label>
                     <button
                       type="button"
-                      className="btn btn-primary ml-auto !px-2.5 !py-1 text-[11px]"
-                      disabled={savingMounts}
-                      onClick={() => void saveMountPolicyDraft()}
+                      className="btn btn-primary ml-auto !py-1"
+                      disabled={savingBaseline}
+                      onClick={() => void saveBaseline()}
                     >
-                      {savingMounts ? (
+                      {savingBaseline ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
                       ) : (
                         <Save className="h-3 w-3" />
                       )}
-                      保存白名单
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {mountRootsDraft.map((root) => {
-                      const status = mountPolicy.root_statuses.find((item) => item.path === root)
-                      const isLocked = status?.locked || root === mountPolicy.projects_root
-                      const fromEnv = status?.from_env || mountPolicy.env_roots.includes(root)
-                      return (
-                        <div
-                          key={root}
-                          className="flex items-center gap-1.5 rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px]"
-                        >
-                          <span className="text-ink-900">{root}</span>
-                          {isLocked && (
-                            <span
-                              className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-sky-300"
-                              title="平台项目工作区根目录，不可移除"
-                            >
-                              <Lock className="h-2.5 w-2.5" />
-                              系统锁定
-                            </span>
-                          )}
-                          {fromEnv && (
-                            <span className="rounded bg-surface px-1 py-0.5 text-[9px] text-ink-500">
-                              .env
-                            </span>
-                          )}
-                          {status && (
-                            <span
-                              className={cx(
-                                'rounded px-1 py-0.5 text-[9px]',
-                                !status.exists
-                                  ? 'bg-rose-500/15 text-rose-300'
-                                  : status.writable
-                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                    : 'bg-amber-500/15 text-amber-300',
-                              )}
-                            >
-                              {!status.exists ? '不存在' : status.writable ? '可读写' : '只读'}
-                            </span>
-                          )}
-                          {!isLocked && (
-                            <button
-                              type="button"
-                              className="text-ink-500 transition hover:text-rose-300"
-                              onClick={() => removeMountRoot(root)}
-                              title="从白名单移除"
-                              aria-label={`移除 ${root}`}
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <input
-                      className="input flex-1 !py-1 font-mono text-[11px]"
-                      placeholder="输入宿主机绝对路径或相对路径，例如 /mnt/datasets 或 /home/user/.cache/huggingface"
-                      value={newMountRoot}
-                      onChange={(event) => setNewMountRoot(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter') {
-                          event.preventDefault()
-                          addMountRoot()
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="btn !py-1 text-[11px]"
-                      onClick={addMountRoot}
-                      disabled={!newMountRoot.trim()}
-                    >
-                      <Plus className="h-3 w-3" />
-                      添加路径
+                      保存安全与代理基线
                     </button>
                   </div>
                 </div>
-              )}
+              </details>
             </div>
           )}
 
           <div className="flex min-h-0 flex-1 gap-2">
             {/* 左侧列表 */}
-            <div className="flex w-60 shrink-0 flex-col gap-2">
+            <div className="flex w-64 shrink-0 flex-col gap-2">
               <button
                 type="button"
                 className="btn w-full justify-center !py-1.5"
@@ -680,41 +823,58 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
               </button>
               <div className="card min-h-0 flex-1 space-y-0.5 overflow-auto p-1.5">
                 {tab === 'llm'
-                  ? profiles.map((profile) => (
-                      <button
-                        key={profile.name}
-                        type="button"
-                        onClick={() => {
-                          setLlmDraft(llmToDraft(profile))
-                          setLlmIsNew(false)
-                          setTestResult(null)
-                        }}
-                        className={cx(
-                          'block w-full rounded px-2.5 py-2 text-left text-[11px] transition',
-                          llmDraft.name === profile.name && !llmIsNew
-                            ? 'bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/35'
-                            : 'text-ink-700 hover:bg-surface',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="truncate font-mono font-semibold">{profile.name}</span>
-                          <span
-                            className={cx(
-                              'h-1.5 w-1.5 shrink-0 rounded-full',
-                              profile.has_api_key ? 'bg-emerald-400' : 'bg-amber-400',
-                            )}
-                            title={
-                              profile.has_api_key
-                                ? '已配置 API Key'
-                                : '未配置 API Key（本地 Ollama/vLLM 端点可免密直连，云端端点需填写 Key）'
-                            }
-                          />
-                        </div>
-                        <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
-                          {profile.model || profile.provider}
-                        </div>
-                      </button>
-                    ))
+                  ? profiles.map((profile) => {
+                      const isDisabled = profile.enabled === false
+                      return (
+                        <button
+                          key={profile.name}
+                          type="button"
+                          onClick={() => {
+                            setLlmDraft(llmToDraft(profile))
+                            setLlmIsNew(false)
+                            setTestResult(null)
+                          }}
+                          className={cx(
+                            'block w-full rounded px-2.5 py-2 text-left text-[11px] transition',
+                            llmDraft.name === profile.name && !llmIsNew
+                              ? 'bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/35'
+                              : 'text-ink-700 hover:bg-surface',
+                            isDisabled && 'opacity-70',
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="truncate font-mono font-semibold">{profile.name}</span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {isDisabled && (
+                                <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0 text-[9px] text-amber-300">
+                                  已停用
+                                </span>
+                              )}
+                              <span
+                                className={cx(
+                                  'h-1.5 w-1.5 rounded-full',
+                                  isDisabled
+                                    ? 'bg-slate-500'
+                                    : profile.has_api_key
+                                      ? 'bg-emerald-400'
+                                      : 'bg-amber-400',
+                                )}
+                                title={
+                                  isDisabled
+                                    ? '端点已停用'
+                                    : profile.has_api_key
+                                      ? '已配置 API Key'
+                                      : '未配置 API Key（本地 Ollama/vLLM 端点可免密直连，云端端点需填写 Key）'
+                                }
+                              />
+                            </div>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
+                            {profile.model || profile.provider}
+                          </div>
+                        </button>
+                      )
+                    })
                   : templates.map((template) => (
                       <button
                         key={template.name}
@@ -745,13 +905,60 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
                     <div>
-                      <div className="text-xs font-semibold text-ink-900">
-                        {llmIsNew ? '新建 LLM 端点 Profile' : `编辑端点：${llmDraft.name}`}
+                      <div className="flex items-center gap-2 text-xs font-semibold text-ink-900">
+                        <span>{llmIsNew ? '新建 LLM 端点 Profile' : `编辑端点：${llmDraft.name}`}</span>
+                        {!llmIsNew && (
+                          <span
+                            className={cx(
+                              'chip !py-0 text-[10px]',
+                              llmDraft.enabled
+                                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                : 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+                            )}
+                          >
+                            {llmDraft.enabled ? '启用中' : '已停用'}
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-ink-500">
-                        实机严格模式：流水线与对话直接向配置端点发起真实模型推理；本地 Ollama / vLLM / SGLang 等端点可留空 API Key。
+                        支持启用/停用切换与一键复制端点；停用后绑定该端点的 Agent 将自动回退至默认启用端点。
                       </div>
                     </div>
+                    {!llmIsNew && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          className={cx(
+                            'btn !py-1 text-[11px]',
+                            llmDraft.enabled
+                              ? 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                              : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25',
+                          )}
+                          disabled={togglingProfile}
+                          onClick={() =>
+                            void toggleProfileEnabled(llmDraft.name, !llmDraft.enabled)
+                          }
+                        >
+                          {togglingProfile ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : llmDraft.enabled ? (
+                            <PowerOff className="h-3 w-3" />
+                          ) : (
+                            <Power className="h-3 w-3" />
+                          )}
+                          {llmDraft.enabled ? '停用端点' : '启用端点'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn !py-1 text-[11px]"
+                          disabled={saving || duplicating}
+                          onClick={() => openDuplicateModal(llmDraft.name)}
+                        >
+                          <Copy className="h-3 w-3 text-sky-400" />
+                          复制端点
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 gap-3">
@@ -1005,89 +1212,20 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     </div>
                   </div>
 
-                  <div>
-                    <div className="mb-1 flex items-center justify-between">
-                      <span className="label !mb-0">mounts（三层挂载）</span>
-                      <button
-                        type="button"
-                        className="btn !px-1.5 !py-0.5 text-[11px]"
-                        onClick={() =>
-                          setTemplateDraft((draft) => ({
-                            ...draft,
-                            mounts: [
-                              ...draft.mounts,
-                              {
-                                host_path: '',
-                                container_path: '/datasets',
-                                mode: 'ro' as MountMode,
-                                layer: 'dataset' as MountLayer,
-                              },
-                            ],
-                          }))
-                        }
-                      >
-                        <Plus className="h-3 w-3" />
-                        添加挂载
-                      </button>
-                    </div>
-                    <div className="space-y-1">
-                      {templateDraft.mounts.length === 0 && (
-                        <div className="rounded-md border border-dashed border-line px-2 py-1.5 text-[11px] text-ink-500">
-                          暂无挂载规则
-                        </div>
-                      )}
-                      {templateDraft.mounts.map((mount, index) => (
-                        <div key={`${index}-${mount.container_path}`} className="flex items-center gap-1">
-                          <input
-                            className="input flex-1 font-mono text-[11px]"
-                            placeholder="宿主机路径（/data/...）"
-                            value={mount.host_path}
-                            onChange={(event) => updateMount(index, { host_path: event.target.value })}
-                          />
-                          <input
-                            className="input !w-36 font-mono text-[11px]"
-                            placeholder="/container/path"
-                            value={mount.container_path}
-                            onChange={(event) =>
-                              updateMount(index, { container_path: event.target.value })
-                            }
-                          />
-                          <select
-                            className="input !w-16"
-                            value={mount.mode}
-                            onChange={(event) =>
-                              updateMount(index, { mode: event.target.value as MountMode })
-                            }
-                          >
-                            <option value="ro">ro</option>
-                            <option value="rw">rw</option>
-                          </select>
-                          <select
-                            className="input !w-24"
-                            value={mount.layer}
-                            onChange={(event) =>
-                              updateMount(index, { layer: event.target.value as MountLayer })
-                            }
-                          >
-                            <option value="dataset">dataset</option>
-                            <option value="workspace">workspace</option>
-                            <option value="cache">cache</option>
-                          </select>
-                          <button
-                            type="button"
-                            className="btn btn-ghost !px-1.5 !py-1"
-                            onClick={() =>
-                              setTemplateDraft((draft) => ({
-                                ...draft,
-                                mounts: draft.mounts.filter((_, position) => position !== index),
-                              }))
-                            }
-                            aria-label="删除挂载"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      ))}
+                  <div className="rounded-md border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-[11px]">
+                    <div className="font-semibold text-ink-900">容器目录挂载（自动托管）</div>
+                    <p className="mt-0.5 text-ink-500">
+                      新建项目时系统自动创建 1:1 <code className="font-mono text-sky-300">tasks/&lt;project_id&gt;/</code> 目录与专属容器，自动从 <code className="font-mono text-sky-300">.env</code> 存储根目录挂载：
+                    </p>
+                    <div className="mt-1.5 grid gap-1 font-mono text-[10px] text-ink-700">
+                      <div>
+                        • <span className="text-violet-300">/share</span> (rw) ←{' '}
+                        {storageLayout?.shared_root ?? './storage/share'}（跨任务共享 HuggingFace 缓存与数据集）
+                      </div>
+                      <div>
+                        • <span className="text-sky-300">/workspace</span> (rw) ←{' '}
+                        {storageLayout?.tasks_root ?? './storage/tasks'}/&lt;project_id&gt;（项目 1:1 独立任务目录）
+                      </div>
                     </div>
                   </div>
 
@@ -1133,6 +1271,50 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
           </div>
         </div>
       )}
+
+      {/* 复制 LLM 端点弹窗 */}
+      <Modal
+        open={dupSourceName !== null}
+        title="复制 LLM 端点"
+        description="将完整复制该端点的 Provider、Base URL、Model、Proxy、超时与 API Key（服务端内部安全克隆），仅使用新的标识名称"
+        onClose={() => setDupSourceName(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={duplicating}
+              onClick={() => setDupSourceName(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={duplicating || !dupTargetName.trim()}
+              onClick={() => void submitDuplicate()}
+            >
+              {duplicating ? <Loader2 className="h-3 w-3 animate-spin" /> : <Copy className="h-3 w-3" />}
+              创建副本
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-2">
+          <div className="text-[11px] text-ink-500">
+            源端点：<code className="font-mono text-sky-300">{dupSourceName}</code>
+          </div>
+          <div>
+            <label className="label">新端点标识名称</label>
+            <input
+              className="input font-mono text-xs"
+              value={dupTargetName}
+              onChange={(event) => setDupTargetName(event.target.value)}
+              placeholder={`${dupSourceName ?? 'endpoint'}-copy`}
+            />
+          </div>
+        </div>
+      </Modal>
     </div>
   )
 }
@@ -1188,7 +1370,24 @@ function AgentModelTab({
     void load()
   }, [load])
 
-  const profiles = meta?.profiles ?? []
+  const profileItems = useMemo(() => {
+    if (meta?.profile_items && meta.profile_items.length > 0) return meta.profile_items
+    return (meta?.profiles ?? []).map((name) => ({
+      name,
+      enabled: true,
+    }))
+  }, [meta])
+
+  const disabledProfileSet = useMemo(
+    () => new Set(profileItems.filter((item) => item.enabled === false).map((item) => item.name)),
+    [profileItems],
+  )
+
+  const fallbackEnabledProfile = useMemo(() => {
+    if (defaultDraft && !disabledProfileSet.has(defaultDraft)) return defaultDraft
+    const firstEnabled = profileItems.find((item) => item.enabled !== false)
+    return firstEnabled?.name ?? null
+  }, [defaultDraft, disabledProfileSet, profileItems])
 
   const applyGroup = (group: AgentGroupKey) => {
     const profile = groupDraft[group] ?? ''
@@ -1275,9 +1474,10 @@ function AgentModelTab({
                   }
                 >
                   <option value="">（跟随兜底）</option>
-                  {profiles.map((name) => (
-                    <option key={name} value={name}>
-                      {name}
+                  {profileItems.map((item) => (
+                    <option key={item.name} value={item.name}>
+                      {item.name}
+                      {item.enabled === false ? ' (已停用)' : ''}
                     </option>
                   ))}
                 </select>
@@ -1299,13 +1499,20 @@ function AgentModelTab({
             value={defaultDraft}
             onChange={(event) => setDefaultDraft(event.target.value)}
           >
-            <option value="">（未设置：自动使用首个 Profile）</option>
-            {profiles.map((name) => (
-              <option key={name} value={name}>
-                {name}
+            <option value="">（未设置：自动使用首个启用端点）</option>
+            {profileItems.map((item) => (
+              <option key={item.name} value={item.name}>
+                {item.name}
+                {item.enabled === false ? ' (已停用)' : ''}
               </option>
             ))}
           </select>
+          {defaultDraft && disabledProfileSet.has(defaultDraft) && (
+            <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200">
+              <AlertTriangle className="h-3 w-3 text-amber-400" />
+              原默认端点「{defaultDraft}」已停用，将回退至「{fallbackEnabledProfile ?? '无可用启用端点'}」
+            </span>
+          )}
           <button type="button" className="btn !py-1" onClick={() => void load()} disabled={loading}>
             {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
             重新加载
@@ -1341,11 +1548,17 @@ function AgentModelTab({
                     currentTemp !== role.default_temperature ||
                     currentTokens !== role.default_max_tokens
                   const isOpen = expandedRole === role.role_id
+                  const selectedBinding = draft[role.role_id] ?? ''
+                  const isConfiguredDisabled =
+                    Boolean(selectedBinding) && disabledProfileSet.has(selectedBinding)
 
                   return (
                     <div
                       key={role.role_id}
-                      className="rounded border border-line/80 bg-panel px-2.5 py-1.5"
+                      className={cx(
+                        'rounded border bg-panel px-2.5 py-1.5',
+                        isConfiguredDisabled ? 'border-amber-500/45' : 'border-line/80',
+                      )}
                     >
                       <div className="flex flex-wrap items-center gap-2">
                         <div className="min-w-0 flex-1">
@@ -1358,6 +1571,13 @@ function AgentModelTab({
                             {isCustom && (
                               <span className="chip border-sky-500/35 bg-sky-500/15 text-[9px] text-sky-300">
                                 已微调 Prompt/参数
+                              </span>
+                            )}
+                            {isConfiguredDisabled && (
+                              <span className="chip border-amber-500/45 bg-amber-500/15 text-[9px] text-amber-200">
+                                <AlertTriangle className="h-2.5 w-2.5 text-amber-400" />
+                                原端点「{selectedBinding}」已停用 → 回退至「
+                                {fallbackEnabledProfile ?? '无可用启用端点'}」
                               </span>
                             )}
                           </div>
@@ -1374,8 +1594,11 @@ function AgentModelTab({
                         </button>
 
                         <select
-                          className="input !w-52 !py-1 font-mono text-[10px]"
-                          value={draft[role.role_id] ?? ''}
+                          className={cx(
+                            'input !w-56 !py-1 font-mono text-[10px]',
+                            isConfiguredDisabled && 'border-amber-500/50 text-amber-200',
+                          )}
+                          value={selectedBinding}
                           onChange={(event) =>
                             setDraft((previous) => ({
                               ...previous,
@@ -1384,9 +1607,10 @@ function AgentModelTab({
                           }
                         >
                           <option value="">（跟随全局兜底）</option>
-                          {profiles.map((name) => (
-                            <option key={name} value={name}>
-                              {name}
+                          {profileItems.map((item) => (
+                            <option key={item.name} value={item.name}>
+                              {item.name}
+                              {item.enabled === false ? ' (已停用)' : ''}
                             </option>
                           ))}
                         </select>
@@ -1575,7 +1799,7 @@ function SecurityTab({
             </div>
             <p className="mt-1 text-[11px] text-ink-500">
               无账号密码门槛。通过界面保存或直接修改服务器文件{' '}
-              <code className="font-mono text-sky-300">{policy?.config_path ?? './data/security.json'}</code>
+              <code className="font-mono text-sky-300">{policy?.config_path ?? '.meta/security.json'}</code>
               ，策略均立即热生效，无需重启服务。
             </p>
           </div>
