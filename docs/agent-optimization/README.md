@@ -44,6 +44,8 @@
 | [round-07-observability-and-durability.md](./round-07-observability-and-durability.md) | 事件溯源、工具调用记录、diff 追踪、断点续跑、回放 | 第 7 轮 |
 | [round-08-multi-agent-topology.md](./round-08-multi-agent-topology.md) | 动态派生、并行想法分支、角色能力契约、隔离评审、项目记忆 | 第 8 轮 |
 | [appendix-codex-patterns.md](./appendix-codex-patterns.md) | Codex 机制 → 源码路径 → 采纳/改造/拒绝 对照表 | 任一时刻查阅 |
+| [execution-log.md](./execution-log.md) | **执行台账**：每轮 commit / 我实际跑过的复核命令与证据 / 明确未做项 / 人工验收清单（23 条） | 想知道"到底做成了什么"时读 |
+| [known-limits.md](./known-limits.md) | 反作弊边界：`[PF_METRIC]` 可被硬编码伪造、`aligned:true` ≠ 数学核对、引用通过的真实含义 | 对外承诺能力前必读 |
 
 ---
 
@@ -176,4 +178,4 @@ export type PolicyDecision = { decision: 'allow' } | { decision: 'prompt'; justi
 | R5 | 上下文与成本预算 | ✅ 完成 | 2026-12-11 | commit `4ecb261`（59 文件 +4866/−390，删除主要是 `roles.ts` 383→68 行搬迁）；复核：typecheck 0 / test **207 pass** / build 0 / node 扫 U+FFFD 全 false；`registry: 26 个 default_system_prompt 与 git HEAD 的 roles.ts 逐字相同` **PASS**；goal 预算已接上（`goalBudgetsFromConfig` L167 → create L829 / restart L939；`usage_limited`/`budget_limited` L2544-2547） |
 | R6 | 沙箱与命令策略 | ✅ 完成 | 2026-12-11 | 核心 `a348a8a` + 收尾 `cd59186`；复核：typecheck 0 / test **263 pass** / build 0 / 0 U+FFFD；规则单一真相已验（63 条，`runtime/policy.ts` 0 条规则定义）；**我另修一处真实缺陷**：`dnsFilterEnabled` 原默认 `true` 而解析器从未启动 → 新容器会拿到没人监听的 `--dns`（DNS 全废），已改为显式 `1/on` 才启用并同步测试与 `.env.example` |
 | R7 | 可观测性与持久化 | ✅ 完成 | 2026-12-11 | commit `881a53d`（25 文件 +4910/−272）；复核：typecheck 0 / test **291 pass** / build 0 / 0 U+FFFD；**病根已修**：`DELETE FROM pipeline_events` 已消失（原 250ms 整块持久化会清空事件流），`state_json` 双写保留、读路径由 `PAPER_FACTORY_STATE_SOURCE` 灰度；不变量 `200 组随机序列 从零重放 === 增量维护（含 computeReady）` PASS，且有反向用例（抹掉 `gate_evaluated.transition` 必被检出）；`resumeReconcile` 显式断言**不出现** `pipeline_resumed/pipeline_started/attempt_started`；前端为搬移（PipelinePage +4/−259，新增 4 个 <400 行组件） |
-| R8 | 多智能体拓扑 | 🔄 接线中 | | 核心 `3115f90`（52 文件 +2956）：26 角色能力契约 + **隔离评审已接线**（`evidence_only`，作者叙述不可达）+ 评审团/成本维度/分层预算/子 Agent/分支/并发**模块+测试**；复核 334 pass / 0 U+FFFD / prompt 正文一字未改。**我另修测试稳定性**：`structured.test.ts` 在并发下触发 runner IPC 崩溃，已 pin `--test-concurrency=1`（连跑 5 次 334 pass）。接线收尾委派 `fef1629a`：评审团真扇出、子 Agent 运行时装机、分支工作区切换、并发闸门包真实调用 |
+| R8 | 多智能体拓扑 | ✅ 完成 | 2026-12-11 | 核心 `3115f90` + 接线 `bc5b58b`；复核：typecheck 0 / test **344 pass（连跑两次）** / build 0 / 0 U+FFFD；隔离评审已接线（`reviewIsolation` 断言 prompt 不含作者 summary、无 `evidence_refs` 的意见丢弃）；评审团真扇出（中位数/并集/争议 + usage 求和）；子 Agent 装机（摘要无 transcript、usage 合并、事件带子 `scope_key`）；按 scope 分支（legacy 不受影响）；并发闸门包住 LLM/exec/subagent（默认 8/2/4 未改）；`applyLiveOutputToState` 内仅 +2 行（分支合并）。**遗留**：GPU 租约 / 项目记忆 / 三处 UI / `arbitrate` 接解释器 —— 见 [execution-log.md](./execution-log.md) §4 |
