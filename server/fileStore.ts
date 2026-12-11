@@ -569,4 +569,31 @@ export class DiskFileWorkspace {
       output: `HEAD is now at ${resolvedSha.slice(0, 10)} (git workspace restored)`,
     }
   }
+
+  // -------------------------------------------------------------------------
+  // R4（§3.7）· 回滚与丢弃标记
+  // -------------------------------------------------------------------------
+
+  /** `rollback` 的语义别名（规格 §3.7 用 `restoreToSha`；行为与 `rollback(sha)` 一致） */
+  restoreToSha(commitSha: string): RollbackResult {
+    return this.rollback(commitSha, true)
+  }
+
+  /**
+   * 给某个 commit 打 tag（`pf_discarded_<attempt_id>`）：
+   * 回滚会丢掉提交，但被丢弃的尝试必须可追溯（R7 回放会用）。
+   */
+  tagCommit(tagName: string, sha?: string | null): string | null {
+    if (!this.gitAvailable) return null
+    const cleanTag = String(tagName ?? '').trim()
+    if (!/^[A-Za-z0-9._-]{1,120}$/.test(cleanTag)) return null
+    const target = (sha ?? this.getHeadSha() ?? '').trim()
+    if (!/^[0-9a-fA-F]{4,40}$/.test(target)) return null
+    try {
+      this.runGit(['tag', '-f', cleanTag, target])
+      return cleanTag
+    } catch {
+      return null
+    }
+  }
 }

@@ -8,7 +8,9 @@ import type {
   EffectiveConfigView,
   ExecTaskView,
   LLMProfileView,
+  PipelineAttemptView,
   PipelineLogEntry,
+  PipelineStepArtifact,
   ProjectContainerSpec,
   ProjectView,
   ProposalView,
@@ -256,6 +258,7 @@ export class PaperFactoryDb {
         stage_entered_json TEXT NOT NULL,
         pending_queue_json TEXT NOT NULL,
         generation INTEGER NOT NULL DEFAULT 0,
+        workflow_version INTEGER NOT NULL DEFAULT 1,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
       );
 
@@ -361,7 +364,41 @@ export class PaperFactoryDb {
       );
       CREATE INDEX IF NOT EXISTS idx_evidence_pipe ON pipeline_evidence(pipeline_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_evidence_metric ON pipeline_evidence(metric_id);
+
+      -- R4 · attempt 记录（§3.6；D14/D15 断点续跑的主键来源）
+      CREATE TABLE IF NOT EXISTS pipeline_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        attempt_no INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        error TEXT,
+        transition_json TEXT,
+        step_id TEXT,
+        git_sha_before TEXT,
+        git_sha_after TEXT,
+        tool_call_count INTEGER DEFAULT 0,
+        usage_json TEXT,
+        FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_attempts_pipe ON pipeline_attempts(pipeline_id, started_at);
     `)
+    // R4（§3.10）：旧库增量列（CREATE 里已带默认值，这里兜已有表）
+    this.ensureColumn('pipelines', 'workflow_version', 'INTEGER NOT NULL DEFAULT 1')
+  }
+
+  /** 幂等补列（`ALTER TABLE ... ADD COLUMN`；已存在则跳过） */
+  private ensureColumn(table: string, column: string, decl: string): void {
+    try {
+      const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>
+      if (rows.some((row) => String(row.name ?? '').toLowerCase() === column.toLowerCase())) return
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`)
+    } catch (err) {
+      console.error(`[Paper Factory] 补列失败 ${table}.${column}:`, err)
+    }
   }
 
   runTransaction(fn: () => void): void {
@@ -1123,6 +1160,7 @@ export class PaperFactoryDb {
         stageEntered: safeJsonParse(String(r.stage_entered_json), {}),
         pendingQueue: safeJsonParse(String(r.pending_queue_json), []),
         generation: Number(r.generation ?? 0),
+        workflow_version: Number(r.workflow_version ?? 1),
         steps: stepsByPipe.get(id) ?? [],
         logEntries: logsByPipe.get(id) ?? [],
         events: eventsByPipe.get(id) ?? [],
@@ -1134,8 +1172,8 @@ export class PaperFactoryDb {
     this.runTransaction(() => {
       this.db
         .prepare(
-          `INSERT INTO pipelines (id, project_id, title, problem_statement, status, execution_mode, current_stage, current_role, failed_role_id, awaiting_step_id, linked_session_id, workspace_path, step_mode, error_message, created_at, updated_at, budget_json, stub_script_json, overrides_json, prompt_overrides_json, state_json, stage_entered_json, pending_queue_json, generation)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO pipelines (id, project_id, title, problem_statement, status, execution_mode, current_stage, current_role, failed_role_id, awaiting_step_id, linked_session_id, workspace_path, step_mode, error_message, created_at, updated_at, budget_json, stub_script_json, overrides_json, prompt_overrides_json, state_json, stage_entered_json, pending_queue_json, generation, workflow_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              title = excluded.title,
              problem_statement = excluded.problem_statement,
@@ -1157,7 +1195,8 @@ export class PaperFactoryDb {
              state_json = excluded.state_json,
              stage_entered_json = excluded.stage_entered_json,
              pending_queue_json = excluded.pending_queue_json,
-             generation = excluded.generation`,
+             generation = excluded.generation,
+             workflow_version = excluded.workflow_version`,
         )
         .run(
           sqlStr(run.id),
@@ -1184,6 +1223,7 @@ export class PaperFactoryDb {
           JSON.stringify(run.stageEntered ?? {}),
           JSON.stringify(run.pendingQueue ?? []),
           sqlNum(run.generation, 0),
+          sqlNum(run.workflow_version, 1),
         )
 
       this.db.prepare('DELETE FROM pipeline_steps WHERE pipeline_id = ?').run(sqlStr(run.id))
@@ -1246,6 +1286,134 @@ export class PaperFactoryDb {
         )
       }
     })
+  }
+
+  // -------------------------------------------------------------------------
+  // R4 · pipeline_attempts（§3.6：attempt 记录 + 断点续跑 + 状态快照）
+  // -------------------------------------------------------------------------
+
+  /** D14：**先写库**（status=running）再执行节点 —— 崩溃后能知道「哪一步开了没关」 */
+  beginPipelineAttempt(attempt: PipelineAttemptView): void {
+    this.db
+      .prepare(
+        `INSERT INTO pipeline_attempts (attempt_id, pipeline_id, node_id, scope_key, attempt_no, status, started_at, finished_at, error, transition_json, step_id, git_sha_before, git_sha_after, tool_call_count, usage_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(attempt_id) DO UPDATE SET
+           status = excluded.status,
+           started_at = excluded.started_at,
+           finished_at = excluded.finished_at,
+           error = excluded.error,
+           transition_json = excluded.transition_json,
+           step_id = excluded.step_id,
+           git_sha_before = excluded.git_sha_before,
+           git_sha_after = excluded.git_sha_after,
+           tool_call_count = excluded.tool_call_count,
+           usage_json = excluded.usage_json`,
+      )
+      .run(
+        sqlStr(attempt.attempt_id),
+        sqlStr(attempt.pipeline_id),
+        sqlStr(attempt.node_id),
+        sqlStr(attempt.scope_key, '__run__'),
+        sqlNum(attempt.attempt_no, 1),
+        sqlStr(attempt.status, 'running'),
+        sqlStr(attempt.started_at),
+        sqlOptStr(attempt.finished_at ?? null),
+        sqlOptStr(attempt.error ?? null),
+        sqlOptStr(attempt.transition_json ?? null),
+        sqlOptStr(attempt.step_id ?? null),
+        sqlOptStr(attempt.git_sha_before ?? null),
+        sqlOptStr(attempt.git_sha_after ?? null),
+        sqlNum(attempt.tool_call_count, 0),
+        sqlOptStr(attempt.usage_json ?? null),
+      )
+  }
+
+  /** 只更新 attempt 完成态（失败/中断用） */
+  finishPipelineAttempt(attempt: PipelineAttemptView): void {
+    this.db
+      .prepare(
+        `UPDATE pipeline_attempts SET
+           status = ?,
+           finished_at = ?,
+           error = ?,
+           transition_json = ?,
+           step_id = ?,
+           git_sha_after = ?,
+           tool_call_count = ?,
+           usage_json = ?
+         WHERE attempt_id = ?`,
+      )
+      .run(
+        sqlStr(attempt.status, 'succeeded'),
+        sqlOptStr(attempt.finished_at ?? null),
+        sqlOptStr(attempt.error ?? null),
+        sqlOptStr(attempt.transition_json ?? null),
+        sqlOptStr(attempt.step_id ?? null),
+        sqlOptStr(attempt.git_sha_after ?? null),
+        sqlNum(attempt.tool_call_count, 0),
+        sqlOptStr(attempt.usage_json ?? null),
+        sqlStr(attempt.attempt_id),
+      )
+  }
+
+  /**
+   * `commitAttempt`：**同一次事务**里写 attempt 完成态 + `pipeline_steps` 行 + 状态快照。
+   * 传入的 `run` 必须已经包含本步的 step（调用方 push 之后再 serialize），
+   * 由 `upsertPipelineRecord` 统一落 steps/state（幂等）。
+   */
+  commitPipelineAttempt(
+    attempt: PipelineAttemptView,
+    run?: SerializedPipelineRecord | null,
+  ): void {
+    this.runTransaction(() => {
+      this.finishPipelineAttempt(attempt)
+      if (run) this.upsertPipelineRecord(run)
+    })
+  }
+
+  listPipelineAttempts(pipelineId: string, limit = 200): PipelineAttemptView[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM pipeline_attempts WHERE pipeline_id = ? ORDER BY started_at ASC, attempt_no ASC LIMIT ?',
+      )
+      .all(sqlStr(pipelineId), limit) as Array<Record<string, unknown>>
+    return rows.map((row) => this.attemptRowOf(row))
+  }
+
+  /** 启动期 reconcile：`running` → `interrupted`（**不**自动重跑，交给 resume/retry 决定） */
+  reconcileRunningAttempts(pipelineId?: string): number {
+    const now = new Date().toISOString()
+    const stmt = pipelineId
+      ? this.db.prepare(
+          "UPDATE pipeline_attempts SET status = 'interrupted', finished_at = ?, error = COALESCE(error, '进程退出前未提交（启动期 reconcile）') WHERE status = 'running' AND pipeline_id = ?",
+        )
+      : this.db.prepare(
+          "UPDATE pipeline_attempts SET status = 'interrupted', finished_at = ?, error = COALESCE(error, '进程退出前未提交（启动期 reconcile）') WHERE status = 'running'",
+        )
+    const res = pipelineId ? stmt.run(sqlStr(now), sqlStr(pipelineId)) : stmt.run(sqlStr(now))
+    const changes = (res as { changes?: number | bigint }).changes
+    return typeof changes === 'bigint' ? Number(changes) : Number(changes ?? 0)
+  }
+
+  private attemptRowOf(row: Record<string, unknown>): PipelineAttemptView {
+    return {
+      attempt_id: String(row.attempt_id),
+      pipeline_id: String(row.pipeline_id),
+      node_id: String(row.node_id),
+      scope_key: String(row.scope_key ?? '__run__'),
+      attempt_no: Number(row.attempt_no ?? 1),
+      status: String(row.status ?? 'succeeded') as PipelineAttemptView['status'],
+      started_at: String(row.started_at ?? ''),
+      finished_at: (row.finished_at as string | null) ?? null,
+      error: (row.error as string | null) ?? null,
+      transition_json: (row.transition_json as string | null) ?? null,
+      step_id: (row.step_id as string | null) ?? null,
+      git_sha_before: (row.git_sha_before as string | null) ?? null,
+      git_sha_after: (row.git_sha_after as string | null) ?? null,
+      tool_call_count: Number(row.tool_call_count ?? 0),
+      usage_json: (row.usage_json as string | null) ?? null,
+    }
   }
 
   deletePipeline(runId: string): void {

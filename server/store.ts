@@ -241,6 +241,26 @@ export class ScientistStore {
           console.error('[Paper Factory] Failed to persist pipeline metrics:', err)
         }
       },
+      // R4（§3.6）：attempt 先写库（status=running）再执行节点 —— 崩溃后能知道「哪一步开了没关」
+      onAttemptStarted: (run, attempt) => {
+        try {
+          this.db.beginPipelineAttempt({ ...attempt, pipeline_id: run.id })
+        } catch (err) {
+          console.error('[Paper Factory] Failed to persist pipeline attempt:', err)
+        }
+      },
+      // R4（§3.6）：同一次事务写 attempt 完成态 + pipeline_steps 行 + 状态快照
+      onAttemptCommitted: (run, attempt) => {
+        try {
+          this.db.commitPipelineAttempt(
+            { ...attempt, pipeline_id: run.id },
+            this.pipelines.serializeOne(run.id),
+          )
+        } catch (err) {
+          console.error('[Paper Factory] Failed to commit pipeline attempt:', err)
+        }
+      },
+      loadAttempts: (runId) => this.db.listPipelineAttempts(runId),
       onTaskResetWorkspace: (run, cleanCodeWorkspace) =>
         this.resetTaskWorkspaceDir(run, Boolean(cleanCodeWorkspace)),
       onLogAppended: (runId, entry) => {
@@ -655,6 +675,16 @@ export class ScientistStore {
       this.timeline.push(ev)
     }
 
+    // R4（§3.6 第 3 点）：启动期 reconcile —— 所有 `running` 的 attempt 标为 `interrupted`，
+    // 不自动重跑（交由 control('resume'/'retry') 决定）
+    try {
+      const reconciled = this.db.reconcileRunningAttempts()
+      if (reconciled > 0) {
+        console.log(`[Paper Factory] 已把 ${reconciled} 个未提交的 pipeline attempt 标记为 interrupted`)
+      }
+    } catch (err) {
+      console.error('[Paper Factory] Failed to reconcile running attempts:', err)
+    }
     const loadedPipes = this.db.loadPipelines()
     this.pipelines.loadSerialized(loadedPipes)
     // R2B：goal 表回填（以 state.goal 为准；表用于审计/独立查询）

@@ -4,6 +4,7 @@ import type {
   AgentRoleBindingView,
   AgentRoleParamConfig,
   CoeAuditReport,
+  PipelineAttemptView,
   PipelineBudgetConfig,
   PipelineDetailResponse,
   PipelineEventView,
@@ -69,6 +70,26 @@ import {
   GOAL_UPDATE_PREFIX,
 } from './pipeline/goalContext'
 import { DiskFileWorkspace } from './fileStore'
+import {
+  baseGateContext,
+  applyFlowToRun,
+  flowFromRun,
+  resumeDeferred,
+  stepV2,
+  type AttemptStart,
+  type ReadyNode,
+  type WorkflowNodeExecution,
+  type WorkflowStepHost,
+} from './pipeline/interpreter'
+import {
+  RUN_SCOPE_KEY,
+  WORKFLOW,
+  migrateLegacyLoops,
+  readLoop,
+  bumpLoop,
+  type IdeaScopeState,
+} from './pipeline/workflow'
+import { selectHBest, selectSeedIdeas } from './pipeline/gates'
 import { collectMetrics, selectBestMetric } from './evidence/collectMetrics'
 import { compareMetrics } from './evidence/compare'
 import { buildCoeReport, summarizeCitationChecks } from './evidence/coe'
@@ -167,6 +188,19 @@ export interface PipelineEngineHooks {
     metrics: MetricRecord[],
     evidence: EvidenceRecord[],
   ) => void
+  /** R4：attempt 落库（§3.6：`beginAttempt` 必须先落库再执行节点） */
+  onAttemptStarted?: (run: PipelineRecord, attempt: PipelineAttemptView) => void
+  /** R4：attempt 提交（同事务写 attempt + pipeline_steps + 状态快照） */
+  onAttemptCommitted?: (run: PipelineRecord, attempt: PipelineAttemptView) => void
+  /** R4：启动加载 attempt（`pipeline_attempts` 只读视图） */
+  loadAttempts?: (runId: string) => PipelineAttemptView[]
+  /** R4（§3.7）：工作区回滚（缺省用 `getAgentWorkspace` 的 git 能力） */
+  onWorkspaceRollback?: (
+    run: PipelineRecord,
+    toSha: string,
+    reason: string,
+    attemptId: string | null,
+  ) => { from_sha: string | null; to_sha: string | null } | null
 }
 
 /** R2B：手动模式审阅闸门的运行时句柄（不参与序列化） */
@@ -211,11 +245,22 @@ export interface PipelineRecord {
   /** 运行时取消句柄：不参与序列化（与 timer / isExecuting 同级） */
   abort: AbortController | null
   logListeners: Set<() => void>
+  /** R4（§3.10）：1 = 旧流程（只读推进）；2 = 声明式解释器 */
+  workflow_version: number
+  /** R4（§3.6）：attempt 列表（`pipeline_attempts` 的内存镜像；不参与 state_json） */
+  attempts: PipelineAttemptView[]
 }
 
 export type SerializedPipelineRecord = Omit<
   PipelineRecord,
-  'isExecuting' | 'timer' | 'abort' | 'logListeners' | 'generation' | 'pendingInput' | 'reviewWaiter'
+  | 'isExecuting'
+  | 'timer'
+  | 'abort'
+  | 'logListeners'
+  | 'generation'
+  | 'pendingInput'
+  | 'reviewWaiter'
+  | 'attempts'
 > & { generation?: number }
 
 function nowIso(): string {
@@ -470,12 +515,34 @@ export class PipelineEngine {
         steps: Array.isArray(raw.steps) ? raw.steps : [],
         logEntries: Array.isArray(raw.logEntries) ? raw.logEntries : [],
         pendingQueue: Array.isArray(raw.pendingQueue) ? raw.pendingQueue : [...INITIAL_QUEUE],
+        // R4（§3.10）：缺省 = 1（旧 run 走 legacy 只读推进）
+        workflow_version: Number(raw.workflow_version ?? 1) === 2 ? 2 : 1,
+        attempts: this.hooks.loadAttempts ? this.hooks.loadAttempts(raw.id) : [],
         state: {
           ...raw.state,
           status: recoveredStatus,
           execution_mode: raw.execution_mode ?? raw.state?.execution_mode ?? 'auto',
           failed_role_id: raw.failed_role_id ?? raw.state?.failed_role_id ?? null,
           coe_audit: raw.state?.coe_audit ?? null,
+          // R4（§3.4）：旧 run 的扁平 loops 映射为 `loop_id::__run__`
+          loops: migrateLegacyLoops(raw.state?.loops),
+          // R4（§3.5）：作用域 / 节点状态缓存（缺省为空，v2 首次 step 会补入口节点）
+          idea_scopes: Array.isArray(raw.state?.idea_scopes) ? raw.state.idea_scopes : [],
+          node_status:
+            raw.state?.node_status && typeof raw.state.node_status === 'object'
+              ? raw.state.node_status
+              : {},
+          node_resume:
+            raw.state?.node_resume && typeof raw.state.node_resume === 'object'
+              ? raw.state.node_resume
+              : {},
+          h_best_list: Array.isArray(raw.state?.h_best_list)
+            ? raw.state.h_best_list
+            : raw.state?.h_best
+              ? [raw.state.h_best]
+              : [],
+          current_scope_key: raw.state?.current_scope_key ?? RUN_SCOPE_KEY,
+          deferred_goto: raw.state?.deferred_goto ?? null,
         },
         generation: raw.generation ?? 0,
         pendingInput: [],
@@ -511,6 +578,7 @@ export class PipelineEngine {
       logListeners: _l,
       pendingInput: _p,
       reviewWaiter: _w,
+      attempts: _at,
       ...rest
     } = r
     return {
@@ -529,6 +597,7 @@ export class PipelineEngine {
         logListeners: _l,
         pendingInput: _p,
         reviewWaiter: _w,
+        attempts: _at,
         ...rest
       } = r
       return {
@@ -571,6 +640,13 @@ export class PipelineEngine {
       finished_reason: null,
       failed_role_id: null,
       error_message: null,
+      // R4（§3.4 / §3.5 / §3.9）：只增字段
+      idea_scopes: [],
+      h_best_list: [],
+      node_status: {},
+      node_resume: {},
+      current_scope_key: RUN_SCOPE_KEY,
+      low_score: false,
     }
   }
 
@@ -646,6 +722,9 @@ export class PipelineEngine {
       timer: null,
       abort: null,
       logListeners: new Set(),
+      // R4（§3.10）：新建 run 一律 v2（声明式解释器）
+      workflow_version: 2,
+      attempts: [],
       state: this.buildInitialState(executionMode, Boolean(params.step_mode)),
     }
     // R2B：创建线程级 goal（objective > 4000 字符 → 拒绝创建，不截断）
@@ -751,6 +830,8 @@ export class PipelineEngine {
     run.logEntries = []
     run.pendingQueue = [...INITIAL_QUEUE]
     run.state = this.buildInitialState(run.execution_mode, run.step_mode)
+    // R4：attempt 历史清空（新 goal / 新流程，旧 attempt 由 DB 侧保留审计）
+    run.attempts = []
     // R2B：重启即换一个新 goal（旧的 tool 历史/steer 队列一并清空）
     run.pendingInput = []
     run.reviewWaiter = null
@@ -844,6 +925,7 @@ export class PipelineEngine {
       error_message: run.error_message,
       created_at: run.created_at,
       updated_at: run.updated_at,
+      workflow_version: run.workflow_version,
     }
   }
 
@@ -941,6 +1023,8 @@ export class PipelineEngine {
         sandbox_mode: this.runtime.sandbox_mode,
         ...(this.runtime.name ? { name: this.runtime.name } : {}),
       },
+      // R4（§3.6）：attempt 列表（只增字段）
+      attempts: run.attempts.slice(-200),
     }
   }
 
@@ -1253,15 +1337,29 @@ export class PipelineEngine {
     roleId: string,
     parsed: Record<string, unknown> | null,
     execResults: ContainerActionExecResult[],
+    options: { scopeKey?: string; deferTransitions?: boolean } = {},
   ): { verdict: string; branchQueueInsert?: string[] } {
     const loops = run.state.loops
+    /** R4：当前作用域（v2 下由解释器传入；legacy 恒为 `__run__`） */
+    const scopeKey = options.scopeKey ?? run.state.current_scope_key ?? RUN_SCOPE_KEY
+    /**
+     * R4（§4.12）：`true` 时**保留状态写入**，但把转移副作用（前插分支 / 循环计数 /
+     * 淘汰动作）交给 gate + `applyTransition`。legacy 路径缺省 false（原行为不变）。
+     */
+    const defer = options.deferTransitions === true
+    const L = (loopId: string): number => readLoop(loops, loopId, RUN_SCOPE_KEY)
+    const Ls = (loopId: string): number => readLoop(loops, loopId, scopeKey)
+    const bump = (loopId: string, scoped: boolean): void => {
+      if (defer) return
+      bumpLoop(loops, loopId, scoped ? scopeKey : RUN_SCOPE_KEY)
+    }
     const rawVerdict =
       typeof parsed?.verdict === 'string' && parsed.verdict.trim() ? parsed.verdict.trim() : ''
     let branchQueueInsert: string[] | undefined
 
     switch (roleId) {
       case 'limitation_extractor': {
-        loops.limitation = (loops.limitation ?? 0) + 1
+        bump('limitation', false)
         const items = Array.isArray(parsed?.limitations) ? parsed.limitations : []
         run.state.limitations = {
           verified: false,
@@ -1273,7 +1371,8 @@ export class PipelineEngine {
         const verdict = rawVerdict || (parsed?.verified === false ? 'NeedsRevision' : 'Verified')
         if (
           verdict === 'NeedsRevision' &&
-          (loops.limitation ?? 1) < run.budget.max_limitation_rounds
+          !defer &&
+          Math.max(L('limitation'), 1) < run.budget.max_limitation_rounds
         ) {
           branchQueueInsert = ['limitation_extractor', 'limitation_verifier']
         } else if (run.state.limitations) {
@@ -1319,11 +1418,13 @@ export class PipelineEngine {
       }
       case 'subset_critic': {
         const verdict = rawVerdict || 'Good'
-        const engRounds = loops.subset_eng ?? 0
+        const engRounds = Ls('subset_eng')
         if (verdict === 'Engineer' && engRounds < run.budget.n_eng) {
-          loops.subset_eng = engRounds + 1
-          branchQueueInsert = ['subset_engineer', 'subset_critic']
-        } else if (verdict === 'Bad' && run.state.seed_ideas.length > 0) {
+          if (!defer) {
+            bump('subset_eng', true)
+            branchQueueInsert = ['subset_engineer', 'subset_critic']
+          }
+        } else if (verdict === 'Bad' && run.state.seed_ideas.length > 0 && !defer) {
           const dropped = run.state.seed_ideas[0]
           run.state.eliminated_ideas = [...run.state.eliminated_ideas, dropped]
         }
@@ -1331,11 +1432,13 @@ export class PipelineEngine {
       }
       case 'fullset_critic': {
         const verdict = rawVerdict || 'Good'
-        const engRounds = loops.fullset_eng ?? 0
+        const engRounds = Ls('fullset_eng')
         if (verdict === 'Engineer' && engRounds < run.budget.n_eng) {
-          loops.fullset_eng = engRounds + 1
-          branchQueueInsert = ['fullset_engineer', 'fullset_critic']
-        } else {
+          if (!defer) {
+            bump('fullset_eng', true)
+            branchQueueInsert = ['fullset_engineer', 'fullset_critic']
+          }
+        } else if (!defer) {
           run.state.tested_ideas = [...run.state.seed_ideas]
           if (verdict === 'Good' && run.state.seed_ideas.length > 0) {
             run.state.good_ideas = [run.state.seed_ideas[0]]
@@ -1350,7 +1453,7 @@ export class PipelineEngine {
         return { verdict: rawVerdict || (parsed?.passed === false ? 'Failed' : 'Passed') }
       }
       case 'idea_evolver': {
-        loops.evolve = (loops.evolve ?? 0) + 1
+        bump('evolve', false)
         const evolved = Array.isArray(parsed?.ideas) ? parsed.ideas : []
         if (evolved.length > 0) {
           run.state.good_ideas = [...run.state.good_ideas, ...evolved]
@@ -1370,14 +1473,16 @@ export class PipelineEngine {
         return { verdict: rawVerdict || 'Good' }
       }
       case 'ablation_planner': {
-        loops.ablation = (loops.ablation ?? 0) + 1
+        bump('ablation', true)
         break
       }
       case 'ablation_critic': {
         const verdict = rawVerdict || 'Good'
-        if (verdict === 'Refine' && !(loops.ablation_refined ?? 0)) {
-          loops.ablation_refined = 1
-          branchQueueInsert = ['fullset_engineer']
+        if (verdict === 'Refine' && !Ls('ablation_refined')) {
+          if (!defer) {
+            bump('ablation_refined', true)
+            branchQueueInsert = ['fullset_engineer']
+          }
         }
         return { verdict, branchQueueInsert }
       }
@@ -1426,8 +1531,8 @@ export class PipelineEngine {
         return { verdict: comparison.verdict }
       }
       case 'peer_reviewer': {
-        const round = (loops.peer_review ?? 0) + 1
-        loops.peer_review = round
+        const round = L('peer_review') + 1
+        if (!defer) bump('peer_review', false)
         const score = Number.isFinite(Number(parsed?.score)) ? Number(parsed?.score) : 8.0
         const needRebuttal =
           (rawVerdict === 'Rebuttal' || score < run.budget.review_accept_threshold) &&
@@ -1442,7 +1547,7 @@ export class PipelineEngine {
           ? parsed.weaknesses.map(String)
           : []
         run.state.peer_reviews.push({ score, decision, weaknesses })
-        if (needRebuttal) {
+        if (needRebuttal && !defer) {
           branchQueueInsert = [
             'rebuttal_planner',
             'rebuttal_coder',
@@ -1453,7 +1558,7 @@ export class PipelineEngine {
         return { verdict: rawVerdict || (needRebuttal ? 'Rebuttal' : 'Accept'), branchQueueInsert }
       }
       case 'meta_reviewer': {
-        loops.meta_review = (loops.meta_review ?? 0) + 1
+        if (!defer) bump('meta_review', false)
         const decision = typeof parsed?.decision === 'string' ? parsed.decision : rawVerdict || 'Accept'
         const score = Number.isFinite(Number(parsed?.score)) ? Number(parsed?.score) : 8.5
         const rationale = typeof parsed?.rationale === 'string' ? parsed.rationale : ''
@@ -1605,6 +1710,7 @@ export class PipelineEngine {
     run: PipelineRecord,
     roleId: string,
     stage: number,
+    options: { scopeKey?: string; deferTransitions?: boolean } = {},
   ): Promise<{
     binding: AgentRoleBindingView
     verdict: string
@@ -1991,6 +2097,7 @@ export class PipelineEngine {
       roleId,
       parsedJson,
       execResults,
+      options,
     )
 
     const replyText = (agentResult.last_text ?? '').trim()
@@ -2651,6 +2758,528 @@ export class PipelineEngine {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // R4 · 声明式解释器（§3.2 / §3.6 / §3.12）：v2 路径
+  // -------------------------------------------------------------------------
+
+  /** 环境开关（§3.10）：`PAPER_FACTORY_WORKFLOW=legacy` 强制所有 run 走 `runOneStep`（回滚用） */
+  private workflowMode(): 'legacy' | 'v2' {
+    const raw = (process.env.PAPER_FACTORY_WORKFLOW ?? '').trim().toLowerCase()
+    return raw === 'legacy' ? 'legacy' : 'v2'
+  }
+
+  /** v1 → legacy（只读推进：可继续/取消，不新建）；v2 → 解释器 */
+  private useInterpreter(run: PipelineRecord): boolean {
+    return this.workflowMode() === 'v2' && Number(run.workflow_version ?? 1) === 2
+  }
+
+  /** 调度入口按 `workflow_version` 分流（唯一分流点） */
+  private stepOnce(run: PipelineRecord): Promise<boolean> {
+    return this.useInterpreter(run) ? this.runStepV2(run) : this.runOneStep(run)
+  }
+
+  /** D15：同一 `(node_id, scope_key)` 的下一序号（`retry` 就是 +1） */
+  private nextAttemptNo(run: PipelineRecord, nodeId: string, scopeKey: string): number {
+    return (
+      run.attempts.filter((item) => item.node_id === nodeId && item.scope_key === scopeKey).length + 1
+    )
+  }
+
+  /**
+   * §3.7 回滚：复用 `DiskFileWorkspace` 的 git 能力（`restoreToSha`）。
+   * **只在三处调用**：`NotBetter` / `Invalid` 用尽 / `eliminate_scope`（都由 gate 的 `rollback` 标记驱动）。
+   */
+  private rollbackWorkspaceTo(
+    run: PipelineRecord,
+    toSha: string,
+    reason: string,
+    attemptId: string | null,
+  ): { from_sha: string | null; to_sha: string | null } | null {
+    const custom = this.hooks.onWorkspaceRollback?.(run, toSha, reason, attemptId)
+    if (custom !== undefined) return custom
+    if (!toSha) return null
+    const workspace = this.agentWorkspaceFor(run) as unknown as {
+      getHeadSha?: () => string | null
+      restoreToSha?: (sha: string) => unknown
+      tagCommit?: (tagName: string, sha?: string | null) => string | null
+    }
+    if (typeof workspace?.restoreToSha !== 'function') return null
+    const before = workspace.getHeadSha?.() ?? null
+    try {
+      workspace.restoreToSha(toSha)
+    } catch (err) {
+      this.pushLog(
+        run,
+        run.current_stage,
+        run.current_role,
+        'warn',
+        `[回滚失败] ${toSha.slice(0, 8)}：${(err as Error).message}`,
+      )
+      return null
+    }
+    const after = workspace.getHeadSha?.() ?? null
+    // 被丢弃的尝试必须可追溯（R7 回放用；不删除 commit）
+    if (before && attemptId && typeof workspace.tagCommit === 'function') {
+      workspace.tagCommit(`pf_discarded_${attemptId}`, before)
+    }
+    this.pushEvent(run, 'workspace_rolled_back', {
+      from_sha: before,
+      to_sha: toSha,
+      reason,
+    })
+    this.pushLog(
+      run,
+      run.current_stage,
+      run.current_role,
+      'warn',
+      `工作区回滚 ${(before ?? '').slice(0, 8)} → ${toSha.slice(0, 8)}（${reason}）`,
+    )
+    return { from_sha: before, to_sha: after }
+  }
+
+  /** 本 run 的「最优」git sha（取第一个未淘汰 idea 作用域的 `best_git_sha`） */
+  private bestGitShaOf(run: PipelineRecord): string | null {
+    const scopes = (run.state.idea_scopes ?? []) as IdeaScopeState[]
+    const withSha = scopes.find((scope) => scope.best_git_sha && scope.status !== 'eliminated')
+    return withSha?.best_git_sha ?? null
+  }
+
+  /** 把 seed / evolved 想法登记为 idea 作用域（v2 进入 Stage 2 / 演化后） */
+  private syncIdeaScopes(run: PipelineRecord): void {
+    const existing = new Set((run.state.idea_scopes ?? []).map((scope) => scope.idea_id))
+    const pool = [...run.state.seed_ideas, ...run.state.good_ideas] as Array<{
+      idea_id?: string
+      title?: string
+    }>
+    const next: IdeaScopeState[] = [...((run.state.idea_scopes ?? []) as IdeaScopeState[])]
+    pool.forEach((idea, index) => {
+      const ideaId =
+        typeof idea?.idea_id === 'string' && idea.idea_id.trim()
+          ? idea.idea_id.trim()
+          : `idea_${index + 1}`
+      if (existing.has(ideaId)) return
+      existing.add(ideaId)
+      next.push({
+        idea_id: ideaId,
+        title: typeof idea?.title === 'string' ? idea.title : ideaId,
+        status: 'seed',
+        loops: {},
+      })
+    })
+    run.state.idea_scopes = next
+  }
+
+  /**
+   * §3.12 的 8 步（v2）：goal 门 → computeReady → pickReady → beginAttempt →
+   * runNode → evaluateGate → commitAttempt → applyTransition（manual 延后 goto）。
+   *
+   * 与 legacy 的分层：`runLiveStep` 只产「事实」（verdict / parsed / tool_calls），
+   * 转移全部由 gate + `applyTransition` 决定。
+   */
+  private async runStepV2(run: PipelineRecord): Promise<boolean> {
+    if (run.isExecuting) return false
+    if (TERMINAL_STATUSES.has(run.status)) return false
+
+    // 1. goal 门（R2B §8.1）：goal 非 active → 不推进，直接映射终态
+    const entryGoal = run.state.goal
+    if (entryGoal && entryGoal.status !== 'active') {
+      this.finish(
+        run,
+        goalRunStatus(entryGoal.status) as PipelineStatus,
+        `目标（goal）状态为 ${entryGoal.status}：解释器不再推进后续节点`,
+      )
+      return false
+    }
+
+    run.isExecuting = true
+    const runGeneration = run.generation
+    const flow = flowFromRun(run)
+    const attemptSlot: { current: PipelineAttemptView | null } = { current: null }
+
+    const persistFlow = (): void => {
+      applyFlowToRun(run, flow)
+      if (flow.currentRole) {
+        const stage = WORKFLOW.nodes[flow.currentRole]?.stage
+        if (stage) {
+          run.current_stage = stage
+          run.state.current_stage = stage
+        }
+      }
+    }
+
+    const host: WorkflowStepHost = {
+      flow,
+      beginAttempt: (ready) => {
+        const attempt: PipelineAttemptView = {
+          attempt_id: newId('att'),
+          pipeline_id: run.id,
+          node_id: ready.node_id,
+          scope_key: ready.scope_key,
+          attempt_no: this.nextAttemptNo(run, ready.node_id, ready.scope_key),
+          status: 'running',
+          started_at: nowIso(),
+          finished_at: null,
+          git_sha_before: headShaOf(this.agentWorkspaceFor(run)),
+          tool_call_count: 0,
+        }
+        attemptSlot.current = attempt
+        run.attempts.push(attempt)
+        run.updated_at = nowIso()
+        // D14：先写库（status=running）再执行节点
+        this.hooks.onAttemptStarted?.(run, attempt)
+        return { attempt_id: attempt.attempt_id, attempt_no: attempt.attempt_no }
+      },
+      executeNode: async (ready) => {
+        const roleMeta = ROLE_MAP.get(ready.node_id)
+        const stage = roleMeta?.stage ?? ready.stage
+        const prevStage = run.steps.length === 0 ? 0 : run.steps[run.steps.length - 1].stage
+        if (stage !== prevStage) {
+          if (prevStage > 0 && run.state.stage_status[String(prevStage)] === 'running') {
+            run.state.stage_status[String(prevStage)] = 'completed'
+          }
+          run.current_stage = stage
+          run.state.current_stage = stage
+          run.state.stage_status[String(stage)] = 'running'
+          run.stageEntered[stage] = (run.stageEntered[stage] ?? 0) + 1
+          this.pushEvent(run, 'stage_entered', { stage })
+          this.pushLog(run, stage, null, 'info', `进入 ${STAGE_LABELS[stage]}`)
+        }
+        run.current_role = ready.node_id
+        run.state.current_role = ready.node_id
+        run.state.current_scope_key = ready.scope_key
+        run.failed_role_id = null
+        run.state.failed_role_id = null
+        run.error_message = null
+        run.state.error_message = null
+        this.pushLog(
+          run,
+          stage,
+          ready.node_id,
+          'info',
+          `启动子 Agent：${roleMeta?.display_name ?? ready.node_id} (${ready.node_id}) · 作用域 ${ready.scope_key}`,
+        )
+
+        const stepRes = await this.runLiveStep(run, ready.node_id, stage, {
+          scopeKey: ready.scope_key,
+          deferTransitions: true,
+        })
+        if (run.generation !== runGeneration || !this.runs.has(run.id)) {
+          throw abortErrorOf(run.abort?.signal ?? new AbortController().signal)
+        }
+
+        const now = nowIso()
+        const outputType = ROLE_OUTPUT_TYPE[ready.node_id] ?? 'AgentOutput'
+        const stepArtifact: PipelineStepArtifact = {
+          step_id: stepRes.stepId,
+          step_index: run.steps.length,
+          stage,
+          role_id: ready.node_id,
+          role_display_name: roleMeta?.display_name ?? ready.node_id,
+          llm_profile_name: stepRes.binding.llm_profile_name ?? '',
+          model: stepRes.binding.model,
+          model_source: stepRes.binding.source,
+          execution_kind: 'live',
+          verdict: stepRes.verdict,
+          output_type: outputType,
+          output_summary: stepRes.outputSummary,
+          output: stepRes.output,
+          duration_ms: Number(stepRes.durationMs.toFixed(1)),
+          created_at: now,
+          updated_at: now,
+          conversation: [
+            {
+              id: newId('msg'),
+              role: 'assistant',
+              content: stepRes.reply,
+              created_at: now,
+              model: stepRes.binding.model,
+              execution_kind: 'live',
+            },
+          ],
+          ...(stepRes.toolCalls.length > 0 ? { tool_calls: stepRes.toolCalls } : {}),
+          usage: stepRes.usage,
+          turns: stepRes.turns,
+          // R4：作用域与 attempt 序号（只增字段）
+          scope_key: ready.scope_key,
+          attempt_no: attemptSlot.current?.attempt_no ?? 1,
+        }
+        run.steps.push(stepArtifact)
+        run.state.total_agent_calls += 1
+        run.updated_at = nowIso()
+
+        this.hooks.onTaskStepSaved?.(run, stepArtifact)
+        if (ready.node_id === 'method_code_auditor' && run.state.coe_audit) {
+          this.hooks.onTaskCoeSaved?.(run, run.state.coe_audit)
+        }
+        this.pushLog(
+          run,
+          stage,
+          ready.node_id,
+          stepRes.verdict ? 'verdict' : 'info',
+          `${stepArtifact.role_display_name} 完成${stepRes.verdict ? ` [判决: ${stepRes.verdict}]` : ''} · ${stepRes.summaryText}`,
+        )
+        this.pushEvent(run, 'agent_completed', {
+          step_id: stepRes.stepId,
+          stage,
+          role_id: ready.node_id,
+          role_display_name: stepArtifact.role_display_name,
+          llm_profile_name: stepArtifact.llm_profile_name,
+          model: stepArtifact.model,
+          model_source: stepArtifact.model_source,
+          execution_kind: 'live',
+          verdict: stepArtifact.verdict,
+          duration_ms: stepArtifact.duration_ms,
+          output_type: outputType,
+          output_summary: stepRes.outputSummary,
+          output: stepRes.output,
+          scope_key: ready.scope_key,
+        })
+        this.flushPolicyAudits(run, stage, ready.node_id)
+        if (attemptSlot.current) {
+          attemptSlot.current.tool_call_count = stepRes.toolCalls.length
+          attemptSlot.current.step_id = stepRes.stepId
+          attemptSlot.current.git_sha_after = headShaOf(this.agentWorkspaceFor(run))
+          attemptSlot.current.usage_json = JSON.stringify(stepRes.usage ?? {})
+        }
+
+        const exec: WorkflowNodeExecution = {
+          verdict: stepRes.verdict,
+          parsed: stepRes.output,
+          tool_call_count: stepRes.toolCalls.length,
+          git_sha: headShaOf(this.agentWorkspaceFor(run)),
+          step_id: stepRes.stepId,
+          ...(stepRes.blockedRequest ? { block_request: stepRes.blockedRequest } : {}),
+          consecutive_failures: consecutiveFailures(run.steps, ready.node_id),
+          metrics: [...(run.state.metric_ledger ?? [])],
+        }
+        // goal 结算（acceptance 只由宿主证据判定；模型自述不作数）
+        if (stepRes.blockedRequest) {
+          this.setGoalStatus(run, 'blocked', stepRes.blockedRequest.reason)
+        } else if (!stepRes.reviewHandled) {
+          this.settleGoalForRun(run)
+        }
+        if (stepRes.plan && stepRes.plan.length > 0) run.state.plan = stepRes.plan
+        return exec
+      },
+      afterNode: (ready, exec) => {
+        // §3.8：novelty_checker 产出的种子按 `n_seed` 截断（与 gate 同一套纯函数）
+        if (ready.node_id === 'novelty_checker') {
+          const pool = Array.isArray(exec.parsed?.ideas)
+            ? (exec.parsed?.ideas as Array<{
+                idea_id?: string
+                novelty_score?: number
+                title?: string
+              }>)
+            : (run.state.seed_ideas as Array<{
+                idea_id?: string
+                novelty_score?: number
+                title?: string
+              }>)
+          const threshold = Number(exec.parsed?.threshold ?? 0.5)
+          const seeds = selectSeedIdeas(
+            pool.map((idea) => ({
+              ...(idea?.idea_id ? { idea_id: idea.idea_id } : {}),
+              ...(idea?.title ? { title: idea.title } : {}),
+              ...(Number.isFinite(Number(idea?.novelty_score))
+                ? { novelty_score: Number(idea.novelty_score) }
+                : {}),
+            })),
+            Number.isFinite(threshold) ? threshold : 0.5,
+            run.budget.n_seed,
+          )
+          if (seeds.length > 0) run.state.seed_ideas = seeds
+        }
+        if (ready.node_id === 'idea_generator' || ready.node_id === 'idea_evolver') {
+          this.syncIdeaScopes(run)
+        }
+        if (ready.node_id === 'idea_selector') {
+          const good = (run.state.good_ideas ?? []) as Array<{
+            idea_id?: string
+            title?: string
+            novelty_score?: number
+          }>
+          const picked = selectHBest(
+            good.map((idea) => ({
+              ...(idea?.idea_id ? { idea_id: idea.idea_id } : {}),
+              ...(idea?.title ? { title: idea.title } : {}),
+              ...(Number.isFinite(Number(idea?.novelty_score))
+                ? { novelty_score: Number(idea.novelty_score) }
+                : {}),
+            })),
+            run.budget.h_best,
+          )
+          run.state.h_best_list = picked
+          run.state.h_best = picked[0] ?? null
+          // 作用域标记 selected（与解释器的 ablation 扩展一致）
+          const scopes = (run.state.idea_scopes ?? []) as IdeaScopeState[]
+          let assigned = 0
+          for (const scope of scopes) {
+            if (scope.status !== 'good') continue
+            if (assigned >= picked.length) break
+            scope.status = 'selected'
+            assigned += 1
+          }
+          run.state.idea_scopes = scopes
+        }
+      },
+      gateContext: (ready, exec, attempt) =>
+        baseGateContext(ready, flow, exec, attempt, {
+          h_best_list: (run.state.h_best_list ?? []) as Array<{
+            idea_id?: string
+            title?: string
+            novelty_score?: number
+          }>,
+          good_ideas: (run.state.good_ideas ?? []) as Array<{
+            idea_id?: string
+            title?: string
+            novelty_score?: number
+          }>,
+          total_agent_calls: run.state.total_agent_calls,
+        }),
+      commitAttempt: (ready, attempt, exec, transition) => {
+        persistFlow()
+        if (attemptSlot.current) {
+          attemptSlot.current.status = 'succeeded'
+          attemptSlot.current.finished_at = nowIso()
+          attemptSlot.current.transition_json = JSON.stringify(transition)
+          attemptSlot.current.git_sha_after = headShaOf(this.agentWorkspaceFor(run))
+          // 同一事务：attempt 完成态 + pipeline_steps + 状态快照
+          this.hooks.onAttemptCommitted?.(run, attemptSlot.current)
+        }
+        // 手动模式：审阅中不结束 attempt（§3.12 与 attempt 的关系）
+        if (run.execution_mode === 'manual') {
+          run.status = 'awaiting_review'
+          run.state.status = 'awaiting_review'
+          run.awaiting_step_id = run.steps[run.steps.length - 1]?.step_id ?? null
+          this.pushEvent(run, 'awaiting_review', {
+            step_id: run.awaiting_step_id,
+            stage: run.current_stage,
+            role_id: ready.node_id,
+            scope_key: ready.scope_key,
+          })
+        }
+        this.hooks.onDirty?.(run.id)
+      },
+      onEvent: (type, payload) => this.pushEvent(run, type, payload),
+      onTerminal: (status, reason) => {
+        persistFlow()
+        const mapped: PipelineStatus =
+          status === 'budget_exhausted' ? 'budget_exhausted' : (status as PipelineStatus)
+        this.finish(run, mapped, reason)
+      },
+      budgetStop: () =>
+        run.state.total_agent_calls >= run.budget.max_total_agent_calls
+          ? { key: 'max_total_agent_calls', limit: run.budget.max_total_agent_calls }
+          : null,
+      deferGoto: () => run.execution_mode === 'manual',
+      onBlocked: (reason, needs) => {
+        persistFlow()
+        this.setGoalStatus(run, 'blocked', reason)
+        this.finish(run, 'blocked', `目标被阻塞：${reason}${needs ? ` · needs: ${needs}` : ''}`)
+      },
+      onRollback: (reason) => {
+        const target = this.bestGitShaOf(run)
+        if (!target) {
+          this.pushLog(
+            run,
+            run.current_stage,
+            run.current_role,
+            'warn',
+            `[回滚跳过] ${reason}：没有可用的 best_git_sha`,
+          )
+          return
+        }
+        this.rollbackWorkspaceTo(run, target, reason, attemptSlot.current?.attempt_id ?? null)
+      },
+    }
+
+    try {
+      const outcome = await stepV2(host)
+      persistFlow()
+      if (run.generation !== runGeneration || !this.runs.has(run.id)) return false
+      if (outcome.status) return false
+      if (run.status === 'awaiting_review') return false
+      if (run.step_mode && outcome.more) {
+        run.status = 'paused'
+        run.state.status = 'paused'
+        this.pushEvent(run, 'pipeline_paused', {
+          stage: run.current_stage,
+          current_role: run.current_role,
+        })
+        return false
+      }
+      if (flow.deferredGoto) {
+        run.status = 'awaiting_review'
+        run.state.status = 'awaiting_review'
+        run.awaiting_step_id = run.steps[run.steps.length - 1]?.step_id ?? null
+      }
+      this.hooks.onDirty?.(run.id)
+      return outcome.more
+    } catch (err) {
+      if (run.generation !== runGeneration || !this.runs.has(run.id)) return false
+      if (isAbortError(err)) {
+        this.pushLog(
+          run,
+          run.current_stage,
+          run.current_role,
+          'warn',
+          `[已取消] ${(err as Error).message || 'LLM 请求被中断，不再重试'}`,
+        )
+        if (attemptSlot.current) {
+          attemptSlot.current.status = 'interrupted'
+          attemptSlot.current.finished_at = nowIso()
+          attemptSlot.current.error = (err as Error).message
+          this.hooks.onAttemptCommitted?.(run, attemptSlot.current)
+        }
+        return false
+      }
+      const msg = (err as Error).message || '步骤执行异常'
+      const roleId = run.current_role
+      if (roleId) {
+        if (isStructuredOutputError(err)) {
+          const detail =
+            err.issues.length > 0
+              ? err.issues.map((i) => `${i.path}: ${i.message}`).join('; ')
+              : msg
+          this.pushLog(
+            run,
+            run.current_stage,
+            roleId,
+            'error',
+            `[结构化输出失败] reason=${err.reason} · ${detail}`,
+          )
+        }
+        if (attemptSlot.current) {
+          attemptSlot.current.status = 'failed'
+          attemptSlot.current.finished_at = nowIso()
+          attemptSlot.current.error = msg
+          this.hooks.onAttemptCommitted?.(run, attemptSlot.current)
+        }
+        // v2：节点失败不推进流程（节点仍在 ready 里），交 retry 新建 attempt
+        persistFlow()
+        this.clearTimer(run)
+        run.status = 'paused'
+        run.state.status = 'paused'
+        run.failed_role_id = roleId
+        run.state.failed_role_id = roleId
+        run.error_message = msg
+        run.state.error_message = msg
+        run.updated_at = nowIso()
+        this.pushLog(run, run.current_stage, roleId, 'error', `[实机异常已暂停] ${msg}`)
+        this.pushEvent(run, 'step_failed', {
+          stage: run.current_stage,
+          role_id: roleId,
+          error: msg,
+        })
+        this.hooks.onDirty?.(run.id)
+      }
+      return false
+    } finally {
+      run.isExecuting = false
+      run.abort = null
+    }
+  }
+
   private finish(run: PipelineRecord, status: PipelineStatus, reason: string): void {
     this.clearTimer(run)
     run.status = status
@@ -2685,7 +3314,7 @@ export class PipelineEngine {
     run.timer = setTimeout(() => {
       run.timer = null
       if (run.status !== 'running') return
-      void this.runOneStep(run).then((more) => {
+      void this.stepOnce(run).then((more) => {
         if (more && run.status === 'running') {
           this.scheduleLoop(run)
         }
@@ -2723,6 +3352,36 @@ export class PipelineEngine {
         throw Object.assign(new Error('流水线正在运行中，无需重试'), { status: 409 })
       }
       const targetRole = run.failed_role_id || run.pendingQueue[0] || null
+      if (this.useInterpreter(run)) {
+        // R4（§3.6 第 4 点）：`retry` = 为同一 `(node_id, scope_key)` 新建 attempt，
+        // 而不是 `pendingQueue.unshift`（失败节点本来还在 ready 里）。
+        const scopeKey = run.state.current_scope_key ?? RUN_SCOPE_KEY
+        const nodeId = run.current_role ?? targetRole ?? ''
+        const attemptNo = nodeId ? this.nextAttemptNo(run, nodeId, scopeKey) + 1 : 1
+        run.error_message = null
+        run.state.error_message = null
+        run.failed_role_id = null
+        run.state.failed_role_id = null
+        run.awaiting_step_id = null
+        run.status = 'running'
+        run.state.status = 'running'
+        this.pushLog(
+          run,
+          run.current_stage,
+          targetRole,
+          'info',
+          `重试当前节点：${nodeId || '(队列首步)'} · 新建 attempt #${attemptNo}（作用域 ${scopeKey}）`,
+        )
+        this.pushEvent(run, 'step_retried', {
+          role_id: targetRole,
+          node_id: nodeId,
+          scope_key: scopeKey,
+          attempt_no: attemptNo,
+        })
+        this.scheduleLoop(run)
+        this.hooks.onDirty?.()
+        return run
+      }
       if (targetRole && run.pendingQueue[0] !== targetRole) {
         run.pendingQueue.unshift(targetRole)
       }
@@ -2788,6 +3447,39 @@ export class PipelineEngine {
       const waiter = run.reviewWaiter
       if (!waiter && run.status !== 'awaiting_review' && run.status !== 'paused') {
         throw Object.assign(new Error(`当前状态为 ${run.status}，无需手动放行`), { status: 409 })
+      }
+      // R4（§3.12）：手动模式把 `goto` 延后到这里；`loop_back`/`eliminate_scope` 已即时生效
+      if (this.useInterpreter(run) && run.state.deferred_goto) {
+        const flow = flowFromRun(run)
+        const applied = resumeDeferred(flow)
+        applyFlowToRun(run, flow)
+        run.awaiting_step_id = null
+        run.error_message = null
+        run.state.error_message = null
+        run.failed_role_id = null
+        run.state.failed_role_id = null
+        run.status = 'running'
+        run.state.status = 'running'
+        const approvals = run.state.goal_approvals ?? []
+        if (run.current_role && !approvals.includes(run.current_role)) {
+          run.state.goal_approvals = [...approvals, run.current_role]
+        }
+        this.pushEvent(run, 'step_approved', {
+          step_id: run.steps[run.steps.length - 1]?.step_id ?? null,
+          stage: run.current_stage,
+          role_id: run.current_role,
+          deferred_nodes: applied?.activated ?? [],
+        })
+        this.pushLog(
+          run,
+          run.current_stage,
+          run.current_role,
+          'info',
+          `用户确认当前成果，放行下一节点（${(applied?.activated ?? []).join(', ') || '无后继'}）`,
+        )
+        this.scheduleLoop(run)
+        this.hooks.onDirty?.(run.id)
+        return run
       }
       const approvedStepId = run.awaiting_step_id
       run.awaiting_step_id = null

@@ -647,6 +647,10 @@ export interface PipelineStepArtifact {
   usage?: LlmUsageView
   /** R2 B 波：Agent 工具循环轮数（只增字段） */
   turns?: number
+  /** R4：本步所属作用域（idea_id 或 `__run__`；只增字段，旧记录缺省） */
+  scope_key?: string
+  /** R4：本步对应的 attempt 序号（只增字段） */
+  attempt_no?: number
 }
 
 /** R2 B 波：步骤内的单条工具调用记录（前端只读视图，只增字段） */
@@ -702,6 +706,8 @@ export interface PipelineView {
   error_message: string | null
   created_at: string
   updated_at: string
+  /** R4：1 = 旧流程（只读推进：可继续/取消，不新建）；2 = 声明式解释器 */
+  workflow_version?: number
 }
 
 export interface PipelineStageProgressView {
@@ -854,6 +860,50 @@ export interface PipelineInputRequest {
   kind?: 'user_message' | 'system_note' | 'goal_update'
 }
 
+// ---------------------------------------------------------------------------
+// R4 · 控制面视图（§3.5 / §3.6；只增字段）
+// ---------------------------------------------------------------------------
+
+export type IdeaScopeStatusView =
+  | 'seed'
+  | 'coding'
+  | 'good'
+  | 'ablation'
+  | 'selected'
+  | 'eliminated'
+  | 'documented'
+
+/** 每个想法一个作用域单元（R8 并行分支的单元） */
+export interface IdeaScopeStateView {
+  idea_id: string
+  title: string
+  status: IdeaScopeStatusView
+  eliminate_reason?: string
+  best_git_sha?: string
+  best_metrics?: PipelineMetricView[]
+  /** per-idea 循环计数（key = `${loop_id}::${idea_id}`） */
+  loops: Record<string, number>
+}
+
+/** attempt 记录（`pipeline_attempts` 行；D14 断点续跑的可见证据） */
+export interface PipelineAttemptView {
+  attempt_id: string
+  pipeline_id: string
+  node_id: string
+  scope_key: string
+  attempt_no: number
+  status: 'running' | 'succeeded' | 'failed' | 'interrupted' | 'superseded'
+  started_at: string
+  finished_at?: string | null
+  error?: string | null
+  transition_json?: string | null
+  step_id?: string | null
+  git_sha_before?: string | null
+  git_sha_after?: string | null
+  tool_call_count?: number
+  usage_json?: string | null
+}
+
 export interface PipelineInputResponse {
   run_id: string
   input_id: string
@@ -903,6 +953,23 @@ export interface PipelineStateSnapshot {
   goal_approvals?: string[]
   /** R3：指标台账镜像（宿主解析器写入；只增字段，旧记录缺省为空） */
   metric_ledger?: PipelineMetricView[]
+  // ---------------------------------------------------------------------
+  // R4（§3.4 / §3.5 / §3.9；只增字段，旧记录缺省）
+  // ---------------------------------------------------------------------
+  /** R4：idea 作用域状态（每个想法一个作用域单元） */
+  idea_scopes?: IdeaScopeStateView[]
+  /** R4：h_best 数组（`h_best` 仍指向第一个，兼容旧前端） */
+  h_best_list?: Array<{ idea_id?: string; title?: string; novelty_score?: number }>
+  /** R4：节点运行时状态缓存（key = `${node_id}::${scope_key}`） */
+  node_status?: Record<string, string>
+  /** R4：`loop_back.resume_chain` 的落地 */
+  node_resume?: Record<string, string[]>
+  /** R4：当前作用域（idea_id 或 `__run__`） */
+  current_scope_key?: string
+  /** R4：手动模式延后执行的 `goto`（`advance` 时再落地） */
+  deferred_goto?: { nodes: string[]; reason: string; chain?: boolean } | null
+  /** R4：审稿轮次用尽后被标记（元评审必须看到） */
+  low_score?: boolean
 }
 
 export interface PipelineDetailResponse extends PipelineView {
@@ -926,6 +993,8 @@ export interface PipelineDetailResponse extends PipelineView {
   pending_input_count?: number
   /** R2B：运行档位（approval_policy / sandbox_mode，只增字段） */
   runtime_profile?: { approval_policy: string; sandbox_mode: string; name?: string }
+  /** R4：attempt 列表（节点/作用域/断点续跑证据；只增字段） */
+  attempts?: PipelineAttemptView[]
 }
 
 export interface PipelineListResponse {
