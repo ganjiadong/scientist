@@ -5,6 +5,9 @@ stage: 4
 group: coding
 workspace_scope: both
 description: 为最优想法设计消融实验计划（AblationPlan）。
+permission_profile: workspace_write
+can_spawn: [ablation_coder]
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, apply_patch, write_file, exec_command, read_command_output, stop_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 40
 max_wall_clock_ms: 1200000

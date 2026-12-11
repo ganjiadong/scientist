@@ -5,6 +5,9 @@ stage: 1
 group: ideation
 workspace_scope: research
 description: 从问题陈述与文献笔记中抽取待解决的局限性条目（LimitationSet）。
+permission_profile: read_only
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 600000

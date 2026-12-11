@@ -5,6 +5,9 @@ stage: 1
 group: review
 workspace_scope: research
 description: 逐条核验局限是否有实证支撑；未通过则驱动提取器重跑（≤max_limitation_rounds）。
+permission_profile: read_only
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 360000

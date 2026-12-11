@@ -5,6 +5,9 @@ stage: 1
 group: review
 workspace_scope: research
 description: 给候选想法打分（novelty_score），Stage 1 按分数降序保留 n_seed 个种子。
+permission_profile: read_only
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 360000

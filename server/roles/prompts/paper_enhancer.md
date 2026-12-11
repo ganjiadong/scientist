@@ -5,6 +5,9 @@ stage: 5
 group: writing
 workspace_scope: research
 description: 对 rebuttal 后的稿件做表达与结构打磨，然后重新送审。
+permission_profile: danger_full_access
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, apply_patch, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 600000

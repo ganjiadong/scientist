@@ -5,6 +5,9 @@ stage: 3
 group: review
 workspace_scope: research
 description: 从累计 Good 候选中选出 h_best 个进入下游阶段。
+permission_profile: read_only
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 360000

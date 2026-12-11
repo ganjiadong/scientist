@@ -42,6 +42,9 @@ import { sharePullTool, SHARE_PULL_NAME } from './sharePull'
 import { readCommandOutputTool } from './readCommandOutput'
 import { stopCommandTool } from './stopCommand'
 import { getContextRemainingTool, GET_CONTEXT_REMAINING_NAME } from './getContextRemaining'
+import { SUBAGENT_TOOLS } from './subagents'
+import { spawnToolsForRole } from '../subagents/registry'
+import type { SubagentControl } from '../subagents/runtime'
 
 /** 并发上限（§4.2） */
 export const MAX_PARALLEL_TOOL_CALLS = 4
@@ -160,6 +163,12 @@ export function buildToolSetForRole(role: RoleManifest): RegisteredTool[] {
     const tool = registryFor(name, role)
     if (tool) tools.push(tool)
   }
+  // R8（§3.2）：派生类工具不写进 `allowed_tools`，可见性只由 `can_spawn` 白名单决定
+  if (spawnToolsForRole(role.role_id).length > 0) {
+    for (const tool of SUBAGENT_TOOLS) {
+      if (!tools.some((existing) => existing.spec.name === tool.spec.name)) tools.push(tool)
+    }
+  }
   return tools
 }
 
@@ -201,6 +210,8 @@ export interface RunToolCallsOptions {
   exec?: AgentExecCapability
   /** R6b（§3.5）：`/share` 拉取能力（缺省时 `share_pull` 返回 tool_error） */
   share?: AgentShareCapability
+  /** R8（§3.3）：派生能力（缺省时 spawn 类工具返回 tool_error） */
+  subagents?: SubagentControl
   writeScope?: string[]
 }
 
@@ -361,6 +372,7 @@ async function executeToolCall(
       state: options.state,
       ...(options.exec ? { exec: options.exec } : {}),
       ...(options.share ? { share: options.share } : {}),
+      ...(options.subagents ? { subagents: options.subagents } : {}),
       ...(writeScope ? { write_scope: writeScope } : {}),
       ...(options.onEvent ? { emit: options.onEvent } : {}),
     })

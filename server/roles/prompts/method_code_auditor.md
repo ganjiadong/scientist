@@ -5,6 +5,9 @@ stage: 6
 group: review
 workspace_scope: both
 description: Accept 分支：核对论文描述的方法与实验代码是否一致。
+permission_profile: read_only
+can_spawn: []
+context_isolation: evidence_only
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 360000

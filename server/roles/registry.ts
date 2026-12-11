@@ -11,6 +11,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { AgentGroupKey } from '../../frontend/src/api/types'
+import {
+  PERMISSION_PROFILES,
+  ROLE_PERMISSION_PROFILES,
+  type PermissionProfileName,
+} from '../policy/profiles'
 
 export const ROLE_PROMPT_DIR = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -94,6 +99,22 @@ export const ROLE_GROUPS: AgentGroupKey[] = ['ideation', 'coding', 'review', 'wr
 export const ROLE_STAGES = [1, 2, 3, 4, 5, 6]
 const WORKSPACE_SCOPES = ['research', 'experiment', 'both']
 
+/**
+ * R8（§3.2 / §3.6）：上下文隔离模式。
+ * - `none`：正常上下文（含历史 StepDigest 摘要 = 作者叙述）
+ * - `evidence_only`：**只有证据**（台账 / 变更 diff / 草稿正文 / CoE 报告），
+ *   不含任何 `StepDigest.summary`、不含作者与评审的对话（D47 的正解）
+ * （§3.2 表里的 `fresh` 留给未来的“完全空上下文”档，本轮不实现）
+ */
+export const CONTEXT_ISOLATION_MODES = ['none', 'evidence_only'] as const
+export type ContextIsolationMode = (typeof CONTEXT_ISOLATION_MODES)[number]
+
+/** R8（§3.2）：`permission_profile` 允许值（= `server/policy/profiles.ts` 的三档） */
+export const PERMISSION_PROFILE_NAMES: PermissionProfileName[] = [
+  'read_only',
+  'workspace_write',
+  'danger_full_access',
+]
 /** front-matter 必填字段（缺一个就启动失败） */
 export const REQUIRED_FIELDS = [
   'role_id',
@@ -108,6 +129,10 @@ export const REQUIRED_FIELDS = [
   'temperature',
   'max_tokens',
   'output_schema',
+  // R8（§3.2）：能力契约三件套 —— 缺任何一个都不再是「只差一段 prompt」的角色
+  'permission_profile',
+  'can_spawn',
+  'context_isolation',
 ]
 
 export interface RolePromptFrontMatter {
@@ -117,6 +142,12 @@ export interface RolePromptFrontMatter {
   group: AgentGroupKey
   workspace_scope: 'research' | 'experiment' | 'both'
   description: string
+  /** R8（§3.2）：R6 档位（必须与 `ROLE_PERMISSION_PROFILES` 一致） */
+  permission_profile: PermissionProfileName
+  /** R8（§3.2 / §3.3）：可派生的子角色（`[]` = 不可派生 → 看不到 spawn 工具） */
+  can_spawn: string[]
+  /** R8（§3.6）：`evidence_only` = 隔离评审器 */
+  context_isolation: ContextIsolationMode
   allowed_tools: string[]
   max_turns: number
   max_wall_clock_ms: number
@@ -298,6 +329,52 @@ export function parseRolePrompt(source: string, file: string): RolePrompt {
       )
     }
   }
+  // ---- R8（§3.2）：能力契约三件套（档位 / 可派生 / 上下文隔离）-----------------
+  const profileName = str(data, 'permission_profile', file, lines) as PermissionProfileName
+  if (!PERMISSION_PROFILE_NAMES.includes(profileName)) {
+    throw new RolePromptError(
+      file,
+      `未知 permission_profile：${profileName}（允许：${PERMISSION_PROFILE_NAMES.join(', ')}）`,
+      lines.permission_profile ?? null,
+    )
+  }
+  const profile = PERMISSION_PROFILES[profileName]
+  for (const tool of allowedTools) {
+    if (!profile.tools.includes(tool)) {
+      throw new RolePromptError(
+        file,
+        `契约矛盾：allowed_tools 含 ${tool}，但档位 ${profileName} 只允许 [${profile.tools.join(', ')}]`,
+        lines.allowed_tools ?? null,
+      )
+    }
+  }
+  const spawnRaw = data.can_spawn
+  if (!Array.isArray(spawnRaw)) {
+    throw new RolePromptError(
+      file,
+      'can_spawn 必须是数组写法（`can_spawn: []` 或 `can_spawn: [ablation_coder]`）',
+      lines.can_spawn ?? null,
+    )
+  }
+  const canSpawn = [...spawnRaw]
+  for (const child of canSpawn) {
+    if (!ROLE_ORDER.includes(child)) {
+      throw new RolePromptError(
+        file,
+        `can_spawn 指向未知角色：${child}（允许：${ROLE_ORDER.join(', ')}）`,
+        lines.can_spawn ?? null,
+      )
+    }
+  }
+  const isolationRaw = str(data, 'context_isolation', file, lines)
+  if (!(CONTEXT_ISOLATION_MODES as readonly string[]).includes(isolationRaw)) {
+    throw new RolePromptError(
+      file,
+      `未知 context_isolation：${isolationRaw}（允许：${CONTEXT_ISOLATION_MODES.join(', ')}）`,
+      lines.context_isolation ?? null,
+    )
+  }
+  const contextIsolation = isolationRaw as ContextIsolationMode
   const outputSchema = str(data, 'output_schema', file, lines)
   if (!OUTPUT_SCHEMA_NAMES.includes(outputSchema)) {
     throw new RolePromptError(
@@ -319,6 +396,9 @@ export function parseRolePrompt(source: string, file: string): RolePrompt {
       group,
       workspace_scope: workspaceScope as RolePromptFrontMatter['workspace_scope'],
       description: str(data, 'description', file, lines),
+      permission_profile: profileName,
+      can_spawn: canSpawn,
+      context_isolation: contextIsolation,
       allowed_tools: [...allowedTools],
       max_turns: num(data, 'max_turns', file, lines),
       max_wall_clock_ms: num(data, 'max_wall_clock_ms', file, lines),
@@ -328,6 +408,40 @@ export function parseRolePrompt(source: string, file: string): RolePrompt {
       instructions: typeof data.instructions === 'string' ? data.instructions.trim() : '',
     },
     system_prompt: parsed.body,
+  }
+}
+
+/**
+ * R8（§3.2）：**契约交叉校验**（启动期一次）。除单文件校验外，还要保证两份表不漂移：
+ * 1. front-matter 的 `permission_profile` 必须等于 R6 的 `ROLE_PERMISSION_PROFILES`；
+ * 2. `can_spawn` 的目标必须自身存在（单文件校验只能查 `ROLE_ORDER`）；
+ * 3. 只读档角色不允许派生（`read_only` 派生只会复制只读能力，没有正当性）。
+ * 任一条不满足 → 抛 `RolePromptError`（= 服务启动失败）。
+ */
+export function validateRoleContracts(prompts: Map<string, RolePrompt>): void {
+  for (const [roleId, prompt] of prompts) {
+    const fm = prompt.front_matter
+    const expected = ROLE_PERMISSION_PROFILES[roleId]
+    if (expected && fm.permission_profile !== expected) {
+      throw new RolePromptError(
+        prompt.file,
+        `契约矛盾：front-matter permission_profile=${fm.permission_profile}，` +
+          `但 R6 档位表（ROLE_PERMISSION_PROFILES）是 ${expected}`,
+        null,
+      )
+    }
+    for (const child of fm.can_spawn) {
+      if (!prompts.has(child)) {
+        throw new RolePromptError(prompt.file, `can_spawn 指向未加载的角色：${child}`, null)
+      }
+    }
+    if (fm.permission_profile === 'read_only' && fm.can_spawn.length > 0) {
+      throw new RolePromptError(
+        prompt.file,
+        `契约矛盾：read_only 角色不允许 can_spawn（${fm.can_spawn.join(', ')}）`,
+        null,
+      )
+    }
   }
 }
 
@@ -361,6 +475,7 @@ export function loadRolePrompts(dir: string = ROLE_PROMPT_DIR): Map<string, Role
   if (extra.length > 0) {
     throw new RolePromptError(dir, `存在未登记的角色 prompt：${extra.join(', ')}`)
   }
+  validateRoleContracts(prompts)
   return prompts
 }
 

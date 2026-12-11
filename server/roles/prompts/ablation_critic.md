@@ -5,6 +5,9 @@ stage: 4
 group: review
 workspace_scope: experiment
 description: 判决消融结果 Good / Refine；Refine 进入「精修 + 严格比较」分支。
+permission_profile: read_only
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 360000

@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit -p frontend/tsconfig.json && tsc --noEmit -p tsconfig.server.json",
     "typecheck:server": "tsc --noEmit -p tsconfig.server.json",
     "lint": "npm run typecheck",
-    "test": "node --import tsx --test \"server/**/*.test.ts\"",
+    "test": "node --import tsx --test --test-concurrency=1 \"server/**/*.test.ts\"",
     "build": "npm run typecheck && vite build --config frontend/vite.config.ts",
     "preview": "NODE_ENV=production tsx server.ts"
   },

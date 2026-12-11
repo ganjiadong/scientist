@@ -5,6 +5,9 @@ stage: 2
 group: review
 workspace_scope: both
 description: 核对代码是否忠实实现想法规格（SpecAuditReport），是 Stage 2 的收尾门禁。
+permission_profile: read_only
+can_spawn: []
+context_isolation: evidence_only
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 360000

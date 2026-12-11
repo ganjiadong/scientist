@@ -5,6 +5,9 @@ stage: 1
 group: ideation
 workspace_scope: research
 description: 基于已确认局限生成候选研究想法（IdeaCandidate）。
+permission_profile: workspace_write
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 600000

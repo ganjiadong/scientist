@@ -5,6 +5,9 @@ stage: 2
 group: coding
 workspace_scope: experiment
 description: 在基线上实现想法的最小可运行子集（subset）代码。
+permission_profile: workspace_write
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, apply_patch, write_file, exec_command, read_command_output, stop_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 40
 max_wall_clock_ms: 1200000

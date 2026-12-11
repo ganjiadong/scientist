@@ -5,6 +5,9 @@ stage: 4
 group: review
 workspace_scope: both
 description: 判定精修结果是否 strictly_better；否则丢弃回滚，保留原 h_best。
+permission_profile: read_only
+can_spawn: []
+context_isolation: none
 allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining, update_plan, finish, report_blocked, submit_result]
 max_turns: 12
 max_wall_clock_ms: 360000

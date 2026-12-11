@@ -1028,6 +1028,8 @@ export interface PipelineStateSnapshot {
   project_instruction_shas?: Record<string, string>
   /** R5（§3.8）：已推送过的预算预警（`max_cost_usd@0.7` 形式，防重复告警） */
   budget_warned?: string[]
+  /** R8（§3.9）：`idea_selector` 的成本权衡说明（空 = 未说明，UI 标“未说明成本”） */
+  cost_efficiency_note?: string | null
 }
 
 export interface PipelineDetailResponse extends PipelineView {

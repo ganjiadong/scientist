@@ -106,6 +106,9 @@ import {
   type ContextBundle as AssembledContextBundle,
 } from './context/assemble'
 import { buildStepDigest, renderStepDigests, type StepDigest } from './context/digest'
+import { buildEvidenceOnlyLayers, isEvidenceOnlyRole } from './agent/review/isolation'
+import { branchUsageOf, renderBranchCosts } from './agent/branches/ledger'
+import { fileChangesFromToolCall } from './telemetry/changeLedger'
 import {
   compactBundle,
   emptyRetention,
@@ -201,6 +204,16 @@ interface TurnUsageRecord {
   compactions: number
   estimated_tokens: number
 }
+
+/**
+ * R8（§3.6）：隔离评审的 rubric —— 与 `agent/review/panel.ts` 的四个维度一致。
+ * 这是**宿主渲染的评分细则**（写在 role_contract / run_state 里），不改 prompt 正文。
+ */
+export const EVIDENCE_ONLY_RUBRIC = [
+  '评分维度（每项 0–10，必须全给）：correctness / novelty / clarity / evidence。',
+  '每条 must_fix 必须带 evidence_refs（文件:行号 / metric_id / task_id / step_id），否则被宿主丢弃。',
+  '只依据宿主给的事实（台账 / 变更账本 / 草稿正文 / CoE 报告）；作者自述已按 §3.6 移除。',
+].join('\n')
 
 export const TERMINAL_STATUSES = new Set<PipelineStatus>([
   'completed',
@@ -1634,6 +1647,18 @@ export class PipelineEngine {
         if (selected) {
           run.state.h_best = selected
         }
+        // R8（§3.9）：选择器的成本权衡说明（空 = 没权衡，UI 会标出来）
+        const costNote =
+          typeof parsed?.cost_efficiency_note === 'string' ? parsed.cost_efficiency_note.trim() : ''
+        run.state.cost_efficiency_note = costNote || null
+        if (costNote) {
+          this.pushEvent(run, 'idea_selected_with_cost', {
+            role_id: roleId,
+            scope_key: run.state.current_scope_key ?? RUN_SCOPE_KEY,
+            idea_id: selected?.idea_id ?? null,
+            cost_efficiency_note: costNote.slice(0, 400),
+          })
+        }
         return { verdict: rawVerdict || 'Good' }
       }
       case 'ablation_planner': {
@@ -2319,6 +2344,10 @@ export class PipelineEngine {
       '',
       `## 当前 idea 作用域：${run.state.current_scope_key ?? RUN_SCOPE_KEY}`,
       `## 台账：指标 ${stepLedger.length} 条 · 状态 ${run.state.status}`,
+      // R8（§3.9）：选择器必须看得到每个 idea 花了多少钱
+      ...(roleId === 'idea_selector'
+        ? ['', renderBranchCosts(this.branchUsageFor(run))]
+        : []),
     ].join('\n')
     const references = [
       taskSummary ? `### 项目任务目录摘要\n${taskSummary}` : '',
@@ -2329,15 +2358,57 @@ export class PipelineEngine {
     ]
       .filter((part) => part.trim().length > 0)
       .join('\n\n')
-    let contextBundle = assembleContext({
-      system: PLATFORM_RULES,
-      role_contract: roleContract,
-      project_instructions: instructions.text,
-      run_state: runState,
-      references,
-      instruction,
-      budget: tokenBudget,
-    })
+    // ---- R8（§3.6 / D47）：evidence_only 评审器 —— 只给证据，不给作者叙述 ------
+    const evidenceOnly = !this.legacy && isEvidenceOnlyRole(roleId)
+    let contextBundle: AssembledContextBundle
+    if (evidenceOnly) {
+      const evidence = buildEvidenceOnlyLayers({
+        digests: stepDigests,
+        metric_ledger: this.evidenceLedgerText(run),
+        change_ledger: this.evidenceChangeLedger(run),
+        draft_text: this.draftTextFor(run),
+        ...(run.state.coe_audit ? { coe_report: JSON.stringify(run.state.coe_audit, null, 2) } : {}),
+        rubric: EVIDENCE_ONLY_RUBRIC,
+        project_instructions: instructions.text,
+        role_contract: roleContract,
+        instruction,
+        budget: tokenBudget,
+        system: PLATFORM_RULES,
+      })
+      contextBundle = assembleContext({
+        system: evidence.layers.system,
+        role_contract: evidence.layers.role_contract,
+        project_instructions: evidence.layers.project_instructions,
+        run_state: evidence.layers.run_state,
+        references: evidence.layers.references,
+        instruction,
+        budget: tokenBudget,
+      })
+      this.pushEvent(run, 'review_isolation_applied', {
+        stage,
+        role_id: roleId,
+        dropped_summaries: evidence.dropped_summaries,
+        dropped_conversation: true,
+        change_ledger_lines: evidence.layers.references.split('\n').length,
+      })
+      this.pushLog(
+        run,
+        stage,
+        roleId,
+        'info',
+        `[隔离评审] evidence_only：移除作者摘要 ${evidence.dropped_summaries} 条 · 不注入对话历史 · 只给台账 / 变更账本 / 草稿 / CoE`,
+      )
+    } else {
+      contextBundle = assembleContext({
+        system: PLATFORM_RULES,
+        role_contract: roleContract,
+        project_instructions: instructions.text,
+        run_state: runState,
+        references,
+        instruction,
+        budget: tokenBudget,
+      })
+    }
     const tokensBeforeCompaction = contextBundle.estimated_tokens
     const compaction = await compactBundle({
       bundle: contextBundle,
@@ -2811,6 +2882,68 @@ export class PipelineEngine {
       ...(blockedRequest ? { blockedRequest } : {}),
       ...(budgetStop ? { budgetStop } : {}),
     }
+  }
+
+  /** R8（§3.6）：隔离评审的 metric_ledger 文本（宿主解析的事实，不是模型自报） */
+  private evidenceLedgerText(run: PipelineRecord): string {
+    return ledgerOf(run)
+      .map(
+        (metric) =>
+          `- ${metric.name}=${metric.value} (${metric.metric_id}) · split=${metric.split}` +
+          `${metric.idea_id ? ` · scope=${metric.idea_id}` : ''} · ${metric.attempt_id}`,
+      )
+      .join('\n')
+  }
+
+  /** R8（§3.6）：ChangeLedger 的文件级 diff 摘要（`ToolCallRecord.data` → `fileChangesFromToolCall`） */
+  private evidenceChangeLedger(run: PipelineRecord): string {
+    const lines: string[] = []
+    for (const step of run.steps) {
+      for (const call of step.tool_calls ?? []) {
+        for (const change of fileChangesFromToolCall(call)) {
+          lines.push(
+            `- ${change.path} [${change.change}] +${change.lines_added}/-${change.lines_removed} · ${step.role_id} · ${step.step_id}`,
+          )
+        }
+      }
+    }
+    return lines.slice(-80).join('\n')
+  }
+
+  /** R8（§3.6）：评审对象 = 最近一版草稿正文（宿主只取原文，不做解释） */
+  private draftTextFor(run: PipelineRecord): string {
+    const draftRoles = new Set(['initial_drafter', 'rebuttal_coder', 'paper_enhancer'])
+    for (let index = run.steps.length - 1; index >= 0; index -= 1) {
+      const step = run.steps[index]
+      if (!draftRoles.has(step.role_id)) continue
+      const text = typeof step.output?.llm_response === 'string' ? step.output.llm_response : ''
+      if (text.trim()) return text.slice(0, 12000)
+    }
+    return ''
+  }
+
+  /** R8（§3.9）：分支记账（`pipeline_steps` + `pipeline_attempts` 按 `scope_key` 汇总） */
+  private branchUsageFor(run: PipelineRecord): ReturnType<typeof branchUsageOf> {
+    const scopeStatus: Record<string, string> = {}
+    for (const scope of (run.state.idea_scopes ?? []) as IdeaScopeState[]) {
+      scopeStatus[scope.idea_id] = scope.status
+    }
+    return branchUsageOf({
+      steps: run.steps.map((step) => ({
+        scope_key: step.scope_key ?? null,
+        cost_usd: typeof step.cost_usd === 'number' ? step.cost_usd : 0,
+        prompt_tokens: step.prompt_tokens ?? 0,
+        completion_tokens: step.completion_tokens ?? 0,
+        role_id: step.role_id,
+      })),
+      attempts: run.attempts.map((attempt) => ({
+        scope_key: attempt.scope_key,
+        node_id: attempt.node_id,
+        status: attempt.status,
+        usage_json: attempt.usage_json ?? null,
+      })),
+      scope_status: scopeStatus,
+    })
   }
 
   /** agent 文件工具的工作区（hooks 提供；缺省退回 run.workspace_path） */

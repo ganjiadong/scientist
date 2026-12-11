@@ -24,6 +24,7 @@ import type {
 } from '../llm/types'
 import type { ContextBundle as AssembledContextBundle, DroppedRecord } from '../context/assemble'
 import type { TokenBudget } from '../context/tokens'
+import type { SubagentControl } from './subagents/runtime'
 export type { ChatMessageInput, LlmUsage, ToolCallRequest, ToolSpec }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +351,8 @@ export interface ToolContext {
   exec?: AgentExecCapability
   /** R6b：`/share` 只读下的拉取能力（缺省时 share_pull 返回 tool_error） */
   share?: AgentShareCapability
+  /** R8（§3.3）：派生能力（缺省时 spawn 类工具返回 tool_error，不静默放行） */
+  subagents?: SubagentControl
 }
 
 export interface ToolHandlerOutcome {
@@ -488,6 +491,8 @@ export interface AgentStepInput {
   exec?: AgentExecCapability
   /** R6b：`/share` 只读下的拉取能力（缺省时 share_pull 返回 tool_error） */
   share?: AgentShareCapability
+  /** R8（§3.3）：派生能力（缺省时 spawn 类工具返回 tool_error） */
+  subagents?: SubagentControl
   /** R2B steer 队列接缝（宿主持有同一数组，drain 后就地删除） */
   pendingInput?: TurnInput[]
   /** R2B goal 视图：自停前检查 acceptance（缺省不检查） */
