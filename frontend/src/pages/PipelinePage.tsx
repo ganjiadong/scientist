@@ -70,6 +70,7 @@ import type {
   PipelineExecutionMode,
   PipelineLogEntry,
   PipelineProgressView,
+  PipelineMetricView,
   PipelineStepArtifact,
   PipelineView,
   ProjectDetailResponse,
@@ -406,6 +407,87 @@ function StageBar({ progress }: { progress: PipelineProgressView }) {
 }
 
 // ---------------------------------------------------------------------------
+// R3 · 步骤「证据」页签（指标台账 + task_id + spill 日志 + repro 摘要）
+// ---------------------------------------------------------------------------
+function StepEvidencePanel({
+  step,
+  ledger,
+}: {
+  step: PipelineStepArtifact
+  ledger: PipelineMetricView[]
+}) {
+  const metrics = ledger.filter((metric) => metric.attempt_id === step.step_id)
+  const spillPaths = (step.tool_calls ?? [])
+    .map((call) => call.spill_path)
+    .filter((path): path is string => Boolean(path))
+  const repro = (step.output?.repro ?? null) as Record<string, unknown> | null
+  const gpuIds = repro && Array.isArray(repro.gpu_ids) ? (repro.gpu_ids as string[]) : []
+  return (
+    <details className="mt-1.5 rounded border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1.5">
+      <summary className="cursor-pointer text-[10px] font-semibold text-emerald-300">
+        <ShieldCheck className="mr-1 inline h-3 w-3" />
+        证据（指标台账 {metrics.length} 条）
+      </summary>
+      <div className="mt-1 space-y-1">
+        {metrics.length === 0 ? (
+          <div className="text-[10px] text-ink-500">
+            本步没有解析出指标：评测代码需要打印 [PF_METRIC] 或写
+            artifacts/**/metrics.json。
+          </div>
+        ) : (
+          metrics.map((metric) => (
+            <div
+              key={metric.metric_id}
+              className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[10px]"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="chip !px-1 !py-0 text-[9px] border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
+                  {metric.name}
+                </span>
+                <span className="tabular-nums text-ink-900">{metric.value}</span>
+                <span className="text-ink-500">split={metric.split}</span>
+                <span className="text-ink-500">seed={metric.seed ?? 'null'}</span>
+                <span className="text-ink-500">
+                  {metric.higher_is_better ? '↑ 越大越好' : '↓ 越小越好'}
+                </span>
+                <span className="text-ink-500">
+                  {metric.source === 'stdout_marker' ? 'stdout' : 'file'}
+                </span>
+              </div>
+              <div className="mt-0.5 text-[9px] text-ink-500">
+                task={metric.source_ref} · protocol {metric.protocol_hash.slice(0, 12)} · config{' '}
+                {metric.config_hash.slice(0, 8)} · code {metric.code_git_sha.slice(0, 8) || 'n/a'} ·{' '}
+                {metric.metric_id}
+              </div>
+            </div>
+          ))
+        )}
+        {spillPaths.length > 0 && (
+          <div className="text-[9px] text-ink-500">spill 日志：{spillPaths.join(', ')}</div>
+        )}
+        {repro ? (
+          <div className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[9px] text-ink-500">
+            <div className="text-ink-700">repro.json</div>
+            <div>cmd: {String(repro.command ?? 'n/a')}</div>
+            <div>
+              sha: {String(repro.code_git_sha ?? '').slice(0, 12) || 'n/a'} · config:{' '}
+              {String(repro.config_hash ?? '').slice(0, 12) || 'n/a'} · seed:{' '}
+              {String(repro.seed ?? 'null')}
+            </div>
+            <div>
+              image: {String(repro.image ?? 'n/a')} · gpu: {gpuIds.join(',') || 'n/a'} ·{' '}
+              {String(repro.duration_sec ?? 0)}s
+            </div>
+          </div>
+        ) : (
+          <div className="text-[9px] text-ink-500">本步没有 repro.json（未产生指标）。</div>
+        )}
+      </div>
+    </details>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Agent 对话与成果精修 Tab
 // ---------------------------------------------------------------------------
 function AgentChatTab({
@@ -655,6 +737,9 @@ function AgentChatTab({
                 </div>
               </details>
             )}
+
+            {/* R3：步骤「证据」页签（指标台账 + task_id + spill + repro） */}
+            <StepEvidencePanel step={activeStep} ledger={detail.state.metric_ledger ?? []} />
 
             <details className="mt-1.5">
               <summary className="cursor-pointer text-[10px] text-ink-500 hover:text-ink-900">
@@ -1197,6 +1282,51 @@ function CoeAuditTab({ detail }: { detail: PipelineDetailResponse }) {
         >
           {report.integrity_passed ? '完整性审计通过' : '存在对齐异常'}
         </span>
+      </div>
+
+      {/* R3：完整性卡片（numbers_found / aligned / unmatched / citations_verified） */}
+      <div className="card p-3">
+        <div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold text-ink-900">
+          <span>完整性</span>
+          <span className="chip border-line bg-surface font-mono text-[10px] text-ink-500">
+            {report.generated_by === 'legacy' ? '旧记录（无台账，跳过数字对齐）' : '由台账计算'}
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="rounded border border-line bg-surface px-2.5 py-2">
+            <div className="font-mono text-[10px] text-ink-500">numbers_found</div>
+            <div className="mt-0.5 font-mono text-base font-semibold text-sky-300 tabular-nums">
+              {report.numbers_found ?? 0}
+            </div>
+          </div>
+          <div className="rounded border border-line bg-surface px-2.5 py-2">
+            <div className="font-mono text-[10px] text-ink-500">numbers_aligned</div>
+            <div className="mt-0.5 font-mono text-base font-semibold text-emerald-300 tabular-nums">
+              {report.numbers_aligned ?? 0}
+            </div>
+          </div>
+          <div className="rounded border border-line bg-surface px-2.5 py-2">
+            <div className="font-mono text-[10px] text-ink-500">unmatched</div>
+            <div className="mt-0.5 font-mono text-base font-semibold text-rose-300 tabular-nums">
+              {(report.unmatched_numbers ?? []).length}
+            </div>
+          </div>
+          <div className="rounded border border-line bg-surface px-2.5 py-2">
+            <div className="font-mono text-[10px] text-ink-500">citations_verified</div>
+            <div className="mt-0.5 font-mono text-base font-semibold text-ink-900 tabular-nums">
+              {report.citation_verified ?? 0}/{ (report.citation_verified ?? 0) + (report.citation_unverified ?? 0)}
+            </div>
+          </div>
+        </div>
+        {(report.unmatched_numbers ?? []).length > 0 && (
+          <div className="mt-2 space-y-1">
+            {(report.unmatched_numbers ?? []).slice(0, 8).map((item, index) => (
+              <div key={`${item.raw}-${index}`} className="font-mono text-[10px] text-rose-300">
+                {item.raw} · {item.context}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* 消融矩阵 */}

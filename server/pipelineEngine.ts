@@ -4,8 +4,6 @@ import type {
   AgentRoleBindingView,
   AgentRoleParamConfig,
   CoeAuditReport,
-  CoeCitationCheck,
-  CoeMethodCodeAlignment,
   PipelineBudgetConfig,
   PipelineDetailResponse,
   PipelineEventView,
@@ -71,6 +69,12 @@ import {
   GOAL_UPDATE_PREFIX,
 } from './pipeline/goalContext'
 import { DiskFileWorkspace } from './fileStore'
+import { collectMetrics, selectBestMetric } from './evidence/collectMetrics'
+import { compareMetrics } from './evidence/compare'
+import { buildCoeReport, summarizeCitationChecks } from './evidence/coe'
+import { validateMetricClaim } from './evidence/claim'
+import { buildRepro, writeReproFile } from './evidence/repro'
+import type { EvidenceRecord, MetricRecord } from './evidence/types'
 
 export const DEFAULT_BUDGET: PipelineBudgetConfig = {
   max_limitation_rounds: 3,
@@ -157,6 +161,12 @@ export interface PipelineEngineHooks {
   agentLlmCall?: AgentLlmCall
   /** R2B：goal 持久化钩子（store 落 pipeline_goals 表） */
   onGoalSaved?: (run: PipelineRecord, goal: PipelineGoal) => void
+  /** R3：指标 / 证据台账落库钩子（store 写 pipeline_metrics / pipeline_evidence；缺省只在内存） */
+  onMetricsCollected?: (
+    run: PipelineRecord,
+    metrics: MetricRecord[],
+    evidence: EvidenceRecord[],
+  ) => void
 }
 
 /** R2B：手动模式审阅闸门的运行时句柄（不参与序列化） */
@@ -214,6 +224,40 @@ function nowIso(): string {
 
 function newId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`
+}
+
+/** R3：`state.metric_ledger`（只增字段）→ `MetricRecord[]`（缺省字段补全，旧记录兼容） */
+function ledgerOf(run: PipelineRecord): MetricRecord[] {
+  const views = run.state.metric_ledger ?? []
+  return views.map((view) => ({
+    metric_id: view.metric_id,
+    pipeline_id: view.pipeline_id ?? run.id,
+    idea_id: view.idea_id ?? null,
+    attempt_id: view.attempt_id,
+    name: view.name,
+    value: view.value,
+    higher_is_better: view.higher_is_better,
+    split: view.split,
+    seed: view.seed,
+    config_hash: view.config_hash,
+    code_git_sha: view.code_git_sha,
+    protocol_hash: view.protocol_hash,
+    source: view.source,
+    source_ref: view.source_ref,
+    created_at: view.created_at,
+  }))
+}
+
+/** R3：工作区 HEAD（DiskFileWorkspace 结构满足；不可用时返回 null，不编造） */
+function headShaOf(workspace: AgentWorkspaceLike | null | undefined): string | null {
+  if (!workspace) return null
+  const probe = workspace as unknown as { getHeadSha?: () => string | null }
+  if (typeof probe.getHeadSha !== 'function') return null
+  try {
+    return probe.getHeadSha() ?? null
+  } catch {
+    return null
+  }
 }
 
 const INITIAL_QUEUE: string[] = [
@@ -299,11 +343,46 @@ function buildRoleManifest(roleId: string, binding: AgentRoleBindingView): RoleM
     display_name: binding.display_name,
     group: binding.group,
     system_prompt: binding.system_prompt,
-    output_schema: getRoleOutputSchema(roleId),
+    output_schema: withClaimFields(roleId, getRoleOutputSchema(roleId)),
     output_schema_hint: roleJsonSchemaHint(roleId),
     temperature: binding.temperature,
     max_tokens: binding.max_tokens,
   }
+}
+
+/**
+ * R3（§3.4）：编码类角色的 submit_result 增加**声明**字段（只增不改）。
+ * - `primary_metric_name`：声明的主指标名
+ * - `metric_source_task_id`：它认为这个数字来自哪次 exec_command
+ * - `verdict_evidence`：可选，引用了哪些台账条目（met_...）
+ * 字段是「可选」的：旧 payload 仍能通过 schema，但声明校验会把「缺来源」的声明的数字判为不可入账。
+ */
+function withClaimFields(roleId: string, schema: Record<string, unknown>): Record<string, unknown> {
+  if (!CODING_ROLES.has(roleId)) return schema
+  const properties =
+    schema.properties && typeof schema.properties === 'object'
+      ? (schema.properties as Record<string, unknown>)
+      : {}
+  const extra: Record<string, unknown> = {
+    primary_metric_name: {
+      type: 'string',
+      description: '声明的主指标名（必须与 [PF_METRIC] / metrics.json 里的 name 一致）',
+    },
+    metric_source_task_id: {
+      type: 'string',
+      description: '该数字来自哪次 exec_command 的 task_id（宿主用它核对台账实测值）',
+    },
+    verdict_evidence: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '可选：引用了哪些台账条目（met_...）',
+    },
+    code_git_sha: {
+      type: 'string',
+      description: '可选：产生该指标的 git commit（宿主会与当前 HEAD 核对；不一致会要求重跑）',
+    },
+  }
+  return { ...schema, properties: { ...properties, ...extra } }
 }
 
 /** 把本地取消信号转成与 LLM 层一致的 aborted 错误（不走 pauseOnFailure） */
@@ -485,6 +564,7 @@ export class PipelineEngine {
       meta_reviews: [],
       integrity: null,
       coe_audit: null,
+      metric_ledger: [],
       loops: {},
       total_agent_calls: 0,
       stage_status: stageStatus,
@@ -966,6 +1046,8 @@ export class PipelineEngine {
     const result = settleGoal(goal, {
       steps: run.steps,
       state: run.state,
+      // R3：metric_at_least 走真台账（宿主解析器写入），不再读 state.best_artifact 的旧值
+      metrics: ledgerOf(run),
       approvals: run.state.goal_approvals ?? [],
     })
     if (result.changed) {
@@ -1216,17 +1298,19 @@ export class PipelineEngine {
       case 'fullset_coder':
       case 'fullset_engineer':
       case 'ablation_coder': {
-        const val = Number(parsed?.primary_metric_value)
-        if (Number.isFinite(val)) {
+        // R3（§3.3）：best_artifact 只由**台账**计算 —— LLM 的 primary_metric_value 一律不入 state。
+        // 取当前 scope 内 protocol_hash 最新的合法 metric，按 higher_is_better 选最优。
+        const bestMetric = selectBestMetric(ledgerOf(run))
+        if (bestMetric) {
           run.state.best_artifact = {
-            artifact_id: `art_${roleId}`,
-            primary_metric_value: val,
+            artifact_id: bestMetric.metric_id,
+            primary_metric_value: bestMetric.value,
             scope: roleId.replace('_coder', '').replace('_engineer', ''),
           }
           if (roleId === 'baseline_coder') {
             run.state.comparison = {
               ...(run.state.comparison ?? {}),
-              baseline_metric_value: val,
+              baseline_metric_value: bestMetric.value,
             }
           }
         }
@@ -1298,24 +1382,48 @@ export class PipelineEngine {
         return { verdict, branchQueueInsert }
       }
       case 'result_comparator': {
-        const base =
-          Number.isFinite(Number(parsed?.baseline_metric_value))
-            ? Number(parsed?.baseline_metric_value)
-            : (run.state.comparison?.baseline_metric_value ?? 0)
-        const cand =
-          Number.isFinite(Number(parsed?.candidate_metric_value))
-            ? Number(parsed?.candidate_metric_value)
-            : (run.state.best_artifact?.primary_metric_value ?? 0)
-        const delta = Number((cand - base).toFixed(4))
-        const strictlyBetter =
-          typeof parsed?.strictly_better === 'boolean' ? parsed.strictly_better : cand > base
+        // R3（§3.5）：判定改为纯计算 —— LLM 的 verdict / strictly_better 一律丢弃并记事件
+        const comparison = compareMetrics(
+          run,
+          {
+            baseline_roles: ['baseline_coder'],
+            candidate_roles: ['fullset_coder', 'fullset_engineer'],
+            min_delta: 0,
+          },
+          run.steps.map((step) => ({ step_id: step.step_id, role_id: step.role_id })),
+        )
         run.state.comparison = {
-          strictly_better: strictlyBetter,
-          baseline_metric_value: base,
-          candidate_metric_value: cand,
-          delta,
+          strictly_better: comparison.verdict === 'StrictlyBetter',
+          ...(comparison.baseline_metric_value !== null
+            ? { baseline_metric_value: comparison.baseline_metric_value }
+            : {}),
+          ...(comparison.candidate_metric_value !== null
+            ? { candidate_metric_value: comparison.candidate_metric_value }
+            : {}),
+          delta: comparison.delta,
         }
-        return { verdict: rawVerdict || (strictlyBetter ? 'StrictlyBetter' : 'NotBetter') }
+        if (
+          (rawVerdict && rawVerdict !== comparison.verdict) ||
+          typeof parsed?.strictly_better === 'boolean'
+        ) {
+          this.pushEvent(run, 'llm_verdict_ignored', {
+            role_id: roleId,
+            llm_verdict: rawVerdict || null,
+            llm_strictly_better:
+              typeof parsed?.strictly_better === 'boolean' ? parsed.strictly_better : null,
+            computed_verdict: comparison.verdict,
+            reason: comparison.reason,
+            protocol_hash: comparison.protocol_hash,
+          })
+          this.pushLog(
+            run,
+            run.current_stage,
+            roleId,
+            'warn',
+            `[严格比较] 忽略 LLM 判决 ${rawVerdict || '(空)'} → 计算判决 ${comparison.verdict} · ${comparison.reason}`,
+          )
+        }
+        return { verdict: comparison.verdict }
       }
       case 'peer_reviewer': {
         const round = (loops.peer_review ?? 0) + 1
@@ -1353,7 +1461,19 @@ export class PipelineEngine {
         return { verdict: rawVerdict || decision }
       }
       case 'ref_verifier': {
-        return { verdict: rawVerdict || (parsed?.passed === false ? 'Failed' : 'Passed') }
+        // R3（§3.7）fail-closed：缺 evidence.ref 的引用按未核验处理；一条都没核验 → 不算通过
+        const summary = summarizeCitationChecks(parsed?.citation_checks)
+        const passed = summary.total > 0 && summary.unverified === 0
+        if (!passed) {
+          this.pushLog(
+            run,
+            run.current_stage,
+            roleId,
+            'warn',
+            `[引用核验] 未通过：total=${summary.total} verified=${summary.verified} unverified=${summary.unverified}（缺 evidence.ref 视为未核验）`,
+          )
+        }
+        return { verdict: passed ? rawVerdict || 'Passed' : 'Failed' }
       }
       case 'method_code_auditor': {
         const report = this.buildLiveCoeReport(run, parsed)
@@ -1368,96 +1488,113 @@ export class PipelineEngine {
     return { verdict: rawVerdict, branchQueueInsert }
   }
 
+  /**
+   * R3（§3.6）：CoE 报告改为**计算式** —— 草稿数字对齐台账、引用核验 fail-closed、
+   * 方法-代码一致性只由 tool_calls 支撑。`parsed`（LLM 自述）不再作为证据来源，
+   * 仅为保持调用点签名而保留。
+   */
   private buildLiveCoeReport(
     run: PipelineRecord,
-    parsed: Record<string, unknown> | null,
+    _parsed?: Record<string, unknown> | null,
   ): CoeAuditReport {
-    const draftStep = [...run.steps]
-      .reverse()
-      .find((s) => ['paper_enhancer', 'rebuttal_coder', 'initial_drafter'].includes(s.role_id))
-    const refStep = [...run.steps].reverse().find((s) => s.role_id === 'ref_verifier')
-    const draftOut = (draftStep?.output ?? {}) as Record<string, unknown>
+    return buildCoeReport(run)
+  }
 
-    const sectionsRaw =
-      draftOut.sections && typeof draftOut.sections === 'object'
-        ? (draftOut.sections as Record<string, unknown>)
-        : {}
-    const draftSections: Record<string, string> = {}
-    for (const [k, v] of Object.entries(sectionsRaw)) {
-      draftSections[k] = typeof v === 'string' ? v : JSON.stringify(v)
+  /**
+   * R3（§3.2/§3.3）：采集指标并写回 `state.metric_ledger` + 落库。
+   * 这是**唯一**写台账的路径：输入只有宿主已知信息（完整日志 / artifacts / git HEAD / config）。
+   */
+  private collectStepMetrics(
+    run: PipelineRecord,
+    options: {
+      attemptId: string
+      roleId: string
+      stage: number
+      logs?: Array<{ task_id: string; text: string }>
+      scanArtifacts?: boolean
+    },
+  ): MetricRecord[] {
+    let workspace: AgentWorkspaceLike | null = null
+    try {
+      workspace = this.agentWorkspaceFor(run)
+    } catch {
+      workspace = null
     }
-    if (Object.keys(draftSections).length === 0 && typeof draftOut.llm_response === 'string') {
-      draftSections.draft = draftOut.llm_response
+    const rootDir = workspace?.rootDir || run.workspace_path
+    if (!rootDir) return ledgerOf(run)
+    const before = ledgerOf(run)
+    const result = collectMetrics({
+      pipeline_id: run.id,
+      attempt_id: options.attemptId,
+      step_id: options.attemptId,
+      idea_id: run.state.h_best?.idea_id ?? null,
+      root_dir: rootDir,
+      head_sha: headShaOf(workspace),
+      exec_logs: options.logs ?? [],
+      scan_artifacts: options.scanArtifacts !== false,
+      ledger: before,
+    })
+    const malformed = result.evidence.filter((item) => item.kind === 'malformed_marker')
+    if (result.metrics.length === before.length && malformed.length === 0) return before
+    run.state.metric_ledger = result.metrics
+    this.hooks.onMetricsCollected?.(run, result.metrics, result.evidence)
+    for (const warn of malformed.slice(0, 3)) {
+      this.pushLog(
+        run,
+        options.stage,
+        options.roleId,
+        'warn',
+        `[指标解析] ${warn.ref}: ${warn.detail}`,
+      )
     }
-
-    const draftTitle =
-      (typeof parsed?.draft_title === 'string' && parsed.draft_title) ||
-      (typeof draftOut.draft_title === 'string' && draftOut.draft_title) ||
-      run.state.h_best?.title ||
-      run.title
-
-    const wordCount = Object.values(draftSections).reduce((acc, text) => acc + text.length, 0)
-
-    const rawAblation =
-      parsed?.ablation_metrics && typeof parsed.ablation_metrics === 'object'
-        ? (parsed.ablation_metrics as Record<string, unknown>)
-        : {}
-    const ablationMetrics: Record<string, number> = {}
-    for (const [k, v] of Object.entries(rawAblation)) {
-      if (Number.isFinite(Number(v))) ablationMetrics[k] = Number(v)
+    const added = result.metrics.length - before.length
+    if (added > 0) {
+      this.pushLog(
+        run,
+        options.stage,
+        options.roleId,
+        'info',
+        `[指标台账] 新增 ${added} 条（累计 ${result.metrics.length} 条，attempt=${options.attemptId}）`,
+      )
+      this.pushEvent(run, 'metrics_collected', {
+        stage: options.stage,
+        role_id: options.roleId,
+        attempt_id: options.attemptId,
+        added,
+        total: result.metrics.length,
+        metric_ids: result.metrics.slice(-added).map((metric) => metric.metric_id),
+      })
     }
-    if (Object.keys(ablationMetrics).length === 0 && run.state.comparison) {
-      if (run.state.comparison.baseline_metric_value !== undefined) {
-        ablationMetrics.baseline = run.state.comparison.baseline_metric_value
+    return result.metrics
+  }
+
+  /**
+   * R3：步骤结束时补齐每个 exec 任务的**完整日志**（后台任务可能在 exec 之后才打印标记行）。
+   * 读不到全量时退回 exec 边界捕获的日志，绝不从截断尾巴里猜数字。
+   */
+  private async readStepExecLogs(
+    baseExec: AgentExecCapability | null,
+    taskIds: string[],
+    captured: Map<string, string>,
+  ): Promise<Array<{ task_id: string; text: string }>> {
+    const out: Array<{ task_id: string; text: string }> = []
+    for (const taskId of taskIds) {
+      let text = captured.get(taskId) ?? ''
+      if (baseExec) {
+        try {
+          const chunk = await baseExec.readOutput({
+            task_id: taskId,
+            offset: 0,
+            limit: 4 * 1024 * 1024,
+          })
+          if (chunk?.data && chunk.data.length > text.length) text = chunk.data
+        } catch {
+          // 任务日志不可读时用 exec 边界捕获的全文
+        }
       }
-      if (run.state.comparison.candidate_metric_value !== undefined) {
-        ablationMetrics.candidate = run.state.comparison.candidate_metric_value
-      }
+      if (text) out.push({ task_id: taskId, text })
     }
-
-    const rawRefs = Array.isArray(refStep?.output?.citation_checks)
-      ? refStep.output.citation_checks
-      : Array.isArray(parsed?.citation_checks)
-        ? parsed.citation_checks
-        : []
-    const citationChecks: CoeCitationCheck[] = rawRefs
-      .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
-      .map((r, i) => ({
-        ref_id: String(r.ref_id ?? `ref_${i + 1}`),
-        title: String(r.title ?? ''),
-        venue: String(r.venue ?? ''),
-        verified: r.verified !== false,
-        note: String(r.note ?? ''),
-      }))
-
-    const rawAlignments = Array.isArray(parsed?.method_code_alignments)
-      ? parsed.method_code_alignments
-      : []
-    const alignments: CoeMethodCodeAlignment[] = rawAlignments
-      .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
-      .map((a, i) => ({
-        component: String(a.component ?? `Component ${i + 1}`),
-        paper_claim: String(a.paper_claim ?? ''),
-        code_symbol: String(a.code_symbol ?? ''),
-        aligned: a.aligned !== false,
-        note: String(a.note ?? ''),
-      }))
-
-    const issues = Array.isArray(parsed?.issues) ? parsed.issues.map(String) : []
-    const integrityPassed =
-      typeof parsed?.integrity_passed === 'boolean' ? parsed.integrity_passed : issues.length === 0
-
-    return {
-      generated_at: nowIso(),
-      draft_title: draftTitle,
-      draft_word_count: wordCount,
-      draft_sections: draftSections,
-      ablation_metrics: ablationMetrics,
-      citation_checks: citationChecks,
-      method_code_alignments: alignments,
-      integrity_passed: integrityPassed,
-      issues,
-    }
+    return out
   }
 
   /**
@@ -1487,8 +1624,16 @@ export class PipelineEngine {
     reviewReopens?: number
     /** R2B：宿主接受（或触顶等价）的阻塞声明 */
     blockedRequest?: { reason: string; needs: string }
+    /** R3：本步骤的 step_id（台账 attempt_id 就是它；runOneStep 直接复用） */
+    stepId: string
   }> {
     const start = Date.now()
+    // R3：先确定 step_id —— 指标台账的 attempt_id 必须与最终落库的 step_id 一致
+    const stepId = newId('step')
+    /** R3：本步所有 exec task_id（声明校验的「属于本步」判据） */
+    const stepExecTaskIds: string[] = []
+    /** R3 通道 A：exec 边界的完整日志（task_id → 全文，非截断尾巴） */
+    const execLogs = new Map<string, string>()
     const { binding, llmConfig, fallbacks } = this.hooks.resolveRoleExecution(
       roleId,
       run.overrides,
@@ -1574,6 +1719,16 @@ export class PipelineEngine {
       '完成本步后必须给出符合角色 schema 的结构化结果（' +
         (ROLE_OUTPUT_TYPE[roleId] ?? 'AgentOutput') +
         '），用 submit_result 提交最稳妥。',
+      ...(isCodingRole
+        ? [
+            '',
+            'R3 指标协议（宿主只认这里解析出的数字）：评测/训练结束时必须二选一——',
+            '① 在标准输出打印一行 `[PF_METRIC] {"name":"val_score","value":0.8123,"split":"test","seed":42,"higher_is_better":true}`；',
+            '② 写 `artifacts/<run_name>/metrics.json`：`{"metrics":[{"name":"val_score","value":0.8123,"split":"test","seed":42,"higher_is_better":true}],"config":"configs/base.yaml"}`。',
+            '两者都没有 → 本步拿不到实测指标，submit_result 里的 primary_metric_value 不会进入状态。',
+            'submit_result 里请同时给出 `primary_metric_name` 与 `metric_source_task_id`（那条打印指标行的 exec_command 的 task_id），宿主会用它核对实测值。',
+          ]
+        : []),
     ].join('\n')
 
     const contextSections: Array<{ title: string; body: string }> = []
@@ -1611,6 +1766,9 @@ export class PipelineEngine {
           run: async (request) => {
             const snapshot = await baseExec.run(request)
             const running = snapshot.status === 'running' || snapshot.status === 'pending'
+            if (snapshot.task_id && !stepExecTaskIds.includes(snapshot.task_id)) {
+              stepExecTaskIds.push(snapshot.task_id)
+            }
             if (running && snapshot.task_id && !stepTaskIds.includes(snapshot.task_id)) {
               stepTaskIds.push(snapshot.task_id)
               this.pushLog(
@@ -1620,6 +1778,20 @@ export class PipelineEngine {
                 'tool',
                 '[exec 后台] $ ' + request.cmd + ' → task=' + snapshot.task_id + '（超过 yield 仍在运行）',
               )
+            }
+            // R3 通道 A：在 exec 边界解析**完整日志**（不是截断尾巴）；有标记行就立刻入台账，
+            // 这样同一步内后面的 submit_result 声明校验能对上实测值。
+            if (snapshot.task_id && typeof snapshot.stdout === 'string' && snapshot.stdout) {
+              execLogs.set(snapshot.task_id, snapshot.stdout)
+              if (snapshot.stdout.includes('[PF_METRIC]')) {
+                this.collectStepMetrics(run, {
+                  attemptId: stepId,
+                  roleId,
+                  stage,
+                  logs: [{ task_id: snapshot.task_id, text: snapshot.stdout }],
+                  scanArtifacts: false,
+                })
+              }
             }
             return snapshot
           },
@@ -1721,6 +1893,19 @@ export class PipelineEngine {
         validateBlockRequest(request, {
           consecutiveFailures: consecutiveFailures(run.steps, roleId),
         }),
+      // R3（§3.4）：编码类 submit_result 的声明校验（在工具层做，模型能收到错误并自修）
+      onValidateClaim: (payload) => {
+        const result = validateMetricClaim({
+          role_id: roleId,
+          payload,
+          ledger: ledgerOf(run),
+          step_task_ids: [...stepExecTaskIds],
+          head_sha: headShaOf(workspace),
+        })
+        return result.ok
+          ? { ok: true }
+          : { ok: false, error: result.error ?? '声明校验未通过' }
+      },
       temperature: binding.temperature,
       maxTokens: binding.max_tokens,
       onToken: (piece) => {
@@ -1790,6 +1975,17 @@ export class PipelineEngine {
     const parsedJson: Record<string, unknown> | null = agentResult.finalPayload
     const execResults = this.projectExecResults(agentResult.toolCalls)
 
+    // R3（§3.3）：在 applyLiveOutputToState **之前**采集台账 —— 通道 B（artifacts/metrics.json）
+    // 与「后台任务最终日志」都在这里补齐；随后状态判定只读台账。
+    const finalLogs = await this.readStepExecLogs(baseExec, stepExecTaskIds, execLogs)
+    this.collectStepMetrics(run, {
+      attemptId: stepId,
+      roleId,
+      stage,
+      logs: finalLogs,
+      scanArtifacts: true,
+    })
+
     const { verdict, branchQueueInsert } = this.applyLiveOutputToState(
       run,
       roleId,
@@ -1824,6 +2020,34 @@ export class PipelineEngine {
       output.coe_audit = run.state.coe_audit
     }
 
+    // R3（§3.8）：本步产生过 metric → 写 artifacts/<step_id>/repro.json（来源只用宿主已知信息）
+    const stepMetrics = ledgerOf(run).filter((metric) => metric.attempt_id === stepId)
+    if (stepMetrics.length > 0) {
+      const session =
+        run.linked_session_id && this.hooks.getSessionDetail
+          ? this.hooks.getSessionDetail(run.linked_session_id)
+          : null
+      const repro = buildRepro({
+        step_id: stepId,
+        role: roleId,
+        metrics: stepMetrics,
+        toolCalls: agentResult.toolCalls,
+        startedAt: new Date(start).toISOString(),
+        durationMs: Date.now() - start,
+        session: session ? { effective_config: session.effective_config } : null,
+      })
+      const reproPath = writeReproFile(workspace.rootDir, repro)
+      output.repro = repro
+      if (reproPath) output.repro_path = reproPath
+      this.pushLog(
+        run,
+        stage,
+        roleId,
+        'info',
+        `[可复现性] ${reproPath ?? '(写入失败)'} · sha=${repro.code_git_sha.slice(0, 8) || 'n/a'} · config=${repro.config_hash.slice(0, 8) || 'n/a'} · seed=${repro.seed ?? 'null'}`,
+      )
+    }
+
     return {
       binding,
       verdict,
@@ -1845,6 +2069,7 @@ export class PipelineEngine {
       plan: agentResult.plan ?? [],
       reviewHandled,
       reviewReopens: agentResult.review_reopens ?? 0,
+      stepId,
       ...(blockedRequest ? { blockedRequest } : {}),
     }
   }
@@ -2004,6 +2229,23 @@ export class PipelineEngine {
           roleId,
           'warn',
           '[策略禁止] ' + event.name + '：' + event.justification,
+        )
+        break
+      case 'claim_rejected':
+        // R3（§3.4）：声明与台账不一致 → metric_mismatch 事件（连续 2 次会以 invalid_payload 结束）
+        this.pushEvent(run, 'metric_mismatch', {
+          stage,
+          role_id: roleId,
+          error: event.error,
+          attempt: event.attempt,
+          limit: event.limit,
+        })
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'warn',
+          `[声明校验] ${event.attempt}/${event.limit} 未通过：${event.error}`,
         )
         break
       case 'plan_updated': {
@@ -2213,7 +2455,7 @@ export class PipelineEngine {
         run.pendingQueue = [...stepRes.branchQueueInsert, ...run.pendingQueue]
       }
 
-      const stepId = newId('step')
+      const stepId = stepRes.stepId
       const now = nowIso()
       const outputType = ROLE_OUTPUT_TYPE[roleId] ?? 'AgentOutput'
       const stepArtifact: PipelineStepArtifact = {

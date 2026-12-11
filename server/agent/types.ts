@@ -430,6 +430,12 @@ export interface AgentReviewSnapshot {
  */
 export type AgentReviewGate = (snapshot: AgentReviewSnapshot) => Promise<'continue' | 'finish'>
 
+/** R3（§3.4）：`submit_result` 声明校验的结果（ok=false 时 error 会回灌给模型） */
+export interface ClaimCheckResult {
+  ok: boolean
+  error?: string
+}
+
 export interface AgentStepInput {
   run: PipelineRunRef
   role: RoleManifest
@@ -457,6 +463,10 @@ export interface AgentStepInput {
   goal?: AgentGoalView
   /** R2B 手动审阅闸门（缺省=全自动，自停即结束） */
   reviewGate?: AgentReviewGate
+  /** R3：编码类 submit_result 的声明校验（宿主实现；缺省不校验） */
+  onValidateClaim?: (
+    payload: Record<string, unknown>,
+  ) => ClaimCheckResult | Promise<ClaimCheckResult>
   /** R2B 阻塞声明的宿主校验（缺省=接受，便于独立测试） */
   onBlockedRequest?: (
     request: { reason: string; needs: string },
@@ -538,6 +548,13 @@ export type AgentEvent =
   | { type: 'review_requested'; turns: number; tool_calls: number; payload_ready: boolean }
   | { type: 'review_reopened'; reopens: number }
   | { type: 'prompt_injection_suspected'; where: string }
+  | {
+      /** R3：声明与台账不一致（连续 2 次 → 步骤以 invalid_payload 结束） */
+      type: 'claim_rejected'
+      error: string
+      attempt: number
+      limit: number
+    }
   | {
       type: 'agent_step_finished'
       finish_reason: AgentFinishReason | 'error'

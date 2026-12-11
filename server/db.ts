@@ -16,6 +16,7 @@ import type {
   TimelineEventView,
 } from '../frontend/src/api/types'
 import type { SerializedPipelineRecord } from './pipelineEngine'
+import type { EvidenceRecord, MetricRecord } from './evidence/types'
 import type { PipelineGoal } from './pipeline/goal'
 
 export interface DbProfileRow extends LLMProfileView {
@@ -324,6 +325,42 @@ export class PaperFactoryDb {
       CREATE INDEX IF NOT EXISTS idx_pipeline_steps_pipe ON pipeline_steps(pipeline_id, step_index);
       CREATE INDEX IF NOT EXISTS idx_pipeline_events_pipe ON pipeline_events(pipeline_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_pipeline_goals_pipe ON pipeline_goals(pipeline_id);
+
+      -- R3 · 指标台账（§3.3；只新增表，不改旧表）
+      CREATE TABLE IF NOT EXISTS pipeline_metrics (
+        metric_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        step_id TEXT,
+        idea_id TEXT,
+        name TEXT NOT NULL,
+        value REAL NOT NULL,
+        higher_is_better INTEGER NOT NULL,
+        split TEXT NOT NULL,
+        seed INTEGER,
+        config_hash TEXT NOT NULL,
+        code_git_sha TEXT NOT NULL,
+        protocol_hash TEXT NOT NULL,
+        source TEXT NOT NULL,
+        source_ref TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_metrics_pipe ON pipeline_metrics(pipeline_id, created_at);
+
+      -- R3 · 证据台账（§3.1；指向 metric / task_id / 文件 / git sha）
+      CREATE TABLE IF NOT EXISTS pipeline_evidence (
+        evidence_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        step_id TEXT,
+        metric_id TEXT,
+        kind TEXT NOT NULL,
+        ref TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_evidence_pipe ON pipeline_evidence(pipeline_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_evidence_metric ON pipeline_evidence(metric_id);
     `)
   }
 
@@ -1232,6 +1269,128 @@ export class PaperFactoryDb {
       )
   }
 
+  // -------------------------------------------------------------------------
+  // R3 · 指标台账 / 证据台账（pipeline_metrics / pipeline_evidence）
+  // -------------------------------------------------------------------------
+
+  /** 幂等 upsert（同 metric_id 覆盖；台账只增不改旧表） */
+  upsertPipelineMetric(metric: MetricRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO pipeline_metrics (metric_id, pipeline_id, step_id, idea_id, name, value, higher_is_better, split, seed, config_hash, code_git_sha, protocol_hash, source, source_ref, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(metric_id) DO UPDATE SET
+           name = excluded.name,
+           value = excluded.value,
+           higher_is_better = excluded.higher_is_better,
+           split = excluded.split,
+           seed = excluded.seed,
+           config_hash = excluded.config_hash,
+           code_git_sha = excluded.code_git_sha,
+           protocol_hash = excluded.protocol_hash,
+           source = excluded.source,
+           source_ref = excluded.source_ref`,
+      )
+      .run(
+        sqlStr(metric.metric_id),
+        sqlStr(metric.pipeline_id),
+        sqlOptStr(metric.attempt_id),
+        sqlOptStr(metric.idea_id),
+        sqlStr(metric.name),
+        sqlNum(metric.value, 0),
+        metric.higher_is_better ? 1 : 0,
+        sqlStr(metric.split, 'test'),
+        sqlOptNum(metric.seed),
+        sqlStr(metric.config_hash),
+        sqlStr(metric.code_git_sha),
+        sqlStr(metric.protocol_hash),
+        sqlStr(metric.source, 'stdout_marker'),
+        sqlStr(metric.source_ref),
+        sqlStr(metric.created_at),
+      )
+  }
+
+  upsertPipelineMetrics(metrics: MetricRecord[]): void {
+    if (metrics.length === 0) return
+    this.runTransaction(() => {
+      for (const metric of metrics) this.upsertPipelineMetric(metric)
+    })
+  }
+
+  /** 按 pipeline 读取台账（与 `state.metric_ledger` 同序：created_at ASC, rowid ASC） */
+  loadPipelineMetrics(pipelineId?: string): MetricRecord[] {
+    const rows = (
+      pipelineId
+        ? this.db
+            .prepare('SELECT * FROM pipeline_metrics WHERE pipeline_id = ? ORDER BY created_at ASC, rowid ASC')
+            .all(sqlStr(pipelineId))
+        : this.db.prepare('SELECT * FROM pipeline_metrics ORDER BY created_at ASC, rowid ASC').all()
+    ) as Array<Record<string, unknown>>
+    return rows.map((r) => ({
+      metric_id: String(r.metric_id),
+      pipeline_id: String(r.pipeline_id),
+      idea_id: r.idea_id === null || r.idea_id === undefined ? null : String(r.idea_id),
+      attempt_id: String(r.step_id ?? ''),
+      name: String(r.name),
+      value: sqlNum(r.value, 0),
+      higher_is_better: Number(r.higher_is_better ?? 1) !== 0,
+      split: String(r.split ?? 'test'),
+      seed: sqlOptNum(r.seed),
+      config_hash: String(r.config_hash ?? ''),
+      code_git_sha: String(r.code_git_sha ?? ''),
+      protocol_hash: String(r.protocol_hash ?? ''),
+      source: r.source === 'metrics_file' ? 'metrics_file' : 'stdout_marker',
+      source_ref: String(r.source_ref ?? ''),
+      created_at: String(r.created_at ?? ''),
+    }))
+  }
+
+  upsertPipelineEvidence(record: EvidenceRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO pipeline_evidence (evidence_id, pipeline_id, step_id, metric_id, kind, ref, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(evidence_id) DO UPDATE SET
+           kind = excluded.kind,
+           ref = excluded.ref,
+           detail = excluded.detail`,
+      )
+      .run(
+        sqlStr(record.evidence_id),
+        sqlStr(record.pipeline_id),
+        sqlOptStr(record.step_id),
+        sqlOptStr(record.metric_id),
+        sqlStr(record.kind, 'warn'),
+        sqlStr(record.ref),
+        sqlStr(record.detail),
+        sqlStr(record.created_at),
+      )
+  }
+
+  upsertPipelineEvidenceBatch(records: EvidenceRecord[]): void {
+    if (records.length === 0) return
+    this.runTransaction(() => {
+      for (const record of records) this.upsertPipelineEvidence(record)
+    })
+  }
+
+  loadPipelineEvidence(pipelineId: string, limit = 2000): EvidenceRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM pipeline_evidence WHERE pipeline_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?',
+      )
+      .all(sqlStr(pipelineId), sqlNum(limit, 2000)) as Array<Record<string, unknown>>
+    return rows.map((r) => ({
+      evidence_id: String(r.evidence_id),
+      pipeline_id: String(r.pipeline_id),
+      step_id: r.step_id === null || r.step_id === undefined ? null : String(r.step_id),
+      metric_id: r.metric_id === null || r.metric_id === undefined ? null : String(r.metric_id),
+      kind: String(r.kind ?? 'warn') as EvidenceRecord['kind'],
+      ref: String(r.ref ?? ''),
+      detail: String(r.detail ?? ''),
+      created_at: String(r.created_at ?? ''),
+    }))
+  }
   close(): void {
     try {
       this.db.close()

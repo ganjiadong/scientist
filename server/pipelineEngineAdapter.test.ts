@@ -68,15 +68,24 @@ test('pipelineEngine 适配层：工具循环 → step.tool_calls / container_ex
           toolCall('call_4', 'submit_result', {
             summary: '把优化器换成 AdamW 并跑通子集实验',
             primary_metric: 'val_score',
+            primary_metric_name: 'val_score',
             primary_metric_value: 0.88,
+            metric_source_task_id: 'task_ok',
             notes: 'one exec failed then fixed',
           }),
         ],
       },
+
     ])
 
     const execQueue: AgentExecSnapshot[] = [
-      snapshot({ task_id: 'task_ok', status: 'succeeded', exit_code: 0, stdout: 'epoch 1: loss=0.9\n' }),
+      snapshot({
+        task_id: 'task_ok',
+        status: 'succeeded',
+        exit_code: 0,
+        stdout:
+          'epoch 1: loss=0.9\n[PF_METRIC] {"name":"val_score","value":0.88,"split":"test","seed":42,"higher_is_better":true}\n',
+      }),
       snapshot({
         task_id: 'task_fail',
         status: 'failed',

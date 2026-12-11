@@ -43,6 +43,8 @@ import type { PolicyDecision, RegisteredTool, ToolResult } from './types'
 
 /** 自停时结构化解析失败的最多纠正次数（§3.1） */
 export const MAX_SELF_STOP_CORRECTIONS = 2
+/** R3（§3.4）：声明校验连续失败上限（触顶 → 步骤 invalid_payload，绝无「回退到声明值」路径） */
+export const MAX_CLAIM_FAILURES = 2
 /** 连续相同 (name, canonical args) 次数上限（§3.7） */
 export const NO_PROGRESS_REPEAT_LIMIT = 3
 /** 粗暴上下文截断：保留最近 N 条消息（R5 换成真压缩） */
@@ -277,6 +279,8 @@ interface TerminalOutcome {
   accepted: boolean
   payload: Record<string, unknown> | null
   result: ToolCallRecord
+  /** R3：声明校验失败时的具体错误（会回灌模型；连续 2 次 → invalid_payload） */
+  claimError?: string
 }
 
 async function handleTerminalCall(
@@ -287,6 +291,8 @@ async function handleTerminalCall(
     turn: number
     policy: AgentStepInput['policy']
     tool?: RegisteredTool
+    /** R3（§3.4）：编码类 submit_result 的声明校验（宿主注入） */
+    onValidateClaim?: AgentStepInput['onValidateClaim']
   },
 ): Promise<TerminalOutcome> {
   const startedAt = Date.now()
@@ -316,9 +322,29 @@ async function handleTerminalCall(
   if (call.name === SUBMIT_RESULT_NAME) {
     const validation = validateRolePayload(call.arguments ?? {}, options.role.output_schema)
     if (validation.ok) {
+      // R3（§3.4）：声明校验 —— 数字必须能反查到本步台账，否则回灌具体错误让模型自修
+      const payload = validation.payload ?? {}
+      if (options.onValidateClaim) {
+        const claim = await options.onValidateClaim(payload)
+        if (!claim.ok) {
+          return {
+            accepted: false,
+            payload: null,
+            claimError: claim.error ?? '声明校验未通过',
+            result: record({
+              ok: false,
+              content: `submit_result 声明校验未通过：${claim.error ?? ''}`,
+              error_kind: 'invalid_payload',
+              hint:
+                '用实测值重写 primary_metric_value，并补上 metric_source_task_id（打印指标行的 exec_command 的 task_id）；' +
+                '如果评测代码没有打印 [PF_METRIC] 或写 artifacts/**/metrics.json，请先补上再重跑。',
+            }),
+          }
+        }
+      }
       return {
         accepted: true,
-        payload: validation.payload ?? null,
+        payload,
         result: record({ ok: true, content: 'submit_result 已接受，本步结束。' }),
       }
     }
@@ -433,6 +459,8 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
   let goalContinuations = 0
   /** R2B：手动模式下同一 attempt 被重开的次数（tool 历史与 plan 不丢） */
   let reviewReopens = 0
+  /** R3：声明校验连续失败次数 */
+  let claimFailures = 0
   /** R2B：宿主已接受的阻塞声明 */
   let blockedRequest: { reason: string; needs: string } | null = null
 
@@ -654,6 +682,7 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
           turn,
           policy: input.policy,
           ...(toolByName.get(call.name) ? { tool: toolByName.get(call.name) } : {}),
+          ...(input.onValidateClaim ? { onValidateClaim: input.onValidateClaim } : {}),
         })
         records.push(outcome.result)
         totalToolCalls += 1
@@ -663,7 +692,22 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
             call.name === FINISH_NAME ? 'finish' : 'submit_result',
           )
         }
-        void outcome.result
+        // R3（§3.4）：声明校验失败 → 回灌具体错误；连续 2 次 → 步骤以 invalid_payload 结束
+        if (outcome.claimError) {
+          claimFailures += 1
+          emit({
+            type: 'claim_rejected',
+            error: outcome.claimError,
+            attempt: claimFailures,
+            limit: MAX_CLAIM_FAILURES,
+          })
+          if (claimFailures >= MAX_CLAIM_FAILURES) {
+            return fail(
+              'invalid_payload',
+              `声明校验连续失败 ${claimFailures} 次（上限 ${MAX_CLAIM_FAILURES}）：${outcome.claimError}`,
+            )
+          }
+        }
         failedResults.push({
           call_id: outcome.result.call_id,
           ok: false,

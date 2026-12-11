@@ -737,6 +737,28 @@ export interface PipelineEventView {
   created_at: string
 }
 
+/**
+ * R3 · 指标台账条目（§3.2；宿主解析器是唯一写者，Claim 永远不能写进这里）
+ * 字段与 `server/evidence/types.ts::MetricRecord` 一一对应。
+ */
+export interface PipelineMetricView {
+  metric_id: string
+  pipeline_id?: string
+  idea_id?: string | null
+  attempt_id: string
+  name: string
+  value: number
+  higher_is_better: boolean
+  split: string
+  seed: number | null
+  config_hash: string
+  code_git_sha: string
+  protocol_hash: string
+  source: 'stdout_marker' | 'metrics_file'
+  source_ref: string
+  created_at: string
+}
+
 export interface CoeCitationCheck {
   ref_id: string
   title: string
@@ -763,6 +785,14 @@ export interface CoeAuditReport {
   method_code_alignments: CoeMethodCodeAlignment[]
   integrity_passed: boolean
   issues: string[]
+  /** R3：以下字段由宿主计算（只增字段，旧记录可能缺省） */
+  numbers_found?: number
+  numbers_aligned?: number
+  unmatched_numbers?: Array<{ raw: string; context: string }>
+  citation_verified?: number
+  citation_unverified?: number
+  /** computed = 由台账计算；legacy = 旧 run 无台账，跳过数字对齐 */
+  generated_by?: 'computed' | 'legacy'
 }
 
 // ---------------------------------------------------------------------------
@@ -871,6 +901,8 @@ export interface PipelineStateSnapshot {
   goal_context_signature?: string | null
   /** R2B：宿主记录的显式用户批准（acceptance: user_approved 用） */
   goal_approvals?: string[]
+  /** R3：指标台账镜像（宿主解析器写入；只增字段，旧记录缺省为空） */
+  metric_ledger?: PipelineMetricView[]
 }
 
 export interface PipelineDetailResponse extends PipelineView {

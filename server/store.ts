@@ -232,6 +232,15 @@ export class ScientistStore {
           console.error('[Paper Factory] Failed to persist pipeline goal:', err)
         }
       },
+      // R3：指标台账 / 证据台账落库（幂等 upsert；不改 pipelines / pipeline_steps 旧表）
+      onMetricsCollected: (_run, metrics, evidence) => {
+        try {
+          this.db.upsertPipelineMetrics(metrics)
+          this.db.upsertPipelineEvidenceBatch(evidence)
+        } catch (err) {
+          console.error('[Paper Factory] Failed to persist pipeline metrics:', err)
+        }
+      },
       onTaskResetWorkspace: (run, cleanCodeWorkspace) =>
         this.resetTaskWorkspaceDir(run, Boolean(cleanCodeWorkspace)),
       onLogAppended: (runId, entry) => {
