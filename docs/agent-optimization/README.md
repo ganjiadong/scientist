@@ -174,6 +174,6 @@ export type PolicyDecision = { decision: 'allow' } | { decision: 'prompt'; justi
 | R3 | 证据链与指标落地 | ✅ 完成 | 2026-12-11 | commit `dfaa52f`；复核：typecheck 0 / test **149 pass** / build 0；红线 grep 通过（无 LLM 数字直赋，唯一写入 `primary_metric_value: bestMetric.value`；`state.integrity` 仅来自计算式 `buildCoeReport`；引用判定为 `verified===true && evidence.ref`）；前端纯新增 162 行 0 删除 |
 | R4 | 控制面状态机与门禁 | ✅ 完成 | 2026-12-11 | commit `62ac21e`；复核：typecheck 0 / test **173 pass** / build 0；**§3.3 表 48 行 → 逐行断言 48 行**（断言 kind/nodes/status/scope，非仅计数）；legacy/v2 双重分流（env + `workflow_version`）；`pipelineEngineAdapter.test.ts` 未改（0 行变更）；事故核查：全仓 0 个 U+FFFD，24 行删除全部为预期（Omit/loops 作用域化/branchQueueInsert→deferTransitions/stepOnce） |
 | R5 | 上下文与成本预算 | ✅ 完成 | 2026-12-11 | commit `4ecb261`（59 文件 +4866/−390，删除主要是 `roles.ts` 383→68 行搬迁）；复核：typecheck 0 / test **207 pass** / build 0 / node 扫 U+FFFD 全 false；`registry: 26 个 default_system_prompt 与 git HEAD 的 roles.ts 逐字相同` **PASS**；goal 预算已接上（`goalBudgetsFromConfig` L167 → create L829 / restart L939；`usage_limited`/`budget_limited` L2544-2547） |
-| R6 | 沙箱与命令策略 | 🔄 收尾中 | | 核心已入库 `a348a8a`（63 条规则单一真相、三档权限、`/share:ro`、DNS 过滤、审计表；复核 251 tests 全绿 / 0 U+FFFD / `runtime/policy.ts` 已无规则定义）；收尾委派 `871f56a3`：审批 resolve REST（原缺口会挂到超时）、审计列表+策略页签、`share_pull/push`、`.env`+README 安全模型 |
-| R7 | 可观测性与持久化 | ☐ 未开始 | | |
+| R6 | 沙箱与命令策略 | ✅ 完成 | 2026-12-11 | 核心 `a348a8a` + 收尾 `cd59186`；复核：typecheck 0 / test **263 pass** / build 0 / 0 U+FFFD；规则单一真相已验（63 条，`runtime/policy.ts` 0 条规则定义）；**我另修一处真实缺陷**：`dnsFilterEnabled` 原默认 `true` 而解析器从未启动 → 新容器会拿到没人监听的 `--dns`（DNS 全废），已改为显式 `1/on` 才启用并同步测试与 `.env.example` |
+| R7 | 可观测性与持久化 | 🔄 进行中 | | 委派 `5f2c70c4`；基线 `cd59186`；硬约束：`state_json` 本轮**继续双写**，读路径用 `PAPER_FACTORY_STATE_SOURCE=json|events` 灰度；前端拆分只搬不改 |
 | R8 | 多智能体拓扑 | ☐ 未开始 | | |
