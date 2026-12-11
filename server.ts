@@ -833,6 +833,70 @@ function createApiRouter(): express.Router {
     })
   })
 
+  // -------------------------------------------------------------------------
+  // R7（§3.7 / §3.4）：事件时间轴 / 回放 / 状态差异 / 工具调用（只读，只增端点）
+  // -------------------------------------------------------------------------
+
+  router.get('/pipelines/:runId/timeline', (req, res) => {
+    if (!store.pipelines.get(req.params.runId)) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const fromSeq = Number(req.query.from_seq ?? 0)
+    const limit = Number(req.query.limit ?? 100)
+    res.json(
+      store.listPipelineTimeline(
+        req.params.runId,
+        Number.isFinite(fromSeq) ? fromSeq : 0,
+        Number.isFinite(limit) ? limit : 100,
+      ),
+    )
+  })
+
+  router.get('/pipelines/:runId/replay', (req, res) => {
+    if (!store.pipelines.get(req.params.runId)) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const uptoSeq = Number(req.query.upto_seq ?? 0)
+    res.json(store.replayPipeline(req.params.runId, Number.isFinite(uptoSeq) ? uptoSeq : 0))
+  })
+
+  router.get('/pipelines/:runId/replay/diff', (req, res) => {
+    if (!store.pipelines.get(req.params.runId)) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const seqA = Number(req.query.seq_a ?? 0)
+    const seqB = Number(req.query.seq_b ?? 0)
+    if (!Number.isFinite(seqA) || !Number.isFinite(seqB)) {
+      res.status(422).json({ detail: 'seq_a 与 seq_b 必须是数字' })
+      return
+    }
+    res.json(store.replayDiff(req.params.runId, seqA, seqB))
+  })
+
+  router.get('/pipelines/:runId/tool-calls', (req, res) => {
+    if (!store.pipelines.get(req.params.runId)) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const rawOk = req.query.ok
+    const ok =
+      rawOk === undefined || rawOk === ''
+        ? null
+        : String(rawOk) === '1' || String(rawOk).toLowerCase() === 'true'
+    const limit = Number(req.query.limit ?? 500)
+    res.json(
+      store.listRunToolCalls(req.params.runId, {
+        node: typeof req.query.node === 'string' && req.query.node ? req.query.node : null,
+        name: typeof req.query.name === 'string' && req.query.name ? req.query.name : null,
+        ok,
+        limit: Number.isFinite(limit) ? limit : 500,
+      }),
+    )
+  })
+
   // Unmatched /api/v1/* must always return 404 JSON
   router.use((req, res) => {
     res.status(404).json({ detail: `Not Found: ${req.originalUrl}` })
@@ -842,8 +906,14 @@ function createApiRouter(): express.Router {
 }
 
 async function startServer(): Promise<void> {
+  // R7（§3.6 第 3 步）：容器对账（已有逻辑保留）
   await store.reconcileContainers().catch((err) => {
     console.warn('[Paper Factory] Container reconciliation warning:', err)
+  })
+  // R7（§3.6 第 2/4/5/6 步）：孤儿 exec 任务 → orphaned（并 kill）；running run → paused
+  // （reason=服务重启中断）；过期审批 → denied。**明确禁止自动续跑**。
+  await store.runStartupReconcile().catch((err) => {
+    console.warn('[Paper Factory] Startup reconcile warning:', err)
   })
   const app = express()
   app.set('trust proxy', true)
@@ -876,6 +946,12 @@ async function startServer(): Promise<void> {
   })
 
   app.use(express.json({ limit: '10mb' }))
+  // R7（§3.8）：Prometheus 文本指标（手写序列化，零依赖）
+  app.get('/metrics', (_req, res) => {
+    res.type('text/plain; version=0.0.4; charset=utf-8')
+    res.send(store.metricsText())
+  })
+
   app.use('/api/v1', createApiRouter())
 
   // Error handler for API errors

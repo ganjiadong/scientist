@@ -489,6 +489,19 @@ EOF
 }
 
 # ------------------------------------------------------------------------------
+# R7（§3.10）数据保留 / 归档：事件 payload 压缩 + 日志归档 + tool_calls args 归档
+#   ./deploy.sh compact           # 按 30 天窗口执行
+#   ./deploy.sh compact --dry-run # 只统计不落盘（不改既有子命令行为）
+# ------------------------------------------------------------------------------
+cmd_compact() {
+  check_node
+  load_env
+  info "执行数据保留（事件 payload >4KB 压缩 / 日志 30 天归档 / tool_calls args >8KB 归档）..."
+  ( cd "$ROOT_DIR" && PAPER_FACTORY_STORAGE_ROOT="$STORAGE_ROOT" node --import tsx scripts/compact-db.ts "$@" )
+  ok "compaction 完成"
+}
+
+# ------------------------------------------------------------------------------
 # 主入口
 # ------------------------------------------------------------------------------
 ACTION="${1:-install}"
@@ -545,8 +558,11 @@ case "$ACTION" in
     check_node
     setup_systemd
     ;;
+  compact)
+    cmd_compact "${@:2}"
+    ;;
   *)
-    echo "用法: $0 {install|start|stop|restart|status|logs|build|systemd}"
+    echo "用法: $0 {install|start|stop|restart|status|logs|build|systemd|compact}"
     exit 1
     ;;
 esac

@@ -466,6 +466,54 @@ export class PaperFactoryDb {
 
       CREATE INDEX IF NOT EXISTS idx_policy_decisions_pipe ON policy_decisions(pipeline_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_approvals_pipe ON approvals(pipeline_id, created_at);
+
+      -- R7 · 事件序号（§3.2；per-pipeline 单调，UPDATE ... RETURNING 原子自增）
+      CREATE TABLE IF NOT EXISTS pipeline_seq (
+        pipeline_id TEXT PRIMARY KEY,
+        last_seq INTEGER NOT NULL DEFAULT 0
+      );
+
+      -- R7 · 工具调用记录（§3.4；事件流之外供查询的投影）
+      CREATE TABLE IF NOT EXISTS tool_calls (
+        tool_call_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        attempt_id TEXT,
+        step_id TEXT,
+        node_id TEXT,
+        scope_key TEXT,
+        seq_in_step INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        args_json TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        exit_code INTEGER,
+        duration_ms INTEGER,
+        output_bytes INTEGER,
+        truncated INTEGER DEFAULT 0,
+        spill_path TEXT,
+        policy_decision TEXT,
+        error_hint TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tool_calls_pipe ON tool_calls(pipeline_id, seq_in_step);
+      CREATE INDEX IF NOT EXISTS idx_tool_calls_attempt ON tool_calls(attempt_id);
+
+      -- R7 · 变更账本（§3.5；不可变追加，revision 为 run 内同文件修改序号）
+      CREATE TABLE IF NOT EXISTS file_changes (
+        change_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        change TEXT NOT NULL,
+        before_sha TEXT,
+        after_sha TEXT,
+        lines_added INTEGER NOT NULL DEFAULT 0,
+        lines_removed INTEGER NOT NULL DEFAULT 0,
+        revision INTEGER NOT NULL DEFAULT 1,
+        by_role_id TEXT,
+        source TEXT NOT NULL DEFAULT 'tool',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_file_changes_pipe ON file_changes(pipeline_id, attempt_id);
     `)
     // R4（§3.10）：旧库增量列（CREATE 里已带默认值，这里兜已有表）
     this.ensureColumn('pipelines', 'workflow_version', 'INTEGER NOT NULL DEFAULT 1')
@@ -475,6 +523,19 @@ export class PaperFactoryDb {
     this.ensureColumn('pipeline_steps', 'completion_tokens', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('pipeline_steps', 'cached_tokens', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('pipeline_steps', 'cost_usd', 'REAL NOT NULL DEFAULT 0')
+    // R7（§3.2）：`pipeline_events` 从「整块快照」升级为「追加事件流」——只加列，不动旧行
+    this.ensureColumn('pipeline_events', 'seq', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('pipeline_events', 'attempt_id', 'TEXT')
+    this.ensureColumn('pipeline_events', 'node_id', 'TEXT')
+    this.ensureColumn('pipeline_events', 'scope_key', 'TEXT')
+    this.ensureColumn('pipeline_events', 'schema_version', 'INTEGER NOT NULL DEFAULT 1')
+    try {
+      this.db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_pipeline_events_seq ON pipeline_events(pipeline_id, seq)',
+      )
+    } catch (err) {
+      console.error('[Paper Factory] pipeline_events(seq) 建索引失败:', err)
+    }
   }
 
   /** 幂等补列（`ALTER TABLE ... ADD COLUMN`；已存在则跳过） */
@@ -1249,7 +1310,7 @@ export class PaperFactoryDb {
       message: string
     }>
     const eventRows = this.db
-      .prepare('SELECT * FROM pipeline_events ORDER BY created_at ASC')
+      .prepare('SELECT * FROM pipeline_events ORDER BY pipeline_id ASC, seq ASC, created_at ASC, rowid ASC')
       .all() as Array<{
       id: string
       pipeline_id: string
@@ -1461,7 +1522,8 @@ export class PaperFactoryDb {
         )
       }
 
-      this.db.prepare('DELETE FROM pipeline_events WHERE pipeline_id = ?').run(sqlStr(run.id))
+      // R7（§3.2）：**不再整块覆盖**事件表 —— 追加写是唯一真相。这里只补写内存里有、
+      // 库里还没有的行（`INSERT OR IGNORE`；事件 id 与内存 `PipelineEventView.id` 一致）。
       const evStmt = this.db.prepare(
         `INSERT OR IGNORE INTO pipeline_events (id, pipeline_id, event_type, payload_json, created_at)
          VALUES (?, ?, ?, ?, ?)`,
@@ -1607,7 +1669,13 @@ export class PaperFactoryDb {
   }
 
   deletePipeline(runId: string): void {
-    this.db.prepare('DELETE FROM pipelines WHERE id = ?').run(sqlStr(runId))
+    this.runTransaction(() => {
+      // R7：新增表没有外键级联（迁移期不便加约束），显式清理
+      this.db.prepare('DELETE FROM tool_calls WHERE pipeline_id = ?').run(sqlStr(runId))
+      this.db.prepare('DELETE FROM file_changes WHERE pipeline_id = ?').run(sqlStr(runId))
+      this.db.prepare('DELETE FROM pipeline_seq WHERE pipeline_id = ?').run(sqlStr(runId))
+      this.db.prepare('DELETE FROM pipelines WHERE id = ?').run(sqlStr(runId))
+    })
   }
 
   appendPipelineLog(runId: string, entry: PipelineLogEntry): void {
@@ -1749,6 +1817,427 @@ export class PaperFactoryDb {
       created_at: String(r.created_at ?? ''),
     }))
   }
+  // -------------------------------------------------------------------------
+  // R7（§3.2）事件流：`pipeline_events` 追加写 + per-pipeline 单调 seq
+  // -------------------------------------------------------------------------
+
+  /**
+   * 取该 pipeline 的下一个 `seq`（`pipeline_seq` 表 `UPDATE ... RETURNING`，原子自增）。
+   * 不用时间戳排序：同一毫秒内的多条事件顺序不可靠。
+   */
+  nextPipelineSeq(pipelineId: string): number {
+    try {
+      const row = this.db
+        .prepare(
+          `INSERT INTO pipeline_seq (pipeline_id, last_seq) VALUES (?, 1)
+           ON CONFLICT(pipeline_id) DO UPDATE SET last_seq = last_seq + 1
+           RETURNING last_seq`,
+        )
+        .get(sqlStr(pipelineId)) as { last_seq?: number } | undefined
+      if (row && Number.isFinite(Number(row.last_seq))) return Number(row.last_seq)
+    } catch {
+      /* 老 SQLite 无 RETURNING：退回 max(seq)+1 */
+    }
+    const fallback = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM pipeline_events WHERE pipeline_id = ?')
+      .get(sqlStr(pipelineId)) as { s?: number } | undefined
+    return Number(fallback?.s ?? 0) + 1
+  }
+
+  /** 当前已用的最大 seq（投影/回放用；0 表示没有事件流） */
+  maxPipelineSeq(pipelineId: string): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM pipeline_events WHERE pipeline_id = ?')
+      .get(sqlStr(pipelineId)) as { s?: number } | undefined
+    return Number(row?.s ?? 0)
+  }
+
+  /** 单条事件 INSERT（同一个事务里取 seq + 写行；调用方已做脱敏/裁剪） */
+  appendPipelineEvent(row: {
+    event_id: string
+    pipeline_id: string
+    event_type: string
+    payload_json: string
+    created_at: string
+    attempt_id?: string | null
+    node_id?: string | null
+    scope_key?: string | null
+    schema_version?: number
+    seq?: number
+  }): number {
+    let seq = 0
+    this.runTransaction(() => {
+      seq =
+        typeof row.seq === 'number' && row.seq > 0 ? row.seq : this.nextPipelineSeq(row.pipeline_id)
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO pipeline_events
+             (id, pipeline_id, event_type, payload_json, created_at, seq, attempt_id, node_id, scope_key, schema_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          sqlStr(row.event_id),
+          sqlStr(row.pipeline_id),
+          sqlStr(row.event_type),
+          sqlStr(row.payload_json, '{}'),
+          sqlStr(row.created_at),
+          sqlNum(seq, 1),
+          sqlOptStr(row.attempt_id ?? null),
+          sqlOptStr(row.node_id ?? null),
+          sqlOptStr(row.scope_key ?? null),
+          sqlNum(row.schema_version, 1),
+        )
+    })
+    return seq
+  }
+
+  /** 事件分页读取（按 seq 升序；`from_seq` 为**排他**下界） */
+  listPipelineEvents(
+    pipelineId: string,
+    fromSeq = 0,
+    limit = 100,
+  ): Array<{
+    id: string
+    pipeline_id: string
+    event_type: string
+    payload_json: string
+    created_at: string
+    seq: number
+    attempt_id: string | null
+    node_id: string | null
+    scope_key: string | null
+    schema_version: number
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, pipeline_id, event_type, payload_json, created_at, seq, attempt_id, node_id, scope_key, schema_version
+           FROM pipeline_events
+          WHERE pipeline_id = ? AND seq > ?
+          ORDER BY seq ASC, rowid ASC
+          LIMIT ?`,
+      )
+      .all(sqlStr(pipelineId), sqlNum(fromSeq, 0), sqlNum(limit, 100)) as Array<
+      Record<string, unknown>
+    >
+    return rows.map((r) => ({
+      id: String(r.id),
+      pipeline_id: String(r.pipeline_id),
+      event_type: String(r.event_type),
+      payload_json: String(r.payload_json ?? '{}'),
+      created_at: String(r.created_at ?? ''),
+      seq: Number(r.seq ?? 0),
+      attempt_id: r.attempt_id === null || r.attempt_id === undefined ? null : String(r.attempt_id),
+      node_id: r.node_id === null || r.node_id === undefined ? null : String(r.node_id),
+      scope_key: r.scope_key === null || r.scope_key === undefined ? null : String(r.scope_key),
+      schema_version: Number(r.schema_version ?? 1),
+    }))
+  }
+
+  countPipelineEvents(pipelineId?: string): number {
+    const row = (
+      pipelineId
+        ? this.db
+            .prepare('SELECT COUNT(*) AS c FROM pipeline_events WHERE pipeline_id = ?')
+            .get(sqlStr(pipelineId))
+        : this.db.prepare('SELECT COUNT(*) AS c FROM pipeline_events').get()
+    ) as { c?: number } | undefined
+    return Number(row?.c ?? 0)
+  }
+
+  // -------------------------------------------------------------------------
+  // R7（§3.4）tool_calls：查询用投影
+  // -------------------------------------------------------------------------
+
+  insertToolCalls(
+    rows: Array<{
+      tool_call_id: string
+      pipeline_id: string
+      attempt_id?: string | null
+      step_id?: string | null
+      node_id?: string | null
+      scope_key?: string | null
+      seq_in_step: number
+      name: string
+      args_json: string
+      ok: boolean
+      exit_code?: number | null
+      duration_ms?: number | null
+      output_bytes?: number | null
+      truncated?: boolean
+      spill_path?: string | null
+      policy_decision?: string | null
+      error_hint?: string | null
+      created_at: string
+    }>,
+  ): void {
+    if (rows.length === 0) return
+    this.runTransaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT OR REPLACE INTO tool_calls
+           (tool_call_id, pipeline_id, attempt_id, step_id, node_id, scope_key, seq_in_step, name, args_json,
+            ok, exit_code, duration_ms, output_bytes, truncated, spill_path, policy_decision, error_hint, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      for (const row of rows) {
+        stmt.run(
+          sqlStr(row.tool_call_id),
+          sqlStr(row.pipeline_id),
+          sqlOptStr(row.attempt_id ?? null),
+          sqlOptStr(row.step_id ?? null),
+          sqlOptStr(row.node_id ?? null),
+          sqlOptStr(row.scope_key ?? null),
+          sqlNum(row.seq_in_step, 0),
+          sqlStr(row.name),
+          sqlStr(row.args_json, '{}'),
+          row.ok ? 1 : 0,
+          sqlOptNum(row.exit_code ?? null),
+          sqlOptNum(row.duration_ms ?? null),
+          sqlOptNum(row.output_bytes ?? null),
+          row.truncated ? 1 : 0,
+          sqlOptStr(row.spill_path ?? null),
+          sqlOptStr(row.policy_decision ?? null),
+          sqlOptStr(row.error_hint ?? null),
+          sqlStr(row.created_at),
+        )
+      }
+    })
+  }
+
+  listToolCalls(
+    pipelineId: string,
+    filter: { node?: string | null; name?: string | null; ok?: boolean | null; limit?: number } = {},
+  ): Array<Record<string, unknown>> {
+    const where = ['pipeline_id = ?']
+    const args: Array<string | number> = [sqlStr(pipelineId)]
+    if (filter.node) {
+      where.push('(node_id = ? OR step_id = ?)')
+      args.push(sqlStr(filter.node), sqlStr(filter.node))
+    }
+    if (filter.name) {
+      where.push('name = ?')
+      args.push(sqlStr(filter.name))
+    }
+    if (filter.ok !== null && filter.ok !== undefined) {
+      where.push('ok = ?')
+      args.push(filter.ok ? 1 : 0)
+    }
+    args.push(sqlNum(filter.limit, 500))
+    return this.db
+      .prepare(
+        `SELECT * FROM tool_calls WHERE ${where.join(' AND ')} ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+      )
+      .all(...args) as Array<Record<string, unknown>>
+  }
+
+  // -------------------------------------------------------------------------
+  // R7（§3.5）变更账本
+  // -------------------------------------------------------------------------
+
+  insertFileChanges(
+    rows: Array<{
+      change_id: string
+      pipeline_id: string
+      attempt_id: string
+      path: string
+      change: string
+      before_sha?: string | null
+      after_sha?: string | null
+      lines_added?: number
+      lines_removed?: number
+      revision?: number
+      by_role_id?: string | null
+      source?: string
+      created_at: string
+    }>,
+  ): void {
+    if (rows.length === 0) return
+    this.runTransaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT OR REPLACE INTO file_changes
+           (change_id, pipeline_id, attempt_id, path, change, before_sha, after_sha,
+            lines_added, lines_removed, revision, by_role_id, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      for (const row of rows) {
+        stmt.run(
+          sqlStr(row.change_id),
+          sqlStr(row.pipeline_id),
+          sqlStr(row.attempt_id),
+          sqlStr(row.path),
+          sqlStr(row.change, 'update'),
+          sqlOptStr(row.before_sha ?? null),
+          sqlOptStr(row.after_sha ?? null),
+          sqlNum(row.lines_added, 0),
+          sqlNum(row.lines_removed, 0),
+          sqlNum(row.revision, 1),
+          sqlOptStr(row.by_role_id ?? null),
+          sqlStr(row.source, 'tool'),
+          sqlStr(row.created_at),
+        )
+      }
+    })
+  }
+
+  listFileChanges(pipelineId: string, attemptId?: string): Array<Record<string, unknown>> {
+    return (
+      attemptId
+        ? this.db
+            .prepare(
+              'SELECT * FROM file_changes WHERE pipeline_id = ? AND attempt_id = ? ORDER BY created_at ASC, rowid ASC',
+            )
+            .all(sqlStr(pipelineId), sqlStr(attemptId))
+        : this.db
+            .prepare(
+              'SELECT * FROM file_changes WHERE pipeline_id = ? ORDER BY created_at ASC, rowid ASC',
+            )
+            .all(sqlStr(pipelineId))
+    ) as Array<Record<string, unknown>>
+  }
+
+  // -------------------------------------------------------------------------
+  // R7（§3.6）启动 reconcile 的 DB 侧动作
+  // -------------------------------------------------------------------------
+
+  /** 待 reconcile 的 `running` attempt 快照（改状态之前取，用于写 attempt_interrupted 事件） */
+  listRunningAttempts(pipelineId?: string): Array<{ attempt_id: string; pipeline_id: string; node_id: string; scope_key: string }> {
+    const rows = (
+      pipelineId
+        ? this.db
+            .prepare(
+              "SELECT attempt_id, pipeline_id, node_id, scope_key FROM pipeline_attempts WHERE status = 'running' AND pipeline_id = ?",
+            )
+            .all(sqlStr(pipelineId))
+        : this.db
+            .prepare(
+              "SELECT attempt_id, pipeline_id, node_id, scope_key FROM pipeline_attempts WHERE status = 'running'",
+            )
+            .all()
+    ) as Array<Record<string, unknown>>
+    return rows.map((r) => ({
+      attempt_id: String(r.attempt_id),
+      pipeline_id: String(r.pipeline_id),
+      node_id: String(r.node_id ?? ''),
+      scope_key: String(r.scope_key ?? '__run__'),
+    }))
+  }
+
+  /** `exec_tasks` 里 `running` 但进程已不存在 → `orphaned` */
+  reconcileOrphanExecTasks(): Array<{ id: string; session_id: string; pgid: number | null; command: string }> {
+    const rows = this.db
+      .prepare("SELECT id, session_id, pgid, command FROM exec_tasks WHERE status = 'running'")
+      .all() as Array<Record<string, unknown>>
+    if (rows.length === 0) return []
+    const now = new Date().toISOString()
+    const stmt = this.db.prepare(
+      "UPDATE exec_tasks SET status = 'orphaned', finished_at = COALESCE(finished_at, ?) WHERE id = ? AND status = 'running'",
+    )
+    this.runTransaction(() => {
+      for (const row of rows) stmt.run(sqlStr(now), sqlStr(String(row.id)))
+    })
+    return rows.map((r) => ({
+      id: String(r.id),
+      session_id: String(r.session_id ?? ''),
+      pgid: r.pgid === null || r.pgid === undefined ? null : Number(r.pgid),
+      command: String(r.command ?? ''),
+    }))
+  }
+
+  /** 过期审批（`expires_at < now` 且未决策）→ denied（`decided_by = 'timeout'`） */
+  expireApprovals(now = new Date().toISOString()): number {
+    const res = this.db
+      .prepare(
+        `UPDATE approvals
+            SET decision = 'deny', decided_by = 'timeout', decided_at = ?, scope = NULL
+          WHERE decision IS NULL AND expires_at < ?`,
+      )
+      .run(sqlStr(now), sqlStr(now))
+    const changes = (res as { changes?: number | bigint }).changes
+    return typeof changes === 'bigint' ? Number(changes) : Number(changes ?? 0)
+  }
+
+  // -------------------------------------------------------------------------
+  // R7（§3.8）指标聚合（`/metrics` 的数据源；只读）
+  // -------------------------------------------------------------------------
+
+  metricAggregates(): {
+    steps: Array<{ pipeline_id: string; role_id: string; verdict: string; count: number }>
+    tools: Array<{ name: string; ok: number; count: number }>
+    tool_durations: Array<{ name: string; duration_sum: number }>
+    tokens: Array<{ model: string; prompt_tokens: number; completion_tokens: number }>
+    costs: Array<{ pipeline_id: string; cost_usd: number }>
+    compactions: Array<{ pipeline_id: string; count: number }>
+    approvals_pending: number
+  } {
+    const steps = this.db
+      .prepare(
+        `SELECT pipeline_id, role_id, verdict, COUNT(*) AS c
+           FROM pipeline_steps GROUP BY pipeline_id, role_id, verdict`,
+      )
+      .all() as Array<Record<string, unknown>>
+    const tools = this.db
+      .prepare(
+        `SELECT name, ok, COUNT(*) AS c
+           FROM tool_calls GROUP BY name, ok`,
+      )
+      .all() as Array<Record<string, unknown>>
+    const toolDurations = this.db
+      .prepare(
+        `SELECT name, COALESCE(SUM(duration_ms), 0) AS d FROM tool_calls GROUP BY name`,
+      )
+      .all() as Array<Record<string, unknown>>
+    const tokens = this.db
+      .prepare(
+        `SELECT model, COALESCE(SUM(prompt_tokens), 0) AS p, COALESCE(SUM(completion_tokens), 0) AS o
+           FROM pipeline_steps GROUP BY model`,
+      )
+      .all() as Array<Record<string, unknown>>
+    const costs = this.db
+      .prepare(
+        `SELECT pipeline_id, COALESCE(SUM(cost_usd), 0) AS c FROM pipeline_steps GROUP BY pipeline_id`,
+      )
+      .all() as Array<Record<string, unknown>>
+    const compactions = this.db
+      .prepare(
+        `SELECT pipeline_id, COUNT(*) AS c FROM pipeline_events
+          WHERE event_type IN ('context_compacted', 'agent_turn_compacted')
+          GROUP BY pipeline_id`,
+      )
+      .all() as Array<Record<string, unknown>>
+    const pending = this.db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM approvals WHERE decision IS NULL AND expires_at >= ?",
+      )
+      .get(sqlStr(new Date().toISOString())) as { c?: number } | undefined
+    return {
+      steps: steps.map((r) => ({
+        pipeline_id: String(r.pipeline_id),
+        role_id: String(r.role_id ?? ''),
+        verdict: String(r.verdict ?? ''),
+        count: Number(r.c ?? 0),
+      })),
+      tools: tools.map((r) => ({
+        name: String(r.name ?? ''),
+        ok: Number(r.ok ?? 0),
+        count: Number(r.c ?? 0),
+      })),
+      tool_durations: toolDurations.map((r) => ({
+        name: String(r.name ?? ''),
+        duration_sum: Number(r.d ?? 0),
+      })),
+      tokens: tokens.map((r) => ({
+        model: String(r.model ?? ''),
+        prompt_tokens: Number(r.p ?? 0),
+        completion_tokens: Number(r.o ?? 0),
+      })),
+      costs: costs.map((r) => ({ pipeline_id: String(r.pipeline_id), cost_usd: Number(r.c ?? 0) })),
+      compactions: compactions.map((r) => ({
+        pipeline_id: String(r.pipeline_id),
+        count: Number(r.c ?? 0),
+      })),
+      approvals_pending: Number(pending?.c ?? 0),
+    }
+  }
+
   close(): void {
     try {
       this.db.close()

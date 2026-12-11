@@ -301,6 +301,12 @@ export interface PipelineEngineHooks {
   getApprovals?: () => ApprovalStore | null
   /** R6b（§3.5）：`/share` 拉取能力（store 提供；缺省时 `share_pull` 返回 tool_error） */
   getAgentShare?: (run: PipelineRecord) => AgentShareCapability | null
+  /** R7（§3.2）：事件追加写（store 落 `pipeline_events`；缺省只在内存事件里） */
+  onEventAppended?: (
+    run: PipelineRecord,
+    event: PipelineEventView,
+    ctx: { attempt_id: string | null; node_id: string | null; scope_key: string | null },
+  ) => void
 }
 
 /** R2B：手动模式审阅闸门的运行时句柄（不参与序列化） */
@@ -851,6 +857,16 @@ export class PipelineEngine {
       'info',
       `流水线任务已创建 (${executionMode === 'manual' ? '手动审阅模式' : '全自动模式'} · 容器隔离 docker exec 执行)${record.linked_session_id ? ` · 绑定项目容器 ${record.linked_session_id}` : ''}`,
     )
+    // R7（§3.2）：创建事件（投影的起点；`events` 模式若没有这条，回放无从起步）
+    this.pushEvent(record, 'pipeline_created', {
+      status: record.status,
+      workflow_version: record.workflow_version,
+      execution_mode: executionMode,
+      budget,
+      stage_status: record.state.stage_status,
+      loops: record.state.loops,
+      current_scope_key: record.state.current_scope_key ?? RUN_SCOPE_KEY,
+    })
     const createdGoal = record.state.goal
     if (createdGoal) {
       this.pushEvent(record, 'goal_created', {
@@ -1150,18 +1166,44 @@ export class PipelineEngine {
     return { items, next_seq: nextSeq }
   }
 
+  /**
+   * R7（§3.2）：**唯一**事件入口。
+   * 内存事件（前端 `toDetail` 用）+ `onEventAppended` 钩子（store 追加写
+   * `pipeline_events`）。敏感字段脱敏与大载荷 spill 由 `PipelineEventStore` 负责。
+   */
   private pushEvent(
     run: PipelineRecord,
     eventType: string,
     payload: Record<string, unknown>,
   ): void {
-    run.events.push({
+    const view: PipelineEventView = {
       id: newId('ev'),
       event_type: eventType,
       payload,
       created_at: nowIso(),
-    })
-    run.updated_at = nowIso()
+    }
+    run.events.push(view)
+    run.updated_at = view.created_at
+    if (this.hooks.onEventAppended) {
+      const ctx = {
+        attempt_id: typeof payload.attempt_id === 'string' ? payload.attempt_id : null,
+        node_id:
+          typeof payload.node_id === 'string'
+            ? payload.node_id
+            : typeof payload.role_id === 'string'
+              ? payload.role_id
+              : null,
+        scope_key:
+          typeof payload.scope_key === 'string'
+            ? payload.scope_key
+            : (run.state.current_scope_key ?? null),
+      }
+      try {
+        this.hooks.onEventAppended(run, view, ctx)
+      } catch {
+        /* 事件落库失败不影响主流程（内存事件仍在） */
+      }
+    }
   }
   /**
    * R6b：给宿主/UI 侧补推一条 run 事件（当前只有「重启后结案」的审批用到；
@@ -3466,6 +3508,7 @@ export class PipelineEngine {
   /** 把 seed / evolved 想法登记为 idea 作用域（v2 进入 Stage 2 / 演化后） */
   private syncIdeaScopes(run: PipelineRecord): void {
     const existing = new Set((run.state.idea_scopes ?? []).map((scope) => scope.idea_id))
+    const known = new Set(existing)
     const pool = [...run.state.seed_ideas, ...run.state.good_ideas] as Array<{
       idea_id?: string
       title?: string
@@ -3486,6 +3529,15 @@ export class PipelineEngine {
       })
     })
     run.state.idea_scopes = next
+    // R7（§3.2）：新登记的作用域各推一条 `scope_opened`（投影靠它重建 idea 作用域）
+    for (const scope of next) {
+      if (known.has(scope.idea_id)) continue
+      this.pushEvent(run, 'scope_opened', {
+        idea_id: scope.idea_id,
+        title: scope.title,
+        status: scope.status,
+      })
+    }
   }
 
   /**

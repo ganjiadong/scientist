@@ -663,6 +663,8 @@ export async function stepV2(host: WorkflowStepHost, spec: WorkflowSpec = WORKFL
     transition_kind: transition.kind,
     reason: transition.reason,
     scope_key: ready.scope_key,
+    // R7（§3.3）：把**完整转移**写进事件 —— 投影/回放才能从零重建状态
+    transition,
   })
 
   host.commitAttempt(ready, attempt, exec, transition)

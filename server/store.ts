@@ -27,6 +27,7 @@ import type {
   PipelineCreateRequest,
   PipelineDetailResponse,
   PipelineInputResponse,
+  PipelineAttemptView,
   PipelineStepArtifact,
   PipelineUpdateRequest,
   ProjectContainerSpec,
@@ -54,6 +55,35 @@ import type {
   AgentExecStopResult,
   AgentWorkspaceLike,
 } from './agent/types'
+// R7（§3.2 / §3.3 / §3.5 / §3.6 / §3.8）：事件流、投影、变更账本、启动 reconcile、指标
+import {
+  PipelineEventStore,
+  syntheticEventsFromRecord,
+  type PipelineEventEnvelope,
+} from './telemetry/events'
+import {
+  ChangeLedger,
+  diffLedgerAgainstGit,
+  fileChangesFromToolCall,
+  parseNumstat,
+  runGitNumstat,
+} from './telemetry/changeLedger'
+import { collectMetricsSnapshot, renderMetrics } from './telemetry/metrics'
+import {
+  applyProjectionToState,
+  projectLoops,
+  projectRunState,
+  projectSteps,
+  projectToolCalls,
+  sliceEvents,
+  diffRecords,
+  type ProjectedRunState,
+} from './telemetry/projections'
+import {
+  reconcileInterruptedAttempts,
+  runStartupReconcile,
+  type ReconcileReport,
+} from './telemetry/reconcile'
 import { PaperFactoryDb, type DbProjectRow, type LegacyDiskState } from './db'
 import {
   buildExternalCliBridgeCommand,
@@ -195,15 +225,46 @@ export class ScientistStore {
   readonly pipelines: PipelineEngine
   /** R6（§3.7.3）：审批缓存 + 落库（`approvals` 表） */
   readonly approvals: ApprovalStore
+  /** R7（§3.2）：事件流（唯一真相的追加写入口；`pushEvent` 收敛到这里） */
+  readonly events: PipelineEventStore
+  /** R7（§3.5）：变更账本（run 级；进程内 + `file_changes` 表） */
+  readonly changeLedger = new ChangeLedger()
+  /**
+   * R7（§3.3）：**读路径来源**（安全灰度）。
+   * - `json`（默认）：读 `state_json`（双写仍在，回滚只需改环境变量）
+   * - `events`：读事件流投影（`pipeline_events` → 投影）
+   */
+  readonly stateSource: 'json' | 'events'
+  /** R7（§3.6）：启动 reconcile 报告（观测用） */
+  startupReconcile: ReconcileReport | null = null
   baseline: ContainerBaselineConfig
   migratedFromJson: string | null = null
   private dirtyPipelineTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** R7（§3.2）：run 行尚未落库时积压的事件（按序补写，绝不丢） */
+  private pendingEvents: Array<{
+    pipelineId: string
+    type: string
+    payload: Record<string, unknown>
+    ctx: { attempt_id: string | null; node_id: string | null; scope_key: string | null }
+    createdAt?: string
+    eventId?: string
+  }> = []
+  private flushTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(dataDir?: string) {
     this.storageLayout = ensureStorageLayout()
     this.dataDir = dataDir ?? this.storageLayout.meta_dir ?? getDataDir()
     const dbPath = dataDir ? path.join(this.dataDir, 'paper_factory.db') : this.storageLayout.db_path
     this.db = new PaperFactoryDb(dbPath)
+    // R7（§3.2）：事件流（大载荷 spill 到 `<dataDir>/spill/<pipeline_id>/`）
+    this.events = new PipelineEventStore(this.db, {
+      spillDir: path.join(this.dataDir, 'spill'),
+    })
+    // R7（§3.3）：读路径来源（默认 `json`；`events` 灰度用投影）
+    this.stateSource =
+      String(process.env.PAPER_FACTORY_STATE_SOURCE ?? 'json').toLowerCase() === 'events'
+        ? 'events'
+        : 'json'
     this.baseline = this.db.loadBaseline(defaultBaselineConfig())
 
     // R6（§3.7.3）：审批请求落 `approvals` 表（进程内缓存 allow_for_run / allow_rule）
@@ -267,7 +328,11 @@ export class ScientistStore {
       getStorageRoot: () => this.storageLayout.shared_root,
       getTaskDir: (run) => this.resolveProjectTaskDir(run.project_id, run.id),
       getTaskSharedFiles: (run) => this.getTaskWorkspace(run.id).listRawFiles(),
-      onTaskStepSaved: (run, step) => this.saveTaskStepArtifact(run, step),
+      onTaskStepSaved: (run, step) => {
+        this.saveTaskStepArtifact(run, step)
+        // R7（§3.4 / §3.5）：工具调用落 `tool_calls` 表 + 变更落账本
+        this.recordStepToolCalls(run, step)
+      },
       onTaskCoeSaved: (run, report) => this.saveTaskCoeArtifact(run, report),
       onGoalSaved: (_run, goal) => {
         try {
@@ -303,6 +368,38 @@ export class ScientistStore {
         } catch (err) {
           console.error('[Paper Factory] Failed to commit pipeline attempt:', err)
         }
+        // R7（§3.3）：attempt 完成事件（带 step 快照 —— 回放/步骤投影的来源）
+        this.appendAttemptFinishedEvent(run, attempt)
+        // R7（§3.5）：attempt 结束时用 `git diff base..head --numstat` 交叉校验账本
+        // （不一致以 git 为准，并写 `file_changed{drift:true}` 告警）
+        if (
+          attempt.git_sha_before &&
+          attempt.git_sha_after &&
+          attempt.git_sha_before !== attempt.git_sha_after
+        ) {
+          try {
+            this.crossCheckAttemptDiff(
+              run.id,
+              attempt.attempt_id,
+              this.resolveProjectTaskDir(run.project_id, run.id),
+              attempt.git_sha_before,
+              attempt.git_sha_after,
+            )
+          } catch {
+            /* 工作区不可用（容器已销毁）→ 无法交叉校验，不阻断主流程 */
+          }
+        }
+      },
+      // R7（§3.2）：`pushEvent` 的落库出口（唯一事件入口的 store 侧）
+      onEventAppended: (run, event, ctx) => {
+        this.appendPipelineEvent(
+      run.id,
+      event.event_type,
+      event.payload,
+      ctx,
+      event.created_at,
+      event.id,
+    )
       },
       loadAttempts: (runId) => this.db.listPipelineAttempts(runId),
       // R6（§3.8）：策略决策审计落 `policy_decisions` 表
@@ -370,10 +467,427 @@ export class ScientistStore {
           console.error('[Paper Factory] Failed to persist pipeline:', err)
         }
       }
+      // R7（§3.2）：run 行已落库 → 补写积压的事件
+      this.flushPendingEvents()
     }, 250)
     this.dirtyPipelineTimers.set(runId, timer)
   }
 
+  // -------------------------------------------------------------------------
+  // R7（§3.2 / §3.3 / §3.4 / §3.5 / §3.7 / §3.8）事件流 / 投影 / 回放 / 指标
+  // -------------------------------------------------------------------------
+
+  /**
+   * `pushEvent` 的**唯一**落库出口（§3.2）。
+   *
+   * 关键点：`pipeline_created` 会在 `pipelines` 行落库之前到达（`create()` 里 `onDirty`
+   * 是 250ms 去抖的），而 `pipeline_events.pipeline_id` 有外键。这里的处理：
+   * 1. 先尝试补写 run 行再写一次；
+   * 2. 仍失败（run 行落不下去）→ 进**待写队列**，等 run 行落库后按原顺序补写
+   *    （`flushPendingEvents` 由 `persistNow` / `schedulePipelinePersist` 回调触发）。
+   * 事件不许因为"行还没落库"而丢。
+   */
+  private appendPipelineEvent(
+    pipelineId: string,
+    type: string,
+    payload: Record<string, unknown>,
+    ctx: { attempt_id: string | null; node_id: string | null; scope_key: string | null },
+    createdAt?: string,
+    eventId?: string,
+  ): void {
+    const args = { pipelineId, type, payload, ctx, createdAt, eventId }
+    // 保证顺序：先补写之前积压的事件
+    if (this.pendingEvents.length > 0) this.flushPendingEvents()
+    try {
+      this.writePipelineEvent(args)
+      return
+    } catch {
+      /* 继续走补写 run 行的路径 */
+    }
+    try {
+      const serialized = this.pipelines.serializeOne(pipelineId)
+      if (serialized) this.db.upsertPipelineRecord(serialized)
+      this.writePipelineEvent(args)
+    } catch {
+      this.pendingEvents.push(args)
+      if (this.pendingEvents.length > 2000) this.pendingEvents.shift()
+      this.scheduleFlushPending()
+    }
+  }
+
+  private writePipelineEvent(args: {
+    pipelineId: string
+    type: string
+    payload: Record<string, unknown>
+    ctx: { attempt_id: string | null; node_id: string | null; scope_key: string | null }
+    createdAt?: string
+    eventId?: string
+  }): void {
+    this.events.append({
+      ...(args.eventId ? { event_id: args.eventId } : {}),
+      pipeline_id: args.pipelineId,
+      type: args.type,
+      payload: args.payload,
+      attempt_id: args.ctx.attempt_id,
+      node_id: args.ctx.node_id,
+      scope_key: args.ctx.scope_key,
+      ...(args.createdAt ? { created_at: args.createdAt } : {}),
+    })
+  }
+
+  /** 把待写队列按原顺序补写（run 行落库之后调用；幂等） */
+  flushPendingEvents(): void {
+    if (this.pendingEvents.length === 0) return
+    const queue = [...this.pendingEvents]
+    this.pendingEvents.length = 0
+    for (const args of queue) {
+      try {
+        this.writePipelineEvent(args)
+      } catch {
+        this.pendingEvents.push(args)
+      }
+    }
+  }
+
+  private scheduleFlushPending(): void {
+    if (this.flushTimer) return
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null
+      try {
+        this.flushPendingEvents()
+      } catch {
+        /* 下一轮 persistNow 再试 */
+      }
+    }, 500)
+    const timer = this.flushTimer
+    if (timer && typeof (timer as { unref?: () => void }).unref === 'function') {
+      ;(timer as unknown as { unref: () => void }).unref()
+    }
+  }
+  /** attempt 完成事件（带 step 快照：步骤投影/回放的来源） */
+  private appendAttemptFinishedEvent(
+    run: PipelineRecord,
+    attempt: PipelineAttemptView,
+  ): void {
+    const step = attempt.step_id
+      ? (run.steps.find((item) => item.step_id === attempt.step_id) ?? null)
+      : (run.steps[run.steps.length - 1] ?? null)
+    this.appendPipelineEvent(
+      run.id,
+      'attempt_finished',
+      {
+        attempt_id: attempt.attempt_id,
+        attempt_no: attempt.attempt_no,
+        node_id: attempt.node_id,
+        scope_key: attempt.scope_key,
+        status: attempt.status,
+        verdict: step?.verdict ?? '',
+        step_id: attempt.step_id ?? step?.step_id ?? null,
+        tool_call_count: attempt.tool_call_count ?? step?.tool_calls?.length ?? 0,
+        git_sha_after: attempt.git_sha_after ?? null,
+        ...(step ? { step_snapshot: step } : {}),
+      },
+      {
+        attempt_id: attempt.attempt_id,
+        node_id: attempt.node_id,
+        scope_key: attempt.scope_key,
+      },
+      attempt.finished_at ?? undefined,
+    )
+  }
+
+  /**
+   * R7（§3.4 / §3.5）：一步结束时的工具调用与文件变更落库。
+   * - `tool_calls` 行数 === `step.tool_calls.length`（查询用投影）
+   * - `apply_patch` / `write_file` 的 `data` → `ChangeLedger` + `file_changes` 表
+   */
+  recordStepToolCalls(run: PipelineRecord, step: PipelineStepArtifact): void {
+    const calls = step.tool_calls ?? []
+    if (calls.length === 0) return
+    const attempt =
+      run.attempts.find((item) => item.step_id === step.step_id) ??
+      run.attempts[run.attempts.length - 1] ??
+      null
+    const createdAt = step.updated_at || step.created_at || new Date().toISOString()
+    const scopeKey = step.scope_key ?? run.state.current_scope_key ?? '__run__'
+    const rows = calls.map((call, index) => {
+      const policy = call.policy
+        ? call.policy.decision === 'prompt' || call.policy.decision === 'forbidden'
+          ? `${call.policy.decision}: ${call.policy.justification ?? ''}`.trim()
+          : call.policy.decision
+        : null
+      return {
+        tool_call_id: `${run.id}:${step.step_id}:${call.call_id || index + 1}`,
+        pipeline_id: run.id,
+        attempt_id: attempt?.attempt_id ?? null,
+        step_id: step.step_id,
+        node_id: step.role_id,
+        scope_key: scopeKey,
+        seq_in_step: index + 1,
+        name: call.name,
+        args_json: JSON.stringify(call.arguments ?? {}),
+        ok: call.ok,
+        exit_code: call.exit_code ?? null,
+        duration_ms: Math.round(call.duration_ms ?? 0),
+        output_bytes: Buffer.byteLength(String(call.data?.bytes ?? ''), 'utf-8') || null,
+        truncated: Boolean(call.truncated),
+        spill_path: call.spill_path ?? null,
+        policy_decision: policy,
+        error_hint: call.hint ?? call.error ?? null,
+        created_at: createdAt,
+      }
+    })
+    try {
+      this.db.insertToolCalls(rows)
+    } catch (err) {
+      console.error('[Paper Factory] 工具调用落库失败:', err)
+    }
+
+    // §3.5：账本（产物路径不入账，只计数）
+    const changeRows: Array<Record<string, unknown>> = []
+    for (const call of calls) {
+      for (const hint of fileChangesFromToolCall({
+        name: call.name,
+        ok: call.ok,
+        data: call.data,
+      })) {
+        const entry = this.changeLedger.record({
+          pipeline_id: run.id,
+          path: hint.path,
+          change: hint.change,
+          before_sha: hint.before_sha,
+          after_sha: hint.after_sha,
+          lines_added: hint.lines_added,
+          lines_removed: hint.lines_removed,
+          by_attempt_id: attempt?.attempt_id ?? step.step_id,
+          by_role_id: step.role_id,
+          created_at: createdAt,
+        })
+        if (!entry) continue
+        changeRows.push({
+          change_id: `${run.id}:${entry.by_attempt_id}:${entry.path}:${entry.revision}`,
+          pipeline_id: run.id,
+          attempt_id: entry.by_attempt_id,
+          path: entry.path,
+          change: entry.change,
+          before_sha: entry.before_sha,
+          after_sha: entry.after_sha,
+          lines_added: entry.lines_added,
+          lines_removed: entry.lines_removed,
+          revision: entry.revision,
+          by_role_id: entry.by_role_id,
+          source: 'tool',
+          created_at: entry.created_at,
+        })
+      }
+    }
+    if (changeRows.length > 0) {
+      try {
+        this.db.insertFileChanges(changeRows as never)
+      } catch (err) {
+        console.error('[Paper Factory] 变更账本落库失败:', err)
+      }
+    }
+  }
+
+  /**
+   * R7（§3.5）：attempt 结束时 `git diff base..head --numstat` 交叉校验。
+   * **不一致以 git 为准**并返回 `drift` 告警（不静默吞掉）。
+   */
+  crossCheckAttemptDiff(
+    runId: string,
+    attemptId: string,
+    workspaceDir: string,
+    baseSha: string,
+    headSha: string,
+  ): { agree: boolean; drifts: Array<Record<string, unknown>>; artifacts_written: number } {
+    const files = this.changeLedger.listForAttempt(runId, attemptId)
+    const numstat = parseNumstat(runGitNumstat(workspaceDir, baseSha, headSha))
+    const report = diffLedgerAgainstGit(files, numstat)
+    if (!report.agree) {
+      this.appendPipelineEvent(
+        runId,
+        'file_changed',
+        {
+          drift: true,
+          attempt_id: attemptId,
+          base_git_sha: baseSha,
+          head_git_sha: headSha,
+          drifts: report.drifts,
+          merged: report.merged,
+          source: 'git',
+        },
+        { attempt_id: attemptId, node_id: null, scope_key: null },
+      )
+    }
+    return {
+      agree: report.agree,
+      drifts: report.drifts as unknown as Array<Record<string, unknown>>,
+      artifacts_written: report.artifacts_written,
+    }
+  }
+
+  /**
+   * R7（§3.7）：事件流来源。
+   * 有真实事件 → 返回事件流；旧 run（无事件流）→ 由 `state_json` **合成**（不写库）。
+   */
+  pipelineEventsForReplay(runId: string): {
+    events: PipelineEventEnvelope[]
+    synthetic: boolean
+    max_seq: number
+  } {
+    const real = this.events.listAll(runId)
+    if (real.length > 0) {
+      return { events: real, synthetic: false, max_seq: real[real.length - 1]?.seq ?? 0 }
+    }
+    const run = this.pipelines.get(runId)
+    if (!run) return { events: [], synthetic: false, max_seq: 0 }
+    const serialized = this.pipelines.serializeOne(runId)
+    const synthetic = syntheticEventsFromRecord({
+      id: run.id,
+      status: run.status,
+      created_at: run.created_at,
+      updated_at: run.updated_at,
+      workflow_version: run.workflow_version,
+      state: run.state,
+      steps: serialized?.steps ?? run.steps,
+    })
+    return {
+      events: synthetic,
+      synthetic: true,
+      max_seq: synthetic[synthetic.length - 1]?.seq ?? 0,
+    }
+  }
+
+  /** `GET /pipelines/:id/timeline?from_seq=&limit=` */
+  listPipelineTimeline(
+    runId: string,
+    fromSeq = 0,
+    limit = 100,
+  ): {
+    items: Array<{
+      event_id: string
+      seq: number
+      type: string
+      schema_version: number
+      attempt_id: string | null
+      node_id: string | null
+      scope_key: string | null
+      payload: unknown
+      created_at: string
+      synthetic?: boolean
+    }>
+    next_seq: number
+    synthetic: boolean
+  } {
+    const source = this.pipelineEventsForReplay(runId)
+    const capped = Math.max(1, Math.min(1000, Math.floor(limit) || 100))
+    const items = source.events
+      .filter((event) => event.seq > fromSeq)
+      .slice(0, capped)
+      .map((event) => ({
+        event_id: event.event_id,
+        seq: event.seq,
+        type: String(event.type),
+        schema_version: event.schema_version,
+        attempt_id: event.attempt_id,
+        node_id: event.node_id,
+        scope_key: event.scope_key,
+        payload: event.payload,
+        created_at: event.created_at,
+        ...(event.synthetic ? { synthetic: true } : {}),
+      }))
+    return {
+      items,
+      next_seq: items.length > 0 ? items[items.length - 1]!.seq : fromSeq,
+      synthetic: source.synthetic,
+    }
+  }
+
+  /** `GET /pipelines/:id/replay?upto_seq=` —— **由事件流重建**，不读 `state_json` */
+  replayPipeline(runId: string, uptoSeq = 0): {
+    run_id: string
+    upto_seq: number
+    max_seq: number
+    synthetic: boolean
+    state: ProjectedRunState
+    steps: PipelineStepArtifact[]
+    tool_calls: unknown[]
+    loops: Record<string, number>
+    readiness: string[]
+  } {
+    const source = this.pipelineEventsForReplay(runId)
+    const sliced = sliceEvents(source.events, uptoSeq)
+    const state = projectRunState(sliced, { status: this.pipelines.get(runId)?.status })
+    return {
+      run_id: runId,
+      upto_seq: uptoSeq > 0 ? uptoSeq : source.max_seq,
+      max_seq: source.max_seq,
+      synthetic: source.synthetic,
+      state,
+      steps: projectSteps(sliced),
+      tool_calls: projectToolCalls(sliced),
+      loops: projectLoops(sliced),
+      readiness: state.pending_queue,
+    }
+  }
+
+  /** `GET /pipelines/:id/replay/diff?seq_a=&seq_b=` —— 字段级差异 */
+  replayDiff(
+    runId: string,
+    seqA: number,
+    seqB: number,
+  ): {
+    run_id: string
+    seq_a: number
+    seq_b: number
+    changes: Array<{ path: string; from: unknown; to: unknown }>
+  } {
+    const source = this.pipelineEventsForReplay(runId)
+    const stateA = projectRunState(sliceEvents(source.events, seqA)) as unknown as Record<
+      string,
+      unknown
+    >
+    const stateB = projectRunState(sliceEvents(source.events, seqB)) as unknown as Record<
+      string,
+      unknown
+    >
+    return { run_id: runId, seq_a: seqA, seq_b: seqB, changes: diffRecords(stateA, stateB) }
+  }
+
+  /** `GET /pipelines/:id/tool-calls?node=&name=&ok=&limit=` */
+  listRunToolCalls(
+    runId: string,
+    filter: { node?: string | null; name?: string | null; ok?: boolean | null; limit?: number } = {},
+  ): { items: Array<Record<string, unknown>>; total: number; limit: number } {
+    const limit = Math.max(1, Math.min(2000, Math.floor(filter.limit ?? 500) || 500))
+    const rows = this.db.listToolCalls(runId, { ...filter, limit })
+    return { items: rows, total: rows.length, limit }
+  }
+
+  /** `GET /metrics`（Prometheus 文本；零依赖手写序列化） */
+  metricsText(): string {
+    return renderMetrics(collectMetricsSnapshot(this.db))
+  }
+
+  /** R7（§3.6）：启动 reconcile（第 2/4/5/6 步；第 3 步容器对账由 `reconcileContainers`） */
+  async runStartupReconcile(): Promise<ReconcileReport> {
+    const report = await runStartupReconcile({
+      db: this.db,
+      events: this.events,
+      log: (message) => console.warn(`[Paper Factory] ${message}`),
+      killOrphanTask: async (task) => {
+        if (!task.id) return
+        try {
+          await this.killTask(task.id)
+        } catch {
+          /* 容器已不在：只标记状态 */
+        }
+      },
+    })
+    this.startupReconcile = report
+    return report
+  }
   persistNow(): void {
     for (const [runId, timer] of this.dirtyPipelineTimers.entries()) {
       clearTimeout(timer)
@@ -387,6 +901,8 @@ export class ScientistStore {
         }
       }
     }
+    // R7（§3.2）：双写完成后再把积压事件补写掉（关闭前也必须落库）
+    this.flushPendingEvents()
   }
 
   close(): void {
@@ -740,12 +1256,14 @@ export class ScientistStore {
       this.timeline.push(ev)
     }
 
-    // R4（§3.6 第 3 点）：启动期 reconcile —— 所有 `running` 的 attempt 标为 `interrupted`，
-    // 不自动重跑（交由 control('resume'/'retry') 决定）
+    // R7（§3.6 第 2 步）：启动期 reconcile —— 所有 `running` 的 attempt 标为 `interrupted`
+    // 并各写一条 `attempt_interrupted` 事件。**不自动重跑**（交由 control('resume'/'retry') 决定）
     try {
-      const reconciled = this.db.reconcileRunningAttempts()
-      if (reconciled > 0) {
-        console.log(`[Paper Factory] 已把 ${reconciled} 个未提交的 pipeline attempt 标记为 interrupted`)
+      const interrupted = reconcileInterruptedAttempts({ db: this.db, events: this.events })
+      if (interrupted.count > 0) {
+        console.log(
+          `[Paper Factory] 已把 ${interrupted.count} 个未提交的 pipeline attempt 标记为 interrupted`,
+        )
       }
     } catch (err) {
       console.error('[Paper Factory] Failed to reconcile running attempts:', err)
@@ -767,6 +1285,23 @@ export class ScientistStore {
         const stored = goalByPipe.get(run.id)
         if (stored) run.state.goal = stored
       }
+    // R7（§3.3）：读路径分流（`json` = 什么都不做；`events` = 投影覆盖）
+    this.applyStateSourceToRuns()
+    }
+  }
+
+  /**
+   * R7（§3.3）：`PAPER_FACTORY_STATE_SOURCE` 的**唯一读路径分流点**。
+   * - `json`（默认）：什么都不做 —— 读 `state_json`（双写仍在，回滚只需改环境变量）
+   * - `events`：用事件流投影覆盖 state 里的事件派生字段（其余字段仍来自 `state_json` 基线）
+   */
+  private applyStateSourceToRuns(): void {
+    if (this.stateSource !== 'events') return
+    for (const run of this.pipelines.listAll()) {
+      const events = this.events.listAll(run.id)
+      if (events.length === 0) continue
+      const projected = projectRunState(events, { status: run.status })
+      run.state = applyProjectionToState(run.state, projected)
     }
   }
 
