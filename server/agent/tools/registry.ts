@@ -1,4 +1,4 @@
-﻿/**
+/**
  * R2 · 工具注册表（§3.2 / §3.4 / §3.8）
  *
  * 三件事：
@@ -38,6 +38,7 @@ import { writeFileTool } from './writeFile'
 import { execCommandTool } from './execCommand'
 import { readCommandOutputTool } from './readCommandOutput'
 import { stopCommandTool } from './stopCommand'
+import { getContextRemainingTool, GET_CONTEXT_REMAINING_NAME } from './getContextRemaining'
 
 /** 并发上限（§4.2） */
 export const MAX_PARALLEL_TOOL_CALLS = 4
@@ -46,6 +47,7 @@ export const MAX_PARALLEL_TOOL_CALLS = 4
  * 角色组 → 工具名（§3.2 表）。
  * exec 类工具：`ideation` / `review` 只拿 `exec_command`（只读用途，无 write/patch）；
  * `coding` 拿全三件（exec_command / read_command_output / stop_command）。
+ * R5：所有角色组都能查 `get_context_remaining`（§3.4：让模型主动收敛）。
  */
 export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
   ideation: [
@@ -53,6 +55,7 @@ export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
     'list_files',
     'grep',
     'exec_command',
+    GET_CONTEXT_REMAINING_NAME,
     'update_plan',
     FINISH_NAME,
     REPORT_BLOCKED_NAME,
@@ -67,6 +70,7 @@ export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
     'exec_command',
     'read_command_output',
     'stop_command',
+    GET_CONTEXT_REMAINING_NAME,
     'update_plan',
     FINISH_NAME,
     REPORT_BLOCKED_NAME,
@@ -77,6 +81,7 @@ export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
     'list_files',
     'grep',
     'exec_command',
+    GET_CONTEXT_REMAINING_NAME,
     'update_plan',
     FINISH_NAME,
     REPORT_BLOCKED_NAME,
@@ -87,6 +92,8 @@ export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
     'list_files',
     'grep',
     'apply_patch',
+    'exec_command',
+    GET_CONTEXT_REMAINING_NAME,
     'update_plan',
     FINISH_NAME,
     REPORT_BLOCKED_NAME,
@@ -114,6 +121,8 @@ function registryFor(name: string, role: RoleManifest): RegisteredTool | null {
       return writeFileTool
     case 'update_plan':
       return updatePlanTool
+    case GET_CONTEXT_REMAINING_NAME:
+      return getContextRemainingTool
     case REPORT_BLOCKED_NAME:
       return reportBlockedTool
     case 'exec_command':

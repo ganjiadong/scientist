@@ -281,6 +281,10 @@ export class PaperFactoryDb {
         duration_ms REAL NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
         FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
       );
 
@@ -388,6 +392,12 @@ export class PaperFactoryDb {
     `)
     // R4（§3.10）：旧库增量列（CREATE 里已带默认值，这里兜已有表）
     this.ensureColumn('pipelines', 'workflow_version', 'INTEGER NOT NULL DEFAULT 1')
+    // R5（§3.2 / §3.8）：旧库增量列（幂等 `ensureColumn`）
+    this.ensureColumn('llm_profiles', 'context_window', 'INTEGER')
+    this.ensureColumn('pipeline_steps', 'prompt_tokens', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('pipeline_steps', 'completion_tokens', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('pipeline_steps', 'cached_tokens', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('pipeline_steps', 'cost_usd', 'REAL NOT NULL DEFAULT 0')
   }
 
   /** 幂等补列（`ALTER TABLE ... ADD COLUMN`；已存在则跳过） */
@@ -503,6 +513,8 @@ export class PaperFactoryDb {
       timeout_sec: number
       extra_params_json: string
       enabled: number
+      /** R5：上下文窗口（可能为 NULL，旧库补列后为 null） */
+      context_window?: number | null
     }>
     return rows.map((r) => ({
       name: r.name,
@@ -516,14 +528,17 @@ export class PaperFactoryDb {
       timeout_sec: r.timeout_sec,
       extra_params: safeJsonParse<Record<string, unknown>>(r.extra_params_json, {}),
       enabled: r.enabled !== 0,
+      ...(typeof r.context_window === 'number' && r.context_window > 0
+        ? { context_window: r.context_window }
+        : {}),
     }))
   }
 
   upsertProfile(p: DbProfileRow): void {
     this.db
       .prepare(
-        `INSERT INTO llm_profiles (name, provider, base_url, raw_api_key, model, http_proxy, timeout_sec, extra_params_json, enabled)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO llm_profiles (name, provider, base_url, raw_api_key, model, http_proxy, timeout_sec, extra_params_json, enabled, context_window)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(name) DO UPDATE SET
            provider = excluded.provider,
            base_url = excluded.base_url,
@@ -532,7 +547,8 @@ export class PaperFactoryDb {
            http_proxy = excluded.http_proxy,
            timeout_sec = excluded.timeout_sec,
            extra_params_json = excluded.extra_params_json,
-           enabled = excluded.enabled`,
+          enabled = excluded.enabled,
+          context_window = excluded.context_window`,
       )
       .run(
         sqlStr(p.name),
@@ -544,6 +560,7 @@ export class PaperFactoryDb {
         sqlNum(p.timeout_sec, 120),
         JSON.stringify(p.extra_params ?? {}),
         p.enabled !== false ? 1 : 0,
+        sqlOptNum(p.context_window ?? null),
       )
   }
 
@@ -1101,6 +1118,11 @@ export class PaperFactoryDb {
         duration_ms: Number(r.duration_ms),
         created_at: String(r.created_at),
         updated_at: String(r.updated_at),
+        // R5（§3.8）：token / 成本列（旧行为 NULL，读成 0）
+        prompt_tokens: Number(r.prompt_tokens ?? 0),
+        completion_tokens: Number(r.completion_tokens ?? 0),
+        cached_tokens: Number(r.cached_tokens ?? 0),
+        cost_usd: Number(r.cost_usd ?? 0),
       })
       stepsByPipe.set(pid, list)
     }
@@ -1228,8 +1250,8 @@ export class PaperFactoryDb {
 
       this.db.prepare('DELETE FROM pipeline_steps WHERE pipeline_id = ?').run(sqlStr(run.id))
       const stepStmt = this.db.prepare(
-        `INSERT INTO pipeline_steps (step_id, pipeline_id, step_index, stage, role_id, role_display_name, llm_profile_name, model, model_source, execution_kind, verdict, output_type, output_summary_json, output_json, conversation_json, duration_ms, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO pipeline_steps (step_id, pipeline_id, step_index, stage, role_id, role_display_name, llm_profile_name, model, model_source, execution_kind, verdict, output_type, output_summary_json, output_json, conversation_json, duration_ms, created_at, updated_at, prompt_tokens, completion_tokens, cached_tokens, cost_usd)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       for (const s of run.steps ?? []) {
         stepStmt.run(
@@ -1251,6 +1273,10 @@ export class PaperFactoryDb {
           sqlNum(s.duration_ms, 0),
           sqlStr(s.created_at, sqlStr(run.created_at)),
           sqlStr(s.updated_at, sqlStr(run.updated_at)),
+          sqlNum(s.prompt_tokens ?? 0, 0),
+          sqlNum(s.completion_tokens ?? 0, 0),
+          sqlNum(s.cached_tokens ?? 0, 0),
+          sqlNum(s.cost_usd ?? 0, 0),
         )
       }
 

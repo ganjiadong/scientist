@@ -69,11 +69,16 @@ test('budgetCoverage: 引用点覆盖 §3.8 表中的关键字段（逐字段给
     n_peer: 'peer_reviewer',
     n_meta: 'meta_reviewer / ref_verifier',
     max_total_agent_calls: 'interpreter 入口',
+    // R5（§3.8）：成本 / token / 墙钟闸门
+    max_cost_usd: 'pipeline/budget.ts::budgetStopFor（Agent 循环每轮 + 解释器节点开始）',
+    max_tokens_per_step: 'pipeline/budget.ts::budgetStopFor',
+    max_tokens_total: 'pipeline/budget.ts::goalBudgetsFromConfig → goal.token_budget',
+    max_wall_clock_sec: 'pipeline/budget.ts::goalBudgetsFromConfig → goal.time_budget_sec',
   }
   for (const [key, where] of Object.entries(usage)) {
     const files = sources.filter((source) => source.text.includes(key)).map((source) => source.file)
     assert.ok(files.length > 0, `${key}（${where}）没有任何引用`)
   }
-  // 14 个字段全部在表里
+  // 14 → 18 个字段（R5 新增 4 个成本/token/墙钟闸门）全部在表里
   assert.equal(Object.keys(usage).length, Object.keys(DEFAULT_BUDGET).length)
 })

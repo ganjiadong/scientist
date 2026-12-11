@@ -591,6 +591,26 @@ function createApiRouter(): express.Router {
     res.json(store.pipelines.getLogs(req.params.runId, fromSeq))
   })
 
+  /**
+   * R5（§3.9）：某一步的上下文层摘要（**只读，不返回全文**：层 id / tokens / 前 200 字符）。
+   * 用于排查「模型到底看到了什么」。
+   */
+  router.get('/pipelines/:runId/context/:stepId', (req, res) => {
+    const run = store.pipelines.get(req.params.runId)
+    if (!run) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const snapshot = run.state.context_snapshots?.[req.params.stepId]
+    if (!snapshot) {
+      res.status(404).json({
+        detail: `该步骤没有上下文快照: ${req.params.stepId}（R5 之前的历史步骤不记录）`,
+      })
+      return
+    }
+    res.json(snapshot)
+  })
+
   router.patch('/pipelines/:runId/mode', (req, res) => {
     const mode = String(req.body?.execution_mode ?? '')
     if (mode !== 'auto' && mode !== 'manual') {

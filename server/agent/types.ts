@@ -22,7 +22,8 @@ import type {
   ToolCallRequest,
   ToolSpec,
 } from '../llm/types'
-
+import type { ContextBundle as AssembledContextBundle, DroppedRecord } from '../context/assemble'
+import type { TokenBudget } from '../context/tokens'
 export type { ChatMessageInput, LlmUsage, ToolCallRequest, ToolSpec }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +311,14 @@ export interface AgentToolState {
   background_task_ids: string[]
   /** R2B：`report_blocked` 写入的阻塞声明（宿主校验后才置 goal=blocked） */
   blocked_request?: { reason: string; needs: string }
+  /** R5：本步上下文预算（`get_context_remaining` / 循环压缩判定用；宿主每轮刷新） */
+  token_budget?: TokenBudget
+  /** R5：当前历史估算 token */
+  context_tokens?: number
+  /** R5：剩余 token */
+  context_remaining?: number
+  /** R5：本步已压缩次数 */
+  compactions?: number
 }
 
 export interface ToolContext {
@@ -376,14 +385,19 @@ export interface TurnInput {
   created_at?: string
 }
 
-/** R2 由调用方用现 getTaskSummary 等拼出；R5 换成真装配 */
+/** 由调用方装配好（R5 起用 `server/context/assemble.ts` 的 8 层装配套上一层投影） */
 export interface ContextBundle {
-  /** 已拼装好的上下文文本 */
+  /** 已拼装好的上下文文本（无 8 层装配时的兜底字段） */
   digest: string
   /** goal 注入层（R2B 接入，R2 忽略） */
   goal_context?: string
   /** 附加分节，渲染成小标题 */
   sections?: Array<{ title: string; body: string }>
+  /** R5：8 层装配结果（存在时按层顺序渲染，`instruction` 在最后） */
+  layers?: AssembledContextBundle['layers']
+  estimated_tokens?: number
+  budget?: TokenBudget
+  dropped?: DroppedRecord[]
 }
 
 export type AgentLlmCall = (
@@ -476,6 +490,45 @@ export interface AgentStepInput {
   onToken?: (chunk: string) => void
   /** 收尾工具被接受后的额外处理（B 波清理后台任务） */
   onFinish?: (payload: Record<string, unknown> | null) => void | Promise<void>
+  /** R5：本步上下文预算（缺省用 `createTokenBudget({reserve_output: maxTokens})`） */
+  tokenBudget?: TokenBudget
+  /**
+   * R5：每轮开始时的预算检查（宿主实现：累计成本 / 累计 token / goal 预算）。
+   * 返回非空 → **优雅停止**（上一批工具已经跑完，不再发起新的工具调用）。
+   */
+  onBudgetCheck?: (info: TurnBudgetInfo) => BudgetStopInfo | null
+  /** R5：每轮结束后的记账（成本累计 / 估算校准 / 上下文快照） */
+  onTurnUsage?: (info: TurnUsageInfo) => void
+}
+
+/** R5：每轮预算检查的输入 */
+export interface TurnBudgetInfo {
+  turn: number
+  /** 本步累计 usage（含本轮） */
+  usage: LlmUsage
+  /** 本步累计工具调用数 */
+  tool_calls: number
+  /** 当前历史估算 token（已校准） */
+  estimated_tokens: number
+  token_budget: TokenBudget
+}
+
+/** R5：预算命中（`key` 用于 `budget_exhausted` 事件的 `budget_key`） */
+export interface BudgetStopInfo {
+  key: string
+  current: number
+  limit: number
+  message: string
+}
+
+/** R5：每轮记账的输入 */
+export interface TurnUsageInfo {
+  turn: number
+  usage: LlmUsage
+  estimated_input_tokens: number
+  actual_input_tokens: number
+  history_bytes: number
+  compactions: number
 }
 
 export type AgentFinishReason = 'self_stop' | 'submit_result' | 'finish' | 'report_blocked'
@@ -483,6 +536,8 @@ export type AgentFinishReason = 'self_stop' | 'submit_result' | 'finish' | 'repo
 export interface AgentStepError {
   kind: 'budget' | 'no_progress' | 'aborted' | 'llm' | 'invalid_payload' | 'blocked'
   message: string
+  /** R5：命中成本/token 预算时的结构化信息（宿主据此置 `budget_exhausted` 而不是抛错） */
+  budget_stop?: BudgetStopInfo
 }
 
 export interface AgentStepResult {
@@ -529,9 +584,23 @@ export type AgentEvent =
     }
   | { type: 'agent_turn_compacted'; dropped_messages: number; summary_chars: number }
   | {
+      /** R5：上下文压缩（两级：summary=摘要压缩 / reset=预算重置） */
+      type: 'context_compacted'
+      mode: 'summary' | 'reset'
+      tokens_before: number
+      tokens_after: number
+      dropped: number
+      compactions: number
+    }
+  | {
       type: 'agent_budget_warning'
-      kind: 'turns' | 'tool_calls' | 'wall_clock' | 'output_bytes'
+      /** R5 新增 `cost`（累计成本）/ `tokens`（累计或单步 token） */
+      kind: 'turns' | 'tool_calls' | 'wall_clock' | 'output_bytes' | 'cost' | 'tokens'
       remaining: number
+      /** R5：预算键与当前值/上限（成本类告警用） */
+      budget_key?: string
+      current?: number
+      limit?: number
     }
   | { type: 'policy_pending'; call_id: string; name: string; justification: string }
   | { type: 'policy_forbidden'; call_id: string; name: string; justification: string }

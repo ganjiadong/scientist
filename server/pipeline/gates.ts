@@ -39,6 +39,11 @@ export const GATE_BUDGET_DEFAULTS: PipelineBudgetConfig = {
   n_peer: 2,
   n_meta: 1,
   max_total_agent_calls: 400,
+  // R5（§3.8）：成本 / token / 墙钟闸门（0 = 不限；`PAPER_FACTORY_MAX_COST_USD` 可覆盖）
+  max_cost_usd: 0,
+  max_tokens_per_step: 0,
+  max_tokens_total: 0,
+  max_wall_clock_sec: 0,
 }
 // #endregion
 

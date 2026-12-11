@@ -1,0 +1,29 @@
+{
+  "updated_at": "2026-02-01",
+  "currency": "USD",
+  "unit": "per_1m_tokens",
+  "note": "价格按每 100 万 token 计。键名按顺序前缀匹配模型 id（不区分大小写），未命中走 default 并在 UI 标「估算」。",
+  "default": {
+    "input_per_1m": 3.0,
+    "output_per_1m": 15.0,
+    "cached_input_per_1m": 0.3,
+    "estimated": true
+  },
+  "models": {
+    "gpt-4o": { "input_per_1m": 2.5, "output_per_1m": 10.0, "cached_input_per_1m": 1.25 },
+    "gpt-4o-mini": { "input_per_1m": 0.15, "output_per_1m": 0.6, "cached_input_per_1m": 0.075 },
+    "gpt-4.1": { "input_per_1m": 2.0, "output_per_1m": 8.0, "cached_input_per_1m": 0.5 },
+    "gpt-4.1-mini": { "input_per_1m": 0.4, "output_per_1m": 1.6, "cached_input_per_1m": 0.1 },
+    "o3": { "input_per_1m": 2.0, "output_per_1m": 8.0, "cached_input_per_1m": 0.5 },
+    "o4-mini": { "input_per_1m": 1.1, "output_per_1m": 4.4, "cached_input_per_1m": 0.275 },
+    "claude-3-5-sonnet": { "input_per_1m": 3.0, "output_per_1m": 15.0, "cached_input_per_1m": 0.3 },
+    "claude-sonnet-4": { "input_per_1m": 3.0, "output_per_1m": 15.0, "cached_input_per_1m": 0.3 },
+    "claude-3-5-haiku": { "input_per_1m": 0.8, "output_per_1m": 4.0, "cached_input_per_1m": 0.08 },
+    "claude-3-opus": { "input_per_1m": 15.0, "output_per_1m": 75.0, "cached_input_per_1m": 1.5 },
+    "deepseek-chat": { "input_per_1m": 0.27, "output_per_1m": 1.1, "cached_input_per_1m": 0.07 },
+    "deepseek-reasoner": { "input_per_1m": 0.55, "output_per_1m": 2.19, "cached_input_per_1m": 0.14 },
+    "qwen-max": { "input_per_1m": 1.6, "output_per_1m": 6.4, "cached_input_per_1m": 0.4 },
+    "qwen-plus": { "input_per_1m": 0.4, "output_per_1m": 1.2, "cached_input_per_1m": 0.1 },
+    "glm-4": { "input_per_1m": 0.6, "output_per_1m": 0.6, "cached_input_per_1m": 0.15 }
+  }
+}

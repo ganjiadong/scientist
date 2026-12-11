@@ -40,6 +40,13 @@ import { REPORT_BLOCKED_NAME } from './tools/reportBlocked'
 import { SUBMIT_RESULT_NAME, validateRolePayload } from './tools/submitResult'
 import { stripGoalMarkers } from '../pipeline/goalContext'
 import type { PolicyDecision, RegisteredTool, ToolResult } from './types'
+import { LAYER_TITLES } from '../context/assemble'
+import {
+  createTokenBudget,
+  estimateTokensWithCalibration,
+  recordActualUsage,
+  type TokenBudget,
+} from '../context/tokens'
 
 /** 自停时结构化解析失败的最多纠正次数（§3.1） */
 export const MAX_SELF_STOP_CORRECTIONS = 2
@@ -103,7 +110,34 @@ export function buildSystemPrompt(role: RoleManifest, tools: ToolSpec[]): string
   return lines.join('\n')
 }
 
+/**
+ * 组装给模型的「用户消息」。
+ *
+ * R5（§3.1）：有 8 层装配结果时**按层顺序**渲染，`instruction` 一定在最后（近因效应）；
+ * 没有装配结果时退回 R2 的拼法（digest + sections），保持既有测试语义。
+ */
 export function buildInstructionMessage(input: AgentStepInput): string {
+  const layers = input.context.layers
+  if (layers && layers.length > 0) {
+    const parts: string[] = []
+    for (const layer of layers) {
+      if (layer.id === 'instruction') continue
+      const text = layer.content.trim()
+      if (!text) continue
+      parts.push(`# ${LAYER_TITLES[layer.id]}\n${text}`)
+    }
+    if (input.context.goal_context) {
+      parts.push(`# 目标（goal）\n${input.context.goal_context.trim()}`)
+    }
+    const instructionLayer = layers.find((layer) => layer.id === 'instruction')
+    const instructionText = (instructionLayer?.content ?? input.instruction).trim()
+    if (instructionText) parts.push(`# 本步任务\n${instructionText}`)
+    parts.push(
+      '# 输出要求\n' +
+        '结束时必须给出符合角色 schema 的结构化结果（用 submit_result 提交最稳妥）。',
+    )
+    return parts.join('\n\n')
+  }
   const sections: string[] = [`# 本步任务\n${input.instruction.trim()}`]
   if (input.context.goal_context) {
     sections.push(`# 目标（goal）\n${input.context.goal_context.trim()}`)
@@ -273,6 +307,67 @@ function compactOldToolOutputs(
   }
   emit({ type: 'agent_turn_compacted', dropped_messages: toStub.length, summary_chars: summaryChars })
   return toStub.length
+}
+/** 历史 → 估算 token（校准后；装配与循环压缩共用同一把尺） */
+export function estimateHistoryTokens(history: ChatMessageInput[]): number {
+  return estimateTokensWithCalibration(history.map((message) => message.content ?? '').join('\n'))
+}
+
+export interface LoopCompactionResult {
+  compactions: number
+  estimated_tokens: number
+  mode: 'none' | 'summary' | 'reset'
+}
+
+/**
+ * R5（§3.3）：Agent 循环内的**两级压缩**（确定性，不花 LLM 调用）。
+ *
+ * - `estimated > compact_threshold`：`summary` 档 —— 保留最近 `MAX_HISTORY_MESSAGES` 条（旧行为）；
+ * - `estimated > hard_limit`：`reset` 档 —— 只留 system + 最近 2 条（当前工具结果）。
+ *
+ * 步骤级的**摘要压缩**（`server/context/compact.ts`）在装配层做；这里保证循环本身永不爆窗。
+ */
+export function compactByTokenBudget(
+  history: ChatMessageInput[],
+  budget: TokenBudget,
+  emit: (event: AgentEvent) => void,
+  compactionCount = 0,
+): LoopCompactionResult {
+  const before = estimateHistoryTokens(history)
+  if (before <= budget.compact_threshold) {
+    return { compactions: compactionCount, estimated_tokens: before, mode: 'none' }
+  }
+  const reset = before > budget.hard_limit
+  const keep = reset ? 2 : MAX_HISTORY_MESSAGES
+  const head = history.slice(0, 1)
+  const body = history.slice(1)
+  if (body.length <= keep) {
+    return { compactions: compactionCount, estimated_tokens: before, mode: 'none' }
+  }
+  const dropped = body.length - keep
+  const kept = body.slice(body.length - keep)
+  const note: ChatMessageInput = {
+    role: 'user',
+    content: reset
+      ? `[... 上下文预算重置（超过 hard_limit=${budget.hard_limit}）：省略更早的 ${dropped} 条消息，只保留最近 2 条；` +
+        '判决/指标/未解决项已由宿主在 run_state 层结构化保留 ...]'
+      : `[... 上下文已压缩（超过 compact_threshold=${budget.compact_threshold}）：省略更早的 ${dropped} 条消息，` +
+        `最近 ${keep} 条保留 ...]`,
+  }
+  history.length = 0
+  history.push(...head, note, ...kept)
+  const after = estimateHistoryTokens(history)
+  const mode = reset ? 'reset' : 'summary'
+  emit({
+    type: 'context_compacted',
+    mode,
+    tokens_before: before,
+    tokens_after: after,
+    dropped,
+    compactions: compactionCount + 1,
+  })
+  emit({ type: 'agent_turn_compacted', dropped_messages: dropped, summary_chars: note.content.length })
+  return { compactions: compactionCount + 1, estimated_tokens: after, mode }
 }
 
 interface TerminalOutcome {
@@ -463,6 +558,9 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
   let claimFailures = 0
   /** R2B：宿主已接受的阻塞声明 */
   let blockedRequest: { reason: string; needs: string } | null = null
+  /** R5：本步上下文预算与压缩计数（两级压缩 + get_context_remaining 的数据来源） */
+  const tokenBudget = input.tokenBudget ?? createTokenBudget({ reserve_output: maxTokens ?? 0 })
+  let compactions = 0
 
   const finish = async (
     payload: Record<string, unknown> | null,
@@ -511,6 +609,33 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       ...(blockedRequest ? { blocked_request: blockedRequest } : {}),
     }
   }
+  /**
+   * R5：预算命中 → **优雅停止**（上一批工具已经跑完，这里不再发起新的工具调用）。
+   * 结构化信息写进 `error.budget_stop`，宿主据此置 `budget_exhausted` 而不是抛异常。
+   */
+  const failBudget = (stop: { key: string; current: number; limit: number; message: string }): AgentStepResult => {
+    emit({
+      type: 'agent_budget_warning',
+      kind: 'tokens',
+      remaining: Math.max(0, stop.limit - stop.current),
+      budget_key: stop.key,
+      current: stop.current,
+      limit: stop.limit,
+    })
+    emit({ type: 'agent_step_finished', finish_reason: 'error', turns, tool_calls: totalToolCalls })
+    return {
+      finished: false,
+      finalPayload: null,
+      toolCalls: records,
+      usage,
+      turns,
+      error: { kind: 'budget', message: stop.message, budget_stop: stop },
+      plan: state.plan,
+      last_text: lastText,
+      review_reopens: reviewReopens,
+      ...(blockedRequest ? { blocked_request: blockedRequest } : {}),
+    }
+  }
 
   for (let turn = 1; ; turn += 1) {
     turns = turn
@@ -546,6 +671,20 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
 
     // ---- R2B 接缝：steer 队列（R2 空实现）
     drainPendingInput(history, input.pendingInput, emit)
+    // ---- R5 守卫 8：成本 / 累计 token / goal 预算（宿主注入；上一批工具已跑完 → 优雅停止点）
+    const estimatedBefore = estimateHistoryTokens(history)
+    state.token_budget = tokenBudget
+    state.context_tokens = estimatedBefore
+    state.context_remaining = Math.max(0, tokenBudget.window - estimatedBefore)
+    state.compactions = compactions
+    const budgetStop = input.onBudgetCheck?.({
+      turn,
+      usage,
+      tool_calls: totalToolCalls,
+      estimated_tokens: estimatedBefore,
+      token_budget: tokenBudget,
+    })
+    if (budgetStop) return failBudget(budgetStop)
 
     emit({ type: 'agent_turn_started', turn, history_bytes: historyBytes(history) })
 
@@ -567,6 +706,17 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
 
     usage = addUsage(usage, res.usage)
     lastText = res.text ?? ''
+
+    // R5（§3.2）：用真实 usage 校准本地估算（滑动中位数，比值夹在 [0.6, 1.6]）
+    recordActualUsage(estimatedBefore, res.usage.input_tokens)
+    input.onTurnUsage?.({
+      turn,
+      usage,
+      estimated_input_tokens: estimatedBefore,
+      actual_input_tokens: res.usage.input_tokens,
+      history_bytes: historyBytes(history),
+      compactions,
+    })
 
     // ---- finish_reason=length：直接判预算（§3.1）
     if (res.finish_reason === 'length' || res.truncated) {
@@ -811,7 +961,10 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       if (stubbed > 0) toolOutputBytes = 0
       else emit({ type: 'agent_budget_warning', kind: 'output_bytes', remaining: 0 })
     }
-    compactHistory(history, emit)
+    // ---- 守卫 7b（R5 §3.3）：按 token 预算的两级压缩（summary / reset）
+    const compacted = compactByTokenBudget(history, tokenBudget, emit, compactions)
+    compactions = compacted.compactions
+    if (compacted.mode === 'none') compactHistory(history, emit)
 
     // ---- 轮次上限兜底（下一轮开头还会再判一次，这里保证不越过预算）
     if (turn >= budget.maxTurns) {

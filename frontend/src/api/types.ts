@@ -141,6 +141,8 @@ export interface LLMProfileView {
   timeout_sec: number
   extra_params: Record<string, unknown>
   enabled: boolean
+  /** R5（§3.2）：该端点的上下文窗口（token）；缺省 128000，配置中心可改 */
+  context_window?: number
 }
 
 export interface LLMProfilePayload {
@@ -153,6 +155,8 @@ export interface LLMProfilePayload {
   timeout_sec?: number
   extra_params?: Record<string, unknown>
   enabled?: boolean
+  /** R5（§3.2）：上下文窗口（token），缺省 128000 */
+  context_window?: number
 }
 
 export interface LlmTestRequest {
@@ -595,6 +599,16 @@ export interface PipelineBudgetConfig {
   n_peer: number
   n_meta: number
   max_total_agent_calls: number
+  /** R5（§3.8）：整个 run 的美元上限；0 = 不限（生产建议 20） */
+  max_cost_usd: number
+  /** R5：可选的阶段级美元上限（key = stage 号） */
+  max_cost_usd_per_stage?: Record<number, number>
+  /** R5：单步 token 上限；0 = 不限 */
+  max_tokens_per_step: number
+  /** R5：整个 run 的 token 上限（R2B `goal.token_budget` 的来源）；0 = 不限 */
+  max_tokens_total: number
+  /** R5：整个 run 的墙钟上限，秒（R2B `goal.time_budget_sec` 的来源）；0 = 不限 */
+  max_wall_clock_sec: number
 }
 
 export type PipelineExecutionMode = 'auto' | 'manual'
@@ -651,6 +665,16 @@ export interface PipelineStepArtifact {
   scope_key?: string
   /** R4：本步对应的 attempt 序号（只增字段） */
   attempt_no?: number
+  /** R5（§3.8）：本步 prompt/completion/cached token 与美元成本（只增字段） */
+  prompt_tokens?: number
+  completion_tokens?: number
+  cached_tokens?: number
+  cost_usd?: number
+  /** R5：成本是否来自「未知模型 → default 计价」的估算 */
+  cost_estimated?: boolean
+  /** R5（§3.1）：本步装配后的估算 token 与压缩次数 */
+  context_estimated_tokens?: number
+  compactions?: number
 }
 
 /** R2 B 波：步骤内的单条工具调用记录（前端只读视图，只增字段） */
@@ -914,6 +938,34 @@ export interface PipelineInputResponse {
   status: PipelineStatus
 }
 
+/** R5（§3.9）：上下文层的只读摘要（**不返回全文**） */
+export interface PipelineContextLayerView {
+  id: string
+  priority: number
+  tokens: number
+  bytes: number
+  preview: string
+}
+
+/** R5：一步的上下文快照摘要（`GET /api/v1/pipelines/:id/context/:step_id`） */
+export interface PipelineContextSnapshotView {
+  step_id: string
+  role_id: string | null
+  estimated_tokens: number
+  budget: {
+    window: number
+    reserve_output: number
+    compact_threshold: number
+    hard_limit: number
+  }
+  compactions: number
+  /** 'none' | 'summary' | 'reset' */
+  compaction_mode: string
+  dropped: Array<{ layer: string; reason: string; bytes: number; spill_ref?: string }>
+  layers: PipelineContextLayerView[]
+  created_at: string
+}
+
 export interface PipelineStateSnapshot {
   status: PipelineStatus
   execution_mode: PipelineExecutionMode
@@ -970,6 +1022,12 @@ export interface PipelineStateSnapshot {
   deferred_goto?: { nodes: string[]; reason: string; chain?: boolean } | null
   /** R4：审稿轮次用尽后被标记（元评审必须看到） */
   low_score?: boolean
+  /** R5（§3.9）：每步上下文层摘要（只读，不含全文；供 `GET /pipelines/:id/context/:step_id`） */
+  context_snapshots?: Record<string, PipelineContextSnapshotView>
+  /** R5（§3.5）：项目指令各文件的 sha 快照（变更 → 推 `project_instructions_changed`） */
+  project_instruction_shas?: Record<string, string>
+  /** R5（§3.8）：已推送过的预算预警（`max_cost_usd@0.7` 形式，防重复告警） */
+  budget_warned?: string[]
 }
 
 export interface PipelineDetailResponse extends PipelineView {

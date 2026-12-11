@@ -109,6 +109,11 @@ const DEFAULT_BUDGET: PipelineBudgetConfig = {
   n_peer: 2,
   n_meta: 1,
   max_total_agent_calls: 400,
+  // R5（§3.8）：成本 / token / 墙钟闸门（0 = 不限）
+  max_cost_usd: 0,
+  max_tokens_per_step: 0,
+  max_tokens_total: 0,
+  max_wall_clock_sec: 0,
 }
 
 const BUDGET_FIELDS: Array<{ key: keyof PipelineBudgetConfig; label: string; step?: number }> = [
@@ -740,6 +745,52 @@ function AgentChatTab({
 
             {/* R3：步骤「证据」页签（指标台账 + task_id + spill + repro） */}
             <StepEvidencePanel step={activeStep} ledger={detail.state.metric_ledger ?? []} />
+
+            {/* R5（§3.9）：本步「上下文与成本」+ run 累计成本曲线（只读，只增不改旧卡片） */}
+            <div className="mt-1.5 rounded border border-line bg-surface/50 px-2.5 py-1.5">
+              <div className="mb-1 text-[10px] font-semibold text-ink-900">上下文与成本</div>
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-ink-700 tabular-nums">
+                <span>估算 tokens {activeStep.context_estimated_tokens ?? '—'}</span>
+                <span>
+                  实际输入 {activeStep.prompt_tokens ?? activeStep.usage?.input_tokens ?? 0}
+                </span>
+                <span>输出 {activeStep.completion_tokens ?? activeStep.usage?.output_tokens ?? 0}</span>
+                <span>
+                  缓存 {activeStep.cached_tokens ?? activeStep.usage?.cached_input_tokens ?? 0}
+                </span>
+                <span>压缩 {activeStep.compactions ?? 0} 次</span>
+                <span className="text-emerald-300">
+                  ${(activeStep.cost_usd ?? 0).toFixed(4)}
+                  {activeStep.cost_estimated ? ' · 估算计价' : ''}
+                </span>
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 font-mono text-[9px] text-ink-500 tabular-nums">
+                <span>
+                  run 累计 $
+                  {detail.steps.reduce((sum, step) => sum + (step.cost_usd ?? 0), 0).toFixed(4)}
+                </span>
+                <span>
+                  {(() => {
+                    let cumulative = 0
+                    const curve = detail.steps.map((step) => {
+                      cumulative += step.cost_usd ?? 0
+                      return cumulative
+                    })
+                    if (curve.length === 0) return '（无成本数据）'
+                    const max = Math.max(...curve, 0.0001)
+                    const blocks = '▁▂▃▄▅▆▇█'
+                    return curve
+                      .map(
+                        (value) =>
+                          blocks[
+                            Math.min(blocks.length - 1, Math.floor((value / max) * (blocks.length - 1)))
+                          ],
+                      )
+                      .join('')
+                  })()}
+                </span>
+              </div>
+            </div>
 
             <details className="mt-1.5">
               <summary className="cursor-pointer text-[10px] text-ink-500 hover:text-ink-900">
@@ -1983,7 +2034,7 @@ function CreatePipelineModal({
                   type="number"
                   step={field.step ?? 1}
                   min={0}
-                  value={budget[field.key]}
+                  value={Number(budget[field.key] ?? 0)}
                   onChange={(event) =>
                     setBudget((previous) => ({
                       ...previous,
@@ -2992,7 +3043,7 @@ export function PipelinePage({
                     type="number"
                     step={field.step ?? 1}
                     min={0}
-                    value={editForm.budget_config[field.key]}
+                    value={Number(editForm.budget_config[field.key] ?? 0)}
                     onChange={(event) =>
                       setEditForm((prev) => ({
                         ...prev,

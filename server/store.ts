@@ -222,6 +222,9 @@ export class ScientistStore {
         return found ? found.workspace.listRawFiles() : []
       },
       resolveTaskWorkspacePath: (projectId, runId) => this.resolveProjectTaskDir(projectId, runId),
+      // R5（§3.5）：项目指令分层查找的边界（`<storage>/share/AGENTS.md` + `<task_dir>/AGENTS.md`）
+      getStorageRoot: () => this.storageLayout.shared_root,
+      getTaskDir: (run) => this.resolveProjectTaskDir(run.project_id, run.id),
       getTaskSharedFiles: (run) => this.getTaskWorkspace(run.id).listRawFiles(),
       onTaskStepSaved: (run, step) => this.saveTaskStepArtifact(run, step),
       onTaskCoeSaved: (run, report) => this.saveTaskCoeArtifact(run, report),
@@ -1554,6 +1557,9 @@ export class ScientistStore {
       timeout_sec: p.timeout_sec,
       extra_params: { ...p.extra_params },
       enabled: p.enabled !== false,
+      ...(typeof p.context_window === 'number' && p.context_window > 0
+        ? { context_window: p.context_window }
+        : {}),
     }
   }
 
@@ -1580,6 +1586,12 @@ export class ScientistStore {
       http_proxy: payload.http_proxy ?? existing?.http_proxy ?? '',
       timeout_sec: payload.timeout_sec ?? existing?.timeout_sec ?? 120,
       extra_params: payload.extra_params ?? existing?.extra_params ?? {},
+      // R5（§3.2）：上下文窗口（配置中心可改；缺省沿用旧值 / 128000 由 engine 兜底）
+      ...(typeof payload.context_window === 'number' && payload.context_window > 0
+        ? { context_window: payload.context_window }
+        : existing?.context_window
+          ? { context_window: existing.context_window }
+          : {}),
       enabled: payload.enabled !== undefined ? Boolean(payload.enabled) : (existing?.enabled ?? true),
     }
     this.profiles.set(cleanName, updated)
@@ -1857,7 +1869,16 @@ export class ScientistStore {
 
     const llmConfig: LlmCallConfig | null = profile ? this.toLlmConfig(profile) : null
 
-    return { binding, llmConfig, fallbacks: this.buildFallbackConfigs(profile) }
+    return {
+      binding,
+      llmConfig,
+      fallbacks: this.buildFallbackConfigs(profile),
+      // R5（§3.2）：上下文窗口随端点走（配置中心可改，缺省 128000 由 engine 兜底）
+      context_window:
+        typeof profile?.context_window === 'number' && profile.context_window > 0
+          ? profile.context_window
+          : null,
+    }
   }
 
   /** 端点故障转移候选：同 provider 优先，其次任意启用端点（默认不启用，见 §3.8） */
