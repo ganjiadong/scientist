@@ -386,16 +386,16 @@ export class ScientistStore {
           session_id: t.session_id,
           project_id: t.project_id,
           source_role: t.source_role ?? 'terminal',
-          command: t.command,
-          cwd: t.cwd,
+          command: t.command ?? '',
+          cwd: t.cwd ?? '/workspace',
           status: t.status === 'running' ? 'killed' : t.status,
-          exit_code: t.status === 'running' ? -15 : t.exit_code,
-          log_path: t.log_path,
+          exit_code: t.status === 'running' ? -15 : (t.exit_code ?? null),
+          log_path: t.log_path ?? null,
           log_file_path: logFilePath,
-          pgid: t.pgid,
-          started_at: t.started_at,
+          pgid: t.pgid ?? null,
+          started_at: t.started_at ?? null,
           finished_at: t.finished_at ?? (t.status === 'running' ? nowIso() : null),
-          created_at: t.created_at,
+          created_at: t.created_at ?? nowIso(),
         })
       }
 
@@ -407,6 +407,16 @@ export class ScientistStore {
         const taskDirPath = path.resolve(this.storageLayout.tasks_root, run.project_id)
         this.db.upsertPipelineRecord({
           ...run,
+          problem_statement: run.problem_statement ?? '',
+          current_role: run.current_role ?? null,
+          failed_role_id: run.failed_role_id ?? null,
+          awaiting_step_id: run.awaiting_step_id ?? null,
+          error_message: run.error_message ?? null,
+          step_mode: Boolean(run.step_mode),
+          generation: run.generation ?? 0,
+          steps: Array.isArray(run.steps) ? run.steps : [],
+          logEntries: Array.isArray(run.logEntries) ? run.logEntries : [],
+          events: Array.isArray(run.events) ? run.events : [],
           workspace_path: taskDirPath,
           linked_session_id:
             run.linked_session_id ?? sessionByProject.get(run.project_id) ?? `sess_${run.project_id}`,

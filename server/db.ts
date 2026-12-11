@@ -76,6 +76,26 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+function sqlStr(v: unknown, fallback = ''): string {
+  return v === undefined || v === null ? fallback : String(v)
+}
+
+function sqlOptStr(v: unknown): string | null {
+  return v === undefined || v === null ? null : String(v)
+}
+
+function sqlNum(v: unknown, fallback = 0): number {
+  if (v === undefined || v === null || v === '') return fallback
+  const n = Number(v)
+  return Number.isFinite(n) ? n : fallback
+}
+
+function sqlOptNum(v: unknown): number | null {
+  if (v === undefined || v === null || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
 export class PaperFactoryDb {
   readonly dbPath: string
   readonly db: DatabaseSync
@@ -329,7 +349,7 @@ export class PaperFactoryDb {
   setMeta(key: string, value: string): void {
     this.db
       .prepare('INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(key, value)
+      .run(sqlStr(key), sqlStr(value))
   }
 
   isEmpty(): boolean {
@@ -424,13 +444,13 @@ export class PaperFactoryDb {
            enabled = excluded.enabled`,
       )
       .run(
-        p.name,
-        p.provider,
-        p.base_url,
-        p.raw_api_key,
-        p.model,
-        p.http_proxy ?? '',
-        p.timeout_sec,
+        sqlStr(p.name),
+        sqlStr(p.provider, 'openai'),
+        sqlStr(p.base_url),
+        sqlStr(p.raw_api_key),
+        sqlStr(p.model),
+        sqlStr(p.http_proxy),
+        sqlNum(p.timeout_sec, 120),
         JSON.stringify(p.extra_params ?? {}),
         p.enabled !== false ? 1 : 0,
       )
@@ -489,14 +509,14 @@ export class PaperFactoryDb {
            raw_secret_env_json = excluded.raw_secret_env_json`,
       )
       .run(
-        t.name,
-        t.image,
+        sqlStr(t.name),
+        sqlStr(t.image, 'python:3.11-slim'),
         JSON.stringify(t.gpu_ids ?? []),
-        t.shm_size,
-        t.mem_limit,
-        t.timeout_sec,
-        t.shell_prefix ?? '',
-        t.default_cwd || '/workspace',
+        sqlStr(t.shm_size, '16g'),
+        sqlOptStr(t.mem_limit),
+        sqlNum(t.timeout_sec, 3600),
+        sqlStr(t.shell_prefix),
+        sqlStr(t.default_cwd, '/workspace') || '/workspace',
         JSON.stringify(t.env ?? {}),
         JSON.stringify(t.raw_secret_env ?? {}),
       )
@@ -524,7 +544,7 @@ export class PaperFactoryDb {
       this.db.prepare('DELETE FROM agent_bindings').run()
       const stmt = this.db.prepare('INSERT INTO agent_bindings (role_key, profile_name) VALUES (?, ?)')
       for (const [k, v] of bindings.entries()) {
-        stmt.run(k, v)
+        stmt.run(sqlStr(k), sqlStr(v))
       }
     })
   }
@@ -546,7 +566,7 @@ export class PaperFactoryDb {
       this.db.prepare('DELETE FROM agent_role_params').run()
       const stmt = this.db.prepare('INSERT INTO agent_role_params (role_id, params_json) VALUES (?, ?)')
       for (const [k, v] of roleParams.entries()) {
-        stmt.run(k, JSON.stringify(v))
+        stmt.run(sqlStr(k), JSON.stringify(v ?? {}))
       }
     })
   }
@@ -619,20 +639,20 @@ export class PaperFactoryDb {
            updated_at = excluded.updated_at`,
       )
       .run(
-        p.id,
-        p.name,
-        p.description,
-        p.default_template,
-        p.default_llm_profile,
-        p.task_dir_path,
-        p.container_session_id,
-        p.container_name,
-        p.container_id,
-        p.container_status,
+        sqlStr(p.id),
+        sqlStr(p.name),
+        sqlStr(p.description),
+        sqlOptStr(p.default_template),
+        sqlOptStr(p.default_llm_profile),
+        sqlStr(p.task_dir_path),
+        sqlOptStr(p.container_session_id),
+        sqlStr(p.container_name),
+        sqlOptStr(p.container_id),
+        sqlStr(p.container_status, 'stopped'),
         p.config_dirty ? 1 : 0,
-        JSON.stringify(p.container_spec),
-        p.created_at,
-        p.updated_at,
+        JSON.stringify(p.container_spec ?? {}),
+        sqlStr(p.created_at),
+        sqlStr(p.updated_at),
       )
   }
 
@@ -661,7 +681,14 @@ export class PaperFactoryDb {
            doc_path = excluded.doc_path,
            status = excluded.status`,
       )
-      .run(prop.id, prop.project_id, prop.title, prop.doc_path, prop.status, prop.created_at)
+      .run(
+        sqlStr(prop.id),
+        sqlStr(prop.project_id),
+        sqlStr(prop.title),
+        sqlStr(prop.doc_path),
+        sqlStr(prop.status, 'draft'),
+        sqlStr(prop.created_at),
+      )
   }
 
   deleteProposal(proposalId: string): void {
@@ -722,19 +749,19 @@ export class PaperFactoryDb {
            updated_at = excluded.updated_at`,
       )
       .run(
-        s.id,
-        s.project_id,
-        s.source_proposal_id,
-        s.parent_exp_id,
-        s.pipeline_run_id,
-        s.container_id,
-        s.status,
-        s.workspace_path,
+        sqlStr(s.id),
+        sqlStr(s.project_id),
+        sqlOptStr(s.source_proposal_id),
+        sqlOptStr(s.parent_exp_id),
+        sqlOptStr(s.pipeline_run_id),
+        sqlOptStr(s.container_id),
+        sqlStr(s.status, 'stopped'),
+        sqlOptStr(s.workspace_path),
         JSON.stringify(s.effective_config ?? {}),
         JSON.stringify(s.gpu_ids ?? []),
-        s.allow_shell ? 1 : 0,
-        s.created_at,
-        s.updated_at,
+        s.allow_shell !== false ? 1 : 0,
+        sqlStr(s.created_at),
+        sqlStr(s.updated_at),
       )
   }
 
@@ -797,20 +824,20 @@ export class PaperFactoryDb {
            finished_at = excluded.finished_at`,
       )
       .run(
-        t.id,
-        t.session_id,
-        t.project_id,
-        t.source_role ?? null,
-        t.command,
-        t.cwd,
-        t.status,
-        t.exit_code,
-        t.log_path,
-        t.log_file_path,
-        t.pgid,
-        t.started_at,
-        t.finished_at,
-        t.created_at,
+        sqlStr(t.id),
+        sqlStr(t.session_id),
+        sqlStr(t.project_id),
+        sqlOptStr(t.source_role),
+        sqlStr(t.command),
+        sqlStr(t.cwd, '/workspace'),
+        sqlStr(t.status, 'pending'),
+        sqlOptNum(t.exit_code),
+        sqlOptStr(t.log_path),
+        sqlStr(t.log_file_path),
+        sqlOptNum(t.pgid),
+        sqlOptStr(t.started_at),
+        sqlOptStr(t.finished_at),
+        sqlStr(t.created_at),
       )
   }
 
@@ -842,12 +869,12 @@ export class PaperFactoryDb {
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        ev.id,
-        ev.project_id,
-        ev.session_id,
-        ev.event_type,
+        sqlStr(ev.id),
+        sqlStr(ev.project_id),
+        sqlOptStr(ev.session_id),
+        sqlStr(ev.event_type),
         JSON.stringify(ev.payload ?? {}),
-        ev.created_at,
+        sqlStr(ev.created_at),
       )
   }
 
@@ -1006,90 +1033,96 @@ export class PaperFactoryDb {
              generation = excluded.generation`,
         )
         .run(
-          run.id,
-          run.project_id,
-          run.title,
-          run.problem_statement,
-          run.status,
-          run.execution_mode,
-          run.current_stage,
-          run.current_role,
-          run.failed_role_id,
-          run.awaiting_step_id,
-          run.linked_session_id,
-          run.workspace_path,
+          sqlStr(run.id),
+          sqlStr(run.project_id),
+          sqlStr(run.title),
+          sqlStr(run.problem_statement),
+          sqlStr(run.status, 'pending'),
+          sqlStr(run.execution_mode, 'auto'),
+          sqlNum(run.current_stage, 1),
+          sqlOptStr(run.current_role),
+          sqlOptStr(run.failed_role_id),
+          sqlOptStr(run.awaiting_step_id),
+          sqlOptStr(run.linked_session_id),
+          sqlStr(run.workspace_path),
           run.step_mode ? 1 : 0,
-          run.error_message,
-          run.created_at,
-          run.updated_at,
-          JSON.stringify(run.budget),
+          sqlOptStr(run.error_message),
+          sqlStr(run.created_at),
+          sqlStr(run.updated_at),
+          JSON.stringify(run.budget ?? {}),
           JSON.stringify(run.stub_script ?? {}),
           JSON.stringify(run.overrides ?? {}),
           JSON.stringify(run.prompt_overrides ?? {}),
-          JSON.stringify(run.state),
+          JSON.stringify(run.state ?? {}),
           JSON.stringify(run.stageEntered ?? {}),
           JSON.stringify(run.pendingQueue ?? []),
-          run.generation ?? 0,
+          sqlNum(run.generation, 0),
         )
 
-      this.db.prepare('DELETE FROM pipeline_steps WHERE pipeline_id = ?').run(run.id)
+      this.db.prepare('DELETE FROM pipeline_steps WHERE pipeline_id = ?').run(sqlStr(run.id))
       const stepStmt = this.db.prepare(
         `INSERT INTO pipeline_steps (step_id, pipeline_id, step_index, stage, role_id, role_display_name, llm_profile_name, model, model_source, execution_kind, verdict, output_type, output_summary_json, output_json, conversation_json, duration_ms, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      for (const s of run.steps) {
+      for (const s of run.steps ?? []) {
         stepStmt.run(
-          s.step_id,
-          run.id,
-          s.step_index,
-          s.stage,
-          s.role_id,
-          s.role_display_name,
-          s.llm_profile_name,
-          s.model,
-          s.model_source,
-          s.execution_kind,
-          s.verdict,
-          s.output_type,
+          sqlStr(s.step_id),
+          sqlStr(run.id),
+          sqlNum(s.step_index, 0),
+          sqlNum(s.stage, 1),
+          sqlStr(s.role_id),
+          sqlStr(s.role_display_name),
+          sqlStr(s.llm_profile_name),
+          sqlStr(s.model),
+          sqlStr(s.model_source, 'fallback'),
+          sqlStr(s.execution_kind, 'live'),
+          sqlStr(s.verdict),
+          sqlStr(s.output_type, 'json'),
           JSON.stringify(s.output_summary ?? {}),
           JSON.stringify(s.output ?? {}),
           JSON.stringify(s.conversation ?? []),
-          s.duration_ms,
-          s.created_at,
-          s.updated_at,
+          sqlNum(s.duration_ms, 0),
+          sqlStr(s.created_at, sqlStr(run.created_at)),
+          sqlStr(s.updated_at, sqlStr(run.updated_at)),
         )
       }
 
-      this.db.prepare('DELETE FROM pipeline_logs WHERE pipeline_id = ?').run(run.id)
+      this.db.prepare('DELETE FROM pipeline_logs WHERE pipeline_id = ?').run(sqlStr(run.id))
       const logStmt = this.db.prepare(
         `INSERT INTO pipeline_logs (pipeline_id, seq, timestamp, stage, role_id, level, message)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      for (const entry of run.logEntries.slice(-2000)) {
+      for (const entry of (run.logEntries ?? []).slice(-2000)) {
         logStmt.run(
-          run.id,
-          entry.seq,
-          entry.timestamp,
-          entry.stage,
-          entry.role_id,
-          entry.level,
-          entry.message,
+          sqlStr(run.id),
+          sqlNum(entry.seq, 0),
+          sqlStr(entry.timestamp),
+          sqlNum(entry.stage, 0),
+          sqlOptStr(entry.role_id),
+          sqlStr(entry.level, 'info'),
+          sqlStr(entry.message),
         )
       }
 
-      this.db.prepare('DELETE FROM pipeline_events WHERE pipeline_id = ?').run(run.id)
+      this.db.prepare('DELETE FROM pipeline_events WHERE pipeline_id = ?').run(sqlStr(run.id))
       const evStmt = this.db.prepare(
         `INSERT OR IGNORE INTO pipeline_events (id, pipeline_id, event_type, payload_json, created_at)
          VALUES (?, ?, ?, ?, ?)`,
       )
-      for (const ev of run.events.slice(-600)) {
-        evStmt.run(ev.id, run.id, ev.event_type, JSON.stringify(ev.payload ?? {}), ev.created_at)
+      for (const ev of (run.events ?? []).slice(-600)) {
+        evStmt.run(
+          sqlStr(ev.id),
+          sqlStr(run.id),
+          sqlStr(ev.event_type),
+          JSON.stringify(ev.payload ?? {}),
+          sqlStr(ev.created_at),
+        )
       }
     })
   }
 
   deletePipeline(runId: string): void {
-    this.db.prepare('DELETE FROM pipelines WHERE id = ?').run(runId)
+    this.db.prepare('DELETE FROM pipelines WHERE id = ?').run(sqlStr(runId))
   }
 
   appendPipelineLog(runId: string, entry: PipelineLogEntry): void {
@@ -1098,7 +1131,15 @@ export class PaperFactoryDb {
         `INSERT OR REPLACE INTO pipeline_logs (pipeline_id, seq, timestamp, stage, role_id, level, message)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(runId, entry.seq, entry.timestamp, entry.stage, entry.role_id, entry.level, entry.message)
+      .run(
+        sqlStr(runId),
+        sqlNum(entry.seq, 0),
+        sqlStr(entry.timestamp),
+        sqlNum(entry.stage, 0),
+        sqlOptStr(entry.role_id),
+        sqlStr(entry.level, 'info'),
+        sqlStr(entry.message),
+      )
   }
 
   close(): void {
