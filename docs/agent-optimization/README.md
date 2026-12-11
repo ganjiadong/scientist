@@ -168,7 +168,7 @@ export type PolicyDecision = { decision: 'allow' } | { decision: 'prompt'; justi
 
 | 轮次 | 主题 | 状态 | 完成日期 | 备注 |
 | --- | --- | --- | --- | --- |
-| R1 | LLM 客户端与结构化输出底座 | ☐ 未开始 | | |
+| R1 | LLM 客户端与结构化输出底座 | ✅ 完成 | 2026-12-11 | commit `76b5add`；复核：typecheck 0 error / test 23 pass / build exit 0；schema 覆盖旧 hint 54 字段 0 缺失 |
 | R2 | 真 Agent 工具循环 | ☐ 未开始 | | |
 | R2B | 运行形态对齐 Codex（goal + yolo + 自停 + steer） | ☐ 未开始 | | 紧跟 R2；会修订 R4/R6/R8 |
 | R3 | 证据链与指标落地 | ☐ 未开始 | | |
