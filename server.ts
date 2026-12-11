@@ -9,6 +9,7 @@ import { WorkspaceFileError } from './server/fileStore'
 import { testLlmConnectivity } from './server/llmClient'
 import { DynamicIpFilter } from './server/security'
 import { HttpError, REDACTED_MARKER, ScientistStore } from './server/store'
+import { isApprovalChoice } from './server/policy/approvals'
 import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
@@ -622,6 +623,83 @@ function createApiRouter(): express.Router {
       mode as PipelineExecutionMode,
     )
     res.json(store.pipelines.toView(updated))
+  })
+
+  // ---------------------------------------------------------------------------
+  // R6b：策略审计 / 人工审批 / `/share` 显式搬运
+  // ---------------------------------------------------------------------------
+
+  router.get('/pipelines/:runId/approvals', (req, res) => {
+    if (!store.pipelines.get(req.params.runId)) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    res.json(store.listRunApprovals(req.params.runId))
+  })
+
+  router.post('/pipelines/:runId/approvals/:approvalId/decision', (req, res, next) => {
+    try {
+      if (!store.pipelines.get(req.params.runId)) {
+        throw new HttpError(404, `流水线会话不存在: ${req.params.runId}`)
+      }
+      const body = (req.body ?? {}) as { decision?: unknown; note?: unknown }
+      if (!isApprovalChoice(body.decision)) {
+        throw new HttpError(
+          422,
+          `非法的 decision: ${String(body.decision)}（允许 allow_once / allow_for_run / allow_rule / deny）`,
+        )
+      }
+      const note = typeof body.note === 'string' ? body.note : undefined
+      res.json(store.decideApproval(req.params.runId, req.params.approvalId, body.decision, note))
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.get('/pipelines/:runId/policy-decisions', (req, res) => {
+    if (!store.pipelines.get(req.params.runId)) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const limit = Number(req.query.limit ?? 200)
+    res.json(store.listPolicyDecisions(req.params.runId, Number.isFinite(limit) ? limit : 200))
+  })
+
+  router.post('/share/pull', (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const remotePath = typeof body.remote_path === 'string' ? body.remote_path.trim() : ''
+      const localPath = typeof body.local_path === 'string' ? body.local_path.trim() : ''
+      const projectId = typeof body.project_id === 'string' ? body.project_id.trim() : ''
+      if (!remotePath || !localPath) {
+        throw new HttpError(422, 'remote_path 与 local_path 必填（均为相对路径）')
+      }
+      if (!projectId) throw new HttpError(422, 'project_id 必填')
+      store.requireProject(projectId)
+      const result = store.pullFromShareForProject(projectId, remotePath, localPath)
+      res.json(result)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.post('/share/push', (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const remotePath = typeof body.remote_path === 'string' ? body.remote_path.trim() : ''
+      const localPath = typeof body.local_path === 'string' ? body.local_path.trim() : ''
+      const projectId = typeof body.project_id === 'string' ? body.project_id.trim() : ''
+      if (!remotePath || !localPath) {
+        throw new HttpError(422, 'remote_path 与 local_path 必填（均为相对路径）')
+      }
+      if (!projectId) throw new HttpError(422, 'project_id 必填')
+      store.requireProject(projectId)
+      const note = typeof body.note === 'string' ? body.note : undefined
+      const result = store.pushToShareForProject(projectId, localPath, remotePath, note)
+      res.json(result)
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.post('/pipelines/:runId/steps/:stepId/chat', async (req, res, next) => {

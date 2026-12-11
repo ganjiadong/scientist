@@ -40,6 +40,7 @@ import {
 } from './agent/runtime/policy'
 import { createToolPolicy, type PolicyAuditSink } from './policy'
 import type { ApprovalStore } from './policy/approvals'
+import type { AgentShareCapability } from './agent/types'
 import { budgetForRole } from './agent/types'
 import type {
   AgentEvent,
@@ -298,6 +299,8 @@ export interface PipelineEngineHooks {
   getPolicyAudit?: () => PolicyAuditSink | null
   /** R6（§3.7.3）：审批缓存（仅 untrusted / on_request 档使用；缺省不挂人审） */
   getApprovals?: () => ApprovalStore | null
+  /** R6b（§3.5）：`/share` 拉取能力（store 提供；缺省时 `share_pull` 返回 tool_error） */
+  getAgentShare?: (run: PipelineRecord) => AgentShareCapability | null
 }
 
 /** R2B：手动模式审阅闸门的运行时句柄（不参与序列化） */
@@ -1160,6 +1163,17 @@ export class PipelineEngine {
     })
     run.updated_at = nowIso()
   }
+  /**
+   * R6b：给宿主/UI 侧补推一条 run 事件（当前只有「重启后结案」的审批用到；
+   * 正常路径的 `approval_resolved` 由策略层回调推，避免重复）。
+   */
+  pushRunEvent(runId: string, eventType: string, payload: Record<string, unknown>): boolean {
+    const run = this.runs.get(runId)
+    if (!run) return false
+    this.pushEvent(run, eventType, payload)
+    return true
+  }
+
 
   // ---------------------------------------------------------------------------
   // R2B · goal 维护（宿主侧唯一写入口；模型只能「声明」，不能改状态）
@@ -2318,6 +2332,8 @@ export class PipelineEngine {
 
 
     const workspace = this.agentWorkspaceFor(run)
+    // R6b（§3.5）：`share_pull` 的宿主侧拉取能力（写时间线 file_pulled_from_share）
+    const share: AgentShareCapability | undefined = this.hooks.getAgentShare?.(run) ?? undefined
     const baseExec =
       run.linked_session_id && this.hooks.getAgentExec
         ? this.hooks.getAgentExec(run.linked_session_id)
@@ -2476,6 +2492,7 @@ export class PipelineEngine {
       cfg: { ...llmConfig, fallbacks },
       workspace,
       ...(exec ? { exec } : {}),
+      ...(share ? { share } : {}),
       // R2B：steer 队列（工具 batch 之间 drain）+ goal 视图 + 手动审阅闸门
       pendingInput: run.pendingInput,
       ...(goalView && goalGateArmed ? { goal: goalView } : {}),

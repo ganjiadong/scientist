@@ -1,7 +1,12 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { ApprovalStore } from './policy/approvals'
+import { ApprovalStore, decidePersistedApproval, type ApprovalChoice, type ApprovalRequest } from './policy/approvals'
+import type { ApprovalRow } from './db'
+import type { ApprovalView, PolicyDecisionView } from '../frontend/src/api/types'
+import type { AgentShareCapability } from './agent/types'
+import { resolveRuntimeProfile } from './agent/runtime/policy'
+import { pullFromShare, pushToShare, type ShareTransferResult } from './shareTransfer'
 import type {
   AgentGroupKey,
   AgentModelSource,
@@ -319,6 +324,8 @@ export class ScientistStore {
       }),
       // R6（§3.7.3）：审批缓存（仅 untrusted / on_request 档会用到）
       getApprovals: () => this.approvals,
+      // R6b（§3.5）：`share_pull` 工具的宿主能力（写时间线 file_pulled_from_share）
+      getAgentShare: (run) => this.buildAgentShareCapability(run),
       onTaskResetWorkspace: (run, cleanCodeWorkspace) =>
         this.resetTaskWorkspaceDir(run, Boolean(cleanCodeWorkspace)),
       onLogAppended: (runId, entry) => {
@@ -1238,6 +1245,304 @@ export class ScientistStore {
     return this.getTaskWorkspace(run.id)
   }
 
+
+  // -------------------------------------------------------------------------
+  // R6b · 策略审计 / 人工审批 / /share 显式搬运（REST 与 Agent 工具共用）
+  // -------------------------------------------------------------------------
+
+  /** `GET /pipelines/:runId/policy-decisions` 的数据源 */
+  listPolicyDecisions(
+    runId: string,
+    limit = 200,
+  ): { items: PolicyDecisionView[]; total: number; limit: number } {
+    const capped = Math.max(1, Math.min(2000, Math.floor(limit) || 200))
+    const items: PolicyDecisionView[] = this.db.listPolicyDecisions(runId, capped).map((row) => ({
+      decision_id: row.decision_id,
+      pipeline_id: row.pipeline_id,
+      step_id: row.step_id ?? null,
+      tool_call_id: row.tool_call_id ?? null,
+      kind: (row.kind as PolicyDecisionView['kind']) ?? 'exec',
+      subject: row.subject,
+      decision: (row.decision as PolicyDecisionView['decision']) ?? 'allow',
+      matched_rule: row.matched_rule ?? null,
+      justification: row.justification ?? null,
+      scope: (row.scope as PolicyDecisionView['scope']) ?? null,
+      decided_by: (row.decided_by as PolicyDecisionView['decided_by']) ?? 'policy',
+      created_at: row.created_at,
+    }))
+    return { items, total: items.length, limit: capped }
+  }
+
+  private toApprovalView(source: ApprovalRequest | ApprovalRow): ApprovalView {
+    const isRow = 'payload_json' in source
+    const payload = isRow
+      ? (() => {
+          try {
+            return JSON.parse(source.payload_json || '{}') as ApprovalView['payload']
+          } catch {
+            return {}
+          }
+        })()
+      : (source.payload ?? {})
+    const decision = isRow ? source.decision ?? null : null
+    const decidedBy = isRow ? source.decided_by ?? null : null
+    const status: ApprovalView['status'] = isRow
+      ? decision === null
+        ? 'pending'
+        : decidedBy === 'timeout'
+          ? 'timeout'
+          : decision === 'allow'
+            ? 'allowed'
+            : 'denied'
+      : this.approvals.pending(source.pipeline_id).some((item) => item.approval_id === source.approval_id)
+        ? 'pending'
+        : 'allowed'
+    return {
+      approval_id: source.approval_id,
+      pipeline_id: source.pipeline_id,
+      node_id: source.node_id,
+      step_id: source.step_id ?? null,
+      tool_call_id: source.tool_call_id,
+      kind: source.kind as ApprovalView['kind'],
+      payload,
+      justification: source.justification,
+      matched_rule: source.matched_rule ?? null,
+      signature: source.signature ?? null,
+      created_at: source.created_at,
+      expires_at: source.expires_at,
+      status,
+      decision,
+      scope: isRow ? source.scope ?? null : null,
+      decided_by: decidedBy,
+      decided_at: isRow ? source.decided_at ?? null : null,
+    }
+  }
+
+  /** 未决 + 最近已决（DB 为底，内存补刚落库前的请求） */
+  listRunApprovals(runId: string): { items: ApprovalView[]; pending: number } {
+    const rows = this.db.listApprovals(runId, 200)
+    const items = rows.map((row) => this.toApprovalView(row))
+    const known = new Set(items.map((item) => item.approval_id))
+    for (const request of this.approvals.list(runId)) {
+      if (!known.has(request.approval_id)) items.push(this.toApprovalView(request))
+    }
+    items.sort((a, b) => (a.created_at === b.created_at ? 0 : a.created_at < b.created_at ? -1 : 1))
+    return { items, pending: items.filter((item) => item.status === 'pending').length }
+  }
+
+  /**
+   * `POST /pipelines/:runId/approvals/:id/decision`：
+   * 命中进程内等待者 → 唤醒策略层的 await（run 继续执行）；
+   * 只命中库里的挂起行（服务重启后）→ 只结案落库，不再唤醒。
+   */
+  decideApproval(
+    runId: string,
+    approvalId: string,
+    choice: ApprovalChoice,
+    note?: string,
+  ): { ok: true; approval: ApprovalView } {
+    const outcome = this.approvals.resolveByUser(approvalId, choice)
+    const row = this.db.listApprovals(runId, 500).find((item) => item.approval_id === approvalId) ?? null
+
+    if (!outcome.ok) {
+      if (outcome.status === 404 && !row) {
+        throw new HttpError(404, `审批不存在: ${approvalId}`)
+      }
+      if (outcome.status === 404 && row) {
+        const persisted = decidePersistedApproval(row, choice)
+        if (!persisted.ok) throw new HttpError(persisted.status, persisted.detail ?? '审批已处理')
+        return this.applyApprovalDecision(runId, row, choice, note, false)
+      }
+      throw new HttpError(outcome.status, outcome.detail ?? '审批状态不允许该操作')
+    }
+
+    const request = outcome.resolution?.request ?? this.approvals.get(approvalId) ?? null
+    const source: ApprovalRequest | ApprovalRow | null = row ?? request
+    if (!source) throw new HttpError(404, `审批不存在: ${approvalId}`)
+    return this.applyApprovalDecision(runId, source, choice, note, true)
+  }
+
+  private applyApprovalDecision(
+    runId: string,
+    source: ApprovalRequest | ApprovalRow,
+    choice: ApprovalChoice,
+    note: string | undefined,
+    resumed: boolean,
+  ): { ok: true; approval: ApprovalView } {
+    const decision: 'allow' | 'deny' = choice === 'deny' ? 'deny' : 'allow'
+    const scope: 'once' | 'run' | 'rule' =
+      choice === 'allow_rule' ? 'rule' : choice === 'allow_for_run' ? 'run' : 'once'
+    const decidedAt = nowIso()
+    let payload: ApprovalView['payload'] = {}
+    if ('payload_json' in source) {
+      try {
+        payload = JSON.parse(source.payload_json || '{}') as ApprovalView['payload']
+      } catch {
+        payload = {}
+      }
+    } else {
+      payload = source.payload ?? {}
+    }
+    if (!resumed) {
+      // 库里遗留的挂起行：直接结案
+      this.db.resolveApproval(source.approval_id, decision, scope, 'user', decidedAt)
+    }
+    const subject = payload.cmd ?? payload.path ?? payload.domain ?? source.approval_id
+    try {
+      this.db.insertPolicyDecision({
+        pipeline_id: runId,
+        step_id: source.step_id ?? null,
+        tool_call_id: source.tool_call_id,
+        kind: 'approval',
+        subject,
+        decision: decision === 'allow' ? 'approved' : 'denied',
+        matched_rule: source.matched_rule ?? null,
+        justification: note?.trim() || source.justification,
+        scope,
+        decided_by: 'user',
+        created_at: decidedAt,
+      })
+    } catch (err) {
+      console.error('[Paper Factory] 审批决策落库失败:', err)
+    }
+    // 命中等待者时，`approval_resolved` 已由策略层回调推送（单一事件源）；
+    // 只有「重启后结案」才在这里补一条，避免重复事件。
+    if (!resumed) {
+      this.pipelines.pushRunEvent(runId, 'approval_resolved', {
+        approval_id: source.approval_id,
+        decision,
+        decided_by: 'user',
+        resumed: false,
+      })
+    }
+    const fresh = this.db.listApprovals(runId, 500).find((item) => item.approval_id === source.approval_id)
+    return { ok: true, approval: fresh ? this.toApprovalView(fresh) : this.toApprovalView(source) }
+  }
+
+  /** 项目工作区根（`/share` 搬运的落点；容器内 `/workspace`） */
+  private projectWorkspaceRoot(projectId: string): string {
+    const project = this.projects.get(projectId)
+    if (project) return project.taskWorkspace.rootDir
+    const fallback = path.resolve(this.storageLayout.tasks_root, projectId || 'default')
+    fs.mkdirSync(fallback, { recursive: true })
+    return fallback
+  }
+
+  private recordShareDecision(
+    projectId: string,
+    runId: string | null,
+    subject: string,
+    decision: 'allow' | 'forbidden',
+    justification: string,
+    matchedRule: string,
+  ): void {
+    try {
+      this.db.insertPolicyDecision({
+        pipeline_id: runId ?? projectId,
+        step_id: null,
+        tool_call_id: null,
+        kind: 'write',
+        subject,
+        decision,
+        matched_rule: matchedRule,
+        justification,
+        scope: null,
+        decided_by: 'policy',
+        created_at: nowIso(),
+      })
+    } catch (err) {
+      console.error('[Paper Factory] share 决策落库失败:', err)
+    }
+  }
+
+  /** R6b：`/share` → 任务工作区（默认 never 档下直接允许） */
+  pullFromShareForProject(
+    projectId: string,
+    remotePath: string,
+    localPath: string,
+    runId?: string | null,
+  ): ShareTransferResult {
+    const result = pullFromShare(
+      {
+        sharedRoot: this.storageLayout.shared_root,
+        workspaceRoot: this.projectWorkspaceRoot(projectId),
+      },
+      remotePath,
+      localPath,
+    )
+    const run = runId ? this.pipelines.get(runId) : null
+    this.addTimeline(run?.project_id ?? projectId, run?.linked_session_id ?? null, 'file_pulled_from_share', {
+      run_id: runId ?? null,
+      remote_path: result.remote_path,
+      local_path: result.local_path,
+      bytes: result.bytes,
+      files: result.files,
+    })
+    return result
+  }
+
+  /**
+   * R6b：任务工作区 → `/share`（宿主侧写通道）。
+   * 默认 `never` 档允许并记 `policy_decisions`；其它档位一律拒绝（人工介入后再放宽）。
+   */
+  pushToShareForProject(
+    projectId: string,
+    localPath: string,
+    remotePath: string,
+    note?: string,
+    runId?: string | null,
+  ): ShareTransferResult {
+    const runtime = resolveRuntimeProfile(process.env)
+    if (runtime.approval_policy !== 'never') {
+      this.recordShareDecision(
+        projectId,
+        runId ?? null,
+        remotePath,
+        'forbidden',
+        `档位 ${runtime.approval_policy} 下不允许宿主侧 share_push：请人工确认后用 PAPER_FACTORY_RUNTIME_PROFILE=yolo 重试`,
+        'share_push_requires_human',
+      )
+      throw new HttpError(
+        403,
+        `档位 ${runtime.approval_policy} 下不允许宿主侧 share_push（只读共享目录下请用 share_pull 读缓存）`,
+      )
+    }
+    const result = pushToShare(
+      {
+        sharedRoot: this.storageLayout.shared_root,
+        workspaceRoot: this.projectWorkspaceRoot(projectId),
+      },
+      localPath,
+      remotePath,
+    )
+    this.recordShareDecision(
+      projectId,
+      runId ?? null,
+      result.remote_path ?? remotePath,
+      'allow',
+      note?.trim() || '/share 只读：写回走宿主侧受限通道（share_push）',
+      'share_push',
+    )
+    const run = runId ? this.pipelines.get(runId) : null
+    this.addTimeline(run?.project_id ?? projectId, run?.linked_session_id ?? null, 'file_pushed_to_share', {
+      run_id: runId ?? null,
+      local_path: result.local_path,
+      remote_path: result.remote_path,
+      bytes: result.bytes,
+      files: result.files,
+    })
+    return result
+  }
+
+  /** Agent 工具 `share_pull` 的宿主能力（写时间线，不直接碰 `/share`） */
+  buildAgentShareCapability(run: PipelineRecord): AgentShareCapability {
+    return {
+      pull: async (input) => {
+        const result = this.pullFromShareForProject(run.project_id, input.remote_path, input.local_path, run.id)
+        return { bytes: result.bytes, files: result.files, remote_path: result.remote_path ?? null, local_path: result.local_path ?? null }
+      },
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Timeline

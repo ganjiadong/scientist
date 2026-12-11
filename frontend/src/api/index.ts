@@ -472,3 +472,44 @@ export function pipelineLogsSocketUrl(runId: string, fromSeq = 0): string {
   const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
   return `${protocol}://${window.location.host}/api/v1/pipelines/${runId}/logs/ws?from_seq=${fromSeq}`
 }
+
+// ---------------------------------------------------------------------------
+// R6b · 策略审计 / 人工审批 / /share 显式搬运
+// ---------------------------------------------------------------------------
+import type {
+  ApprovalDecisionChoice,
+  ApprovalListResponse,
+  ApprovalView,
+  PolicyDecisionListResponse,
+  ShareTransferResponse,
+} from './types'
+
+export const fetchPolicyDecisions = (runId: string, limit = 200) =>
+  request<PolicyDecisionListResponse>(`/api/v1/pipelines/${runId}/policy-decisions`, {
+    query: { limit },
+  })
+
+export const fetchRunApprovals = (runId: string) =>
+  request<ApprovalListResponse>(`/api/v1/pipelines/${runId}/approvals`)
+
+export const decideRunApproval = (
+  runId: string,
+  approvalId: string,
+  payload: { decision: ApprovalDecisionChoice; note?: string },
+) =>
+  request<{ ok: boolean; approval: ApprovalView }>(
+    `/api/v1/pipelines/${runId}/approvals/${encodeURIComponent(approvalId)}/decision`,
+    { method: 'POST', json: payload },
+  )
+
+export const pullSharePath = (payload: {
+  remote_path: string
+  local_path: string
+  project_id?: string
+}) => request<ShareTransferResponse>('/api/v1/share/pull', { method: 'POST', json: payload })
+
+export const pushSharePath = (payload: {
+  remote_path: string
+  local_path: string
+  project_id?: string
+}) => request<ShareTransferResponse>('/api/v1/share/push', { method: 'POST', json: payload })

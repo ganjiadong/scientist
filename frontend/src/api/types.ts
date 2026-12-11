@@ -1120,3 +1120,73 @@ export interface StepChatResponse {
   step: PipelineStepArtifact
   reply: AgentChatMessage
 }
+
+// ---------------------------------------------------------------------------
+// R6b · 策略审计与人工审批视图（只增）
+// ---------------------------------------------------------------------------
+
+export type PolicyDecisionKind = 'exec' | 'network' | 'write' | 'approval'
+export type PolicyDecisionValue = 'allow' | 'prompt' | 'forbidden' | 'approved' | 'denied'
+
+/** `GET /api/v1/pipelines/:runId/policy-decisions` 的一行（`policy_decisions` 表投影） */
+export interface PolicyDecisionView {
+  decision_id: string
+  pipeline_id: string
+  step_id: string | null
+  tool_call_id: string | null
+  kind: PolicyDecisionKind
+  /** 命令 / 域名 / 路径 */
+  subject: string
+  decision: PolicyDecisionValue
+  matched_rule: string | null
+  justification: string | null
+  scope: 'once' | 'run' | 'rule' | null
+  decided_by: 'policy' | 'user' | 'timeout'
+  /** 只增：决定时扮演的角色（老库为空） */
+  role_id?: string | null
+  created_at: string
+}
+
+export interface PolicyDecisionListResponse {
+  items: PolicyDecisionView[]
+  total: number
+  limit: number
+}
+
+export type ApprovalStatus = 'pending' | 'allowed' | 'denied' | 'timeout'
+export type ApprovalDecisionChoice = 'allow_once' | 'allow_for_run' | 'allow_rule' | 'deny'
+
+/** `approvals` 表 + 进程内等待状态的投影 */
+export interface ApprovalView {
+  approval_id: string
+  pipeline_id: string
+  node_id: string
+  step_id: string | null
+  tool_call_id: string
+  kind: 'exec' | 'network' | 'write_outside_profile' | 'long_running'
+  payload: { cmd?: string; domain?: string; path?: string; estimated_duration_ms?: number }
+  justification: string
+  matched_rule: string | null
+  signature: string | null
+  created_at: string
+  expires_at: string
+  status: ApprovalStatus
+  decision: string | null
+  scope: string | null
+  decided_by: string | null
+  decided_at: string | null
+}
+
+export interface ApprovalListResponse {
+  items: ApprovalView[]
+  pending: number
+}
+
+/** `POST /api/v1/share/pull|push` 的返回（宿主侧搬运） */
+export interface ShareTransferResponse {
+  ok: boolean
+  bytes: number
+  files: number
+  remote_path?: string
+  local_path?: string
+}

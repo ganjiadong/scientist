@@ -41,6 +41,8 @@ const READ_ONLY_TOOLS = [
   'finish',
   'report_blocked',
   'submit_result',
+  // R6b（§3.5）：/share 只读下的拉取工具（不受档位限制：只从共享目录读，不写共享目录）
+  'share_pull',
 ]
 
 const FULL_TOOLS = [...READ_ONLY_TOOLS, 'apply_patch', 'write_file', 'share_pull', 'share_push']

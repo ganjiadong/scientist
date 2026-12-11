@@ -9,6 +9,7 @@
 import type {
   AgentEvent,
   AgentExecCapability,
+  AgentShareCapability,
   AgentToolState,
   AgentWorkspaceLike,
   PipelineRunRef,
@@ -37,6 +38,7 @@ import { updatePlanTool } from './updatePlan'
 import { reportBlockedTool, REPORT_BLOCKED_NAME } from './reportBlocked'
 import { writeFileTool } from './writeFile'
 import { execCommandTool } from './execCommand'
+import { sharePullTool, SHARE_PULL_NAME } from './sharePull'
 import { readCommandOutputTool } from './readCommandOutput'
 import { stopCommandTool } from './stopCommand'
 import { getContextRemainingTool, GET_CONTEXT_REMAINING_NAME } from './getContextRemaining'
@@ -126,6 +128,8 @@ function registryFor(name: string, role: RoleManifest): RegisteredTool | null {
       return getContextRemainingTool
     case REPORT_BLOCKED_NAME:
       return reportBlockedTool
+    case SHARE_PULL_NAME:
+      return sharePullTool
     case 'exec_command':
       return execCommandTool
     case 'read_command_output':
@@ -142,7 +146,12 @@ function registryFor(name: string, role: RoleManifest): RegisteredTool | null {
 }
 
 export function buildToolSetForRole(role: RoleManifest): RegisteredTool[] {
-  const names = ROLE_GROUP_TOOL_NAMES[role.group] ?? ROLE_GROUP_TOOL_NAMES.coding
+  const groupNames = ROLE_GROUP_TOOL_NAMES[role.group] ?? ROLE_GROUP_TOOL_NAMES.coding
+  // R6b（§3.5）：`share_pull` 按档位开放（coding/ideation/review）；写作组不搬运缓存
+  const names =
+    role.group === 'writing' || groupNames.includes(SHARE_PULL_NAME)
+      ? groupNames
+      : [...groupNames, SHARE_PULL_NAME]
   // R6（§3.4 第①层）：档位没给的工具，模型连看都看不到
   const profile = permissionProfileForRole(role.role_id, role.group)
   const tools: RegisteredTool[] = []
@@ -190,6 +199,8 @@ export interface RunToolCallsOptions {
   onEvent?: (event: AgentEvent) => void
   /** 容器执行能力（B 波注入；缺省时 exec 类工具优雅报错） */
   exec?: AgentExecCapability
+  /** R6b（§3.5）：`/share` 拉取能力（缺省时 `share_pull` 返回 tool_error） */
+  share?: AgentShareCapability
   writeScope?: string[]
 }
 
@@ -349,6 +360,7 @@ async function executeToolCall(
       signal: options.signal,
       state: options.state,
       ...(options.exec ? { exec: options.exec } : {}),
+      ...(options.share ? { share: options.share } : {}),
       ...(writeScope ? { write_scope: writeScope } : {}),
       ...(options.onEvent ? { emit: options.onEvent } : {}),
     })

@@ -298,6 +298,19 @@ export interface AgentExecCapability {
   stop(request: { task_id: string }): Promise<AgentExecStopResult>
 }
 
+/** R6b：`/share` 只读下的宿主侧拉取通道（`share_pull` 工具用；时间线由宿主写） */
+export interface AgentShareCapability {
+  pull(input: {
+    remote_path: string
+    local_path: string
+  }): Promise<{
+    bytes: number
+    files: number
+    remote_path: string | null
+    local_path: string | null
+  }>
+}
+
 export interface PlanItem {
   step: string
   status: 'pending' | 'in_progress' | 'completed'
@@ -335,6 +348,8 @@ export interface ToolContext {
   emit?: (event: AgentEvent) => void
   /** 容器执行能力（B 波注入；缺省时 exec 类工具优雅报错） */
   exec?: AgentExecCapability
+  /** R6b：`/share` 只读下的拉取能力（缺省时 share_pull 返回 tool_error） */
+  share?: AgentShareCapability
 }
 
 export interface ToolHandlerOutcome {
@@ -471,6 +486,8 @@ export interface AgentStepInput {
   cwd?: string
   /** 宿主注入的容器执行能力（B 波由 store 提供；缺省时 exec 类工具返回 tool_error） */
   exec?: AgentExecCapability
+  /** R6b：`/share` 只读下的拉取能力（缺省时 share_pull 返回 tool_error） */
+  share?: AgentShareCapability
   /** R2B steer 队列接缝（宿主持有同一数组，drain 后就地删除） */
   pendingInput?: TurnInput[]
   /** R2B goal 视图：自停前检查 acceptance（缺省不检查） */

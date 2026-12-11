@@ -217,6 +217,57 @@ export class ApprovalStore {
   get(approvalId: string): ApprovalRequest | undefined {
     return this.requests.get(approvalId)
   }
+
+  /**
+   * 人工决策入口（REST 用）：404 不存在 / 409 已决（含超时）/ 200 成功。
+   * 只有命中进程内等待者才算「恢复执行」；库里遗留的挂起行由
+   * `decidePersistedApproval()` 处理（服务重启后没有等待者）。
+   */
+  resolveByUser(
+    approvalId: string,
+    choice: ApprovalChoice,
+    decidedBy: ApprovalDecidedBy = 'user',
+  ): UserDecisionOutcome {
+    const request = this.requests.get(approvalId)
+    if (!request) return { ok: false, status: 404, detail: `审批不存在: ${approvalId}` }
+    const resolved = this.resolutions.get(approvalId)
+    if (resolved || !this.waiters.has(approvalId)) {
+      return { ok: false, status: 409, detail: `审批已处理: ${resolved?.decision ?? 'expired'}` }
+    }
+    if (!this.approve(approvalId, choice, decidedBy)) {
+      return { ok: false, status: 409, detail: '审批已处理' }
+    }
+    return { ok: true, status: 200, resumed: true, resolution: this.resolutions.get(approvalId) }
+  }
+}
+
+/** REST 允许的四种人工结论（与 `ApprovalChoice` 同源，避免两处枚举漂移） */
+export const APPROVAL_CHOICES: ApprovalChoice[] = ['allow_once', 'allow_for_run', 'allow_rule', 'deny']
+
+export function isApprovalChoice(value: unknown): value is ApprovalChoice {
+  return typeof value === 'string' && (APPROVAL_CHOICES as string[]).includes(value)
+}
+
+export interface UserDecisionOutcome {
+  ok: boolean
+  status: 200 | 404 | 409
+  detail?: string
+  /** 是否命中进程内等待者（false = 只有库里的挂起行，例如服务重启后） */
+  resumed?: boolean
+  resolution?: ApprovalResolution
+}
+
+/**
+ * 把「已落库但没有等待者」的挂起行结案（服务重启 / 超时后清理）。
+ * 结论只落在 `approvals` 表与 `policy_decisions`，不会再唤醒任何 await。
+ */
+export function decidePersistedApproval(
+  row: { decision: string | null } | null,
+  choice: ApprovalChoice,
+): UserDecisionOutcome {
+  if (!row) return { ok: false, status: 404, detail: '审批不存在' }
+  if (row.decision) return { ok: false, status: 409, detail: `审批已处理: ${row.decision}` }
+  return { ok: true, status: 200, resumed: false, detail: choice === 'deny' ? 'denied' : 'approved' }
 }
 
 /** 只有这两档才会挂起（`never` / `granular` 一律回灌） */

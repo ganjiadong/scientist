@@ -79,6 +79,7 @@ import FileExplorer from '../components/FileExplorer'
 import { Modal } from '../components/Modal'
 import TerminalLogViewer from '../components/TerminalLogViewer'
 import type { ToastApi } from '../components/Toast'
+import PolicyTab from '../components/PolicyTab'
 import { cx, formatTime } from '../lib/format'
 
 export interface PipelinePageProps {
@@ -90,7 +91,7 @@ export interface PipelinePageProps {
   toast: ToastApi
 }
 
-type CenterTab = 'chat' | 'logs' | 'files' | 'terminal' | 'coe'
+type CenterTab = 'chat' | 'logs' | 'files' | 'terminal' | 'coe' | 'policy'
 
 const POLL_MS = 1200
 
@@ -2878,6 +2879,14 @@ export function PipelinePage({
                     </span>
                   )}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setCenterTab('policy')}
+                  className={cx('tab', centerTab === 'policy' && 'tab-active')}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  策略
+                </button>
               </div>
 
               {centerTab === 'chat' && (
@@ -2916,6 +2925,8 @@ export function PipelinePage({
               )}
 
               {centerTab === 'coe' && <CoeAuditTab detail={detail} />}
+
+              {centerTab === 'policy' && <PolicyTab runId={detail.id} />}
             </div>
 
             {/* 右栏：会话内模型与 Prompt 参数热切换 */}

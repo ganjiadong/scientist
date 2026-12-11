@@ -30,8 +30,26 @@
 ### 5. 统一持久化与目录隔离
 - **SQLite WAL 数据库**：采用 Node.js 内置 `node:sqlite`（WAL 模式），持久化至 `<ROOT_DIR>/.meta/paper_factory.db`（兼容旧版 `state.json` 自动一次性迁移）。
 - **统一存储根目录**：所有数据集中在 `.env` 指定的 `PAPER_FACTORY_ROOT_DIR`（兼容 `PAPER_FACTORY_STORAGE_ROOT`，默认 `./storage`）：
-  - **跨任务共享目录**（`<root>/share` → 容器 `/share`）：自动注入 `HF_HOME`、`HF_DATASETS_CACHE`、`TRANSFORMERS_CACHE`、`HUGGINGFACE_HUB_CACHE`、`TORCH_HOME`、`PAPER_FACTORY_SHARED_DIR`，跨项目复用模型权重与数据集缓存。
+  - **跨任务共享目录**（`<root>/share` → 容器 `/share`，默认 `:ro` 只读）：跨项目复用模型权重与数据集缓存；只读模式下 `HF_HOME` / `HF_DATASETS_CACHE` / `TRANSFORMERS_CACHE` / `HUGGINGFACE_HUB_CACHE` / `TORCH_HOME` 自动迁到 `/workspace/.cache`（每任务独立），需要预下载时用 `share_pull`（`POST /api/v1/share/pull`）从共享目录复制到工作区。
   - **任务工作目录**（`<root>/tasks/<project_id>` → 容器 `/workspace`）：自动注入 `PAPER_FACTORY_TASK_DIR`，隔离项目代码、实验产物与阶段产出。
+
+---
+
+## 安全模型
+
+平台的安全边界由三层组成。**诚实说明**：命令策略防的是"模型做傻事/坏事"，**不是**"防御恶意代码"（用户自己的训练脚本不是攻击者；容器内仍可直连 IP、访问挂载的 `/workspace`）。
+
+1. **容器隔离（第 0 层）**：每项目 1:1 容器，`--init`、`--cap-drop=ALL`、`--no-new-privileges`、`--pids-limit`；只挂 `/workspace`（读写）与 `/share`（默认只读）。
+2. **命令策略（第 1 层）**：`exec_command` 在宿主侧解析（shlex + 管道/重定向/嵌套执行）→ `allow | prompt | forbidden`；规则表在 `server/policy/rules/default.rules.json`，每条都带"给模型的建议"（拒绝时原样回灌）。
+3. **能力档位（第 2 层）**：26 个角色映射到 `read_only` / `workspace_write` / `danger_full_access` 三档（工具白名单 + 可写路径 + 网络域），并在工具层、策略层、存储层三处强制。
+
+**yolo 的真实语义**（默认档，对齐 Codex `AskForApproval::Never` + `SandboxMode::DangerFullAccess`）：不打断 ≈ 不设限并不成立——策略照样逐条检查，**检查通过就放行、检查不过就把原因 + justification 作为工具错误回灌模型**，由模型自己改道；默认路径**没有**"等用户点同意"这一步。只有显式切到 `untrusted` / `on_request` 才会挂人工审批（30 分钟超时自动拒绝），可经 `GET/POST /api/v1/pipelines/:runId/approvals*` 处理。
+
+**共享目录与缓存**：容器内 `/share` 默认 `:ro`（`PAPER_FACTORY_SHARE_MODE=rw` 可放宽，但有跨项目污染风险）。复用权重/数据集走宿主侧 `share_pull`（`POST /api/v1/share/pull`，写时间线），写回走 `share_push` 并记 `policy_decisions`。只读模式下 `HF_HOME` 等自动迁到 `/workspace/.cache`，避免训练下载直接失败。
+
+**网络**：L1 = 代理环境变量（只有守规矩的客户端才遵守）；L2 = 容器 DNS 指向宿主白名单解析器（非白名单域返回 NXDOMAIN，`PAPER_FACTORY_DNS_FILTER=0` 可关）。L2 **不是强边界**（可直连 IP / 自建 DNS）；L3（宿主 `DOCKER-USER` 链）需运维按需配置。
+
+**审计**：每次策略决策落 `policy_decisions`（命令/域名/路径 + 命中规则 + 理由 + 谁决定），界面「策略」页签按 run 列出 `prompt`/`forbidden`/`denied`。
 
 ---
 

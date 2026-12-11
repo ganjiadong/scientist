@@ -71,10 +71,13 @@ test('networkDns: 被拒域名会进 policy_decisions（onRejected → sink）',
   assert.deepEqual(decisions[0], { kind: 'network', decision: 'forbidden' })
 })
 
-test('networkDns: PAPER_FACTORY_DNS_FILTER=0 可关闭；端口/网关可注入', () => {
-  assert.equal(dnsFilterEnabled({}), true)
+test('networkDns: 默认关闭，显式 1/on 才启用；端口/网关可注入', () => {
+  // 默认关闭（失败安全）：宿主解析器未启动时若注入 --dns，容器内 DNS 会整体失效。
+  assert.equal(dnsFilterEnabled({}), false)
   assert.equal(dnsFilterEnabled({ [DNS_FILTER_ENV]: '0' }), false)
   assert.equal(dnsFilterEnabled({ [DNS_FILTER_ENV]: 'off' }), false)
+  assert.equal(dnsFilterEnabled({ [DNS_FILTER_ENV]: '1' }), true)
+  assert.equal(dnsFilterEnabled({ [DNS_FILTER_ENV]: 'on' }), true)
   const filter = new DnsFilter({ port: 0, allowlist: [] })
   assert.equal(filter.getStats().queries, 0)
 })

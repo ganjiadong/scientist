@@ -886,6 +886,7 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       turn,
       ...(writeScope ? { writeScope } : {}),
       ...(input.exec ? { exec: input.exec } : {}),
+      ...(input.share ? { share: input.share } : {}),
       ...(input.onEvent ? { onEvent: input.onEvent } : {}),
     })
     records.push(...executed.records)
