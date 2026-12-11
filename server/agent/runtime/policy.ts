@@ -211,9 +211,30 @@ export function describeRuntimeProfile(profile: RuntimeProfile): string {
 }
 
 // ---------------------------------------------------------------------------
-// 命令规则（R6 策略引擎的最小实现；R6 只需替换 `rules`，不动本文件契约）
+// 命令行决策：**规则表只有一份**
+//
+// R2B 时代这里有一张简易正则规则表。R6 起规则统一收敛到 `server/policy/`：
+//   - 解析：`server/policy/parse.ts`（shlex + 元字符 + 嵌套执行 + 路径规范化）
+//   - 规则与引擎：`server/policy/execPolicy.ts`（前缀匹配 + basename 回退 + 加载自检）
+//   - 载体：`server/policy/rules/default.rules.json`（允许/需确认/禁止三张清单）
+//   - 完整接线：`server/policy/index.ts::createToolPolicy`（档位 + 写域 + 审批）
+//
+// 本文件只保留 R2B 的两件事：
+//   1. 档位解析（`ApprovalPolicy` / `SandboxMode`，角色只收紧不提档）
+//   2. 把引擎结论按档位转成 `ToolPolicy` 决策（`never` 档 = 拒绝即回灌，绝不挂人审）
 // ---------------------------------------------------------------------------
+import {
+  DEFAULT_RULES as POLICY_EXEC_RULES,
+  evaluateParsedCommand,
+  type ExecRule,
+} from '../../policy/execPolicy'
+import { parseCommand } from '../../policy/parse'
 
+/**
+ * 兼容 R2B 的**正则覆盖**接缝（`options.rules`）。
+ * 它不是默认规则表的来源：默认规则在 `server/policy/rules/default.rules.json`。
+ * 只为「测试/单次部署临时覆盖」而存在，R6 起正常路径应使用 `server/policy/index.ts`。
+ */
 export interface CommandRule {
   id: string
   /** 作用于 `exec_command` 的 cmd；`tools` 显式给定时改为按工具名匹配 */
@@ -223,63 +244,8 @@ export interface CommandRule {
   tools?: string[]
 }
 
-/** 默认规则表（宁缺毋滥：只放「确定性高危」与「确定性安全」两类） */
-export const DEFAULT_POLICY_RULES: CommandRule[] = [
-  {
-    id: 'rm_root',
-    pattern: /(^|[;&|]\s*)rm\s+(-[^\s]+\s+)*(\/|\/\*|~|~\/|\$HOME)(\s|$)/,
-    decision: 'forbidden',
-    justification: '禁止递归删除根目录或家目录（不可恢复）',
-  },
-  {
-    id: 'rm_recursive_force',
-    pattern: /(^|[;&|]\s*)rm\s+-[^\s]*[rf][^\s]*\s+(-[^\s]+\s+)*(?!--no-preserve-root)(\/(?!workspace)[^\s]*)/,
-    decision: 'prompt',
-    justification: '对容器绝对路径执行 rm -rf，需要人工确认影响范围',
-  },
-  {
-    id: 'mkfs_or_dd',
-    pattern: /\b(mkfs(\.\w+)?|fdisk|parted|dd\s+of=\/dev\/)/,
-    decision: 'forbidden',
-    justification: '禁止操作块设备（会破坏容器文件系统）',
-  },
-  {
-    id: 'fork_bomb',
-    pattern: /:\(\)\s*\{[^}]*:\s*\|\s*:/,
-    decision: 'forbidden',
-    justification: '禁止 fork 炸弹',
-  },
-  {
-    id: 'host_power',
-    pattern: /\b(shutdown|reboot|halt|poweroff|init\s+0)\b/,
-    decision: 'forbidden',
-    justification: '禁止关闭宿主机/容器',
-  },
-  {
-    id: 'nested_docker',
-    pattern: /\bdocker\s+(exec|run|create|rm|kill|compose)\b/,
-    decision: 'forbidden',
-    justification: '容器的 /workspace 内禁止嵌套调用 docker（越权访问宿主 Docker socket）',
-  },
-  {
-    id: 'sudo',
-    pattern: /(^|[;&|]\s*)sudo\b/,
-    decision: 'prompt',
-    justification: '提权命令需要人工确认',
-  },
-  {
-    id: 'chmod_world_writable_root',
-    pattern: /chmod\s+(-R\s+)?[0-7]{3,4}\s+\/(\s|$)/,
-    decision: 'forbidden',
-    justification: '禁止修改根目录权限',
-  },
-  {
-    id: 'pip_install',
-    pattern: /\b(pip3?|uv\s+pip)\s+install\b/,
-    decision: 'allow',
-    justification: '安装依赖是受允许的常规操作（容器内）',
-  },
-]
+/** 默认规则表（唯一真相：`server/policy/rules/default.rules.json`；这里只是转发） */
+export const DEFAULT_POLICY_RULES: ExecRule[] = POLICY_EXEC_RULES
 
 /** 只读档下禁止的写工具 */
 export const WRITE_TOOLS = new Set(['apply_patch', 'write_file'])
@@ -305,8 +271,12 @@ export interface PolicyAuditEvent {
 
 export interface RuntimeToolPolicyOptions {
   onAudit?: (event: PolicyAuditEvent) => void
-  /** 覆盖默认规则（R6 接缝 / 测试用） */
+  /** 覆盖默认规则（R2B 兼容接缝：正则规则；R6 正常路径不传） */
   rules?: CommandRule[]
+  /** 覆盖引擎规则（R6 接缝：token 前缀规则） */
+  execRules?: ExecRule[]
+  /** exec 的工作目录（写域判定用） */
+  cwd?: string
 }
 
 export interface RuntimePolicyEvaluation {
@@ -327,7 +297,7 @@ function escalate(justification: string): PolicyDecision {
   return { decision: 'prompt', justification }
 }
 
-function matchRule(
+function matchLegacyRule(
   call: ToolCallRequest,
   rules: CommandRule[],
 ): { rule: CommandRule; target: string } | null {
@@ -340,6 +310,7 @@ function matchRule(
     if (!appliesTo) continue
     const target = rule.tools && rule.tools.length > 0 ? call.name : cmd
     if (!target) continue
+    rule.pattern.lastIndex = 0
     if (rule.pattern.test(target)) return { rule, target }
   }
   return null
@@ -360,7 +331,6 @@ export function evaluateRuntimePolicy(
   call: ToolCallRequest,
   options: RuntimeToolPolicyOptions = {},
 ): RuntimePolicyEvaluation {
-  const rules = options.rules ?? DEFAULT_POLICY_RULES
   const base = (decision: PolicyDecision, ruleId: string | null): RuntimePolicyEvaluation => {
     const final = convertForProfile(profile, decision)
     const auditType: PolicyAuditEvent['type'] =
@@ -390,7 +360,7 @@ export function evaluateRuntimePolicy(
     }
   }
 
-  // ---- 沙箱档优先：只读档不允许任何写入
+  // ---- 沙箱档优先：只读档不允许任何写入（与规则引擎正交，先拦）
   if (profile.sandbox_mode === 'read_only') {
     if (WRITE_TOOLS.has(call.name)) {
       return base(deny(`沙箱档 read_only 禁止写工作区（工具 ${call.name}）`), 'sandbox_read_only')
@@ -401,23 +371,49 @@ export function evaluateRuntimePolicy(
     }
   }
 
-  const matched = matchRule(call, rules)
-  if (!matched) {
+  // ---- R2B 兼容接缝：显式正则覆盖（正常路径不传）
+  if (options.rules && call.name === 'exec_command') {
+    const legacy = matchLegacyRule(call, options.rules)
+    if (legacy) {
+      const justification = legacy.rule.justification
+      if (legacy.rule.decision === 'allow') return base(allow(), legacy.rule.id)
+      if (legacy.rule.decision === 'forbidden') return base(deny(justification), legacy.rule.id)
+      return base(escalate(justification), legacy.rule.id)
+    }
     if (profile.approval_policy === 'untrusted') {
-      // untrusted：除非显式规则放行，一律需批准；本轮无人工通道 → 回灌
       return base(escalate('未命中白名单规则（untrusted 档只放行显式规则）'), null)
     }
     return base(allow(), null)
   }
 
-  const justification = matched.rule.justification
-  if (matched.rule.decision === 'allow') return base(allow(), matched.rule.id)
-  if (matched.rule.decision === 'forbidden') return base(deny(justification), matched.rule.id)
-  return base(escalate(justification), matched.rule.id)
+  // ---- 非 exec 工具：没有命令可解析（写域由 `server/policy/index.ts` 负责）
+  if (call.name !== 'exec_command') {
+    return base(allow(), null)
+  }
+
+  const cmd = typeof call.arguments?.cmd === 'string' ? call.arguments.cmd : ''
+  if (!cmd.trim()) return base(allow(), null)
+
+  const parsed = parseCommand(cmd)
+  const result = evaluateParsedCommand(parsed, {
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    ...(options.execRules ? { rules: options.execRules } : {}),
+  })
+  const ruleId = result.matched_rule_id ?? null
+  const justification = result.justification ?? result.reason
+
+  if (result.decision === 'forbidden') return base(deny(justification), ruleId)
+  if (result.decision === 'prompt') return base(escalate(justification), ruleId)
+
+  if (ruleId === null && profile.approval_policy === 'untrusted') {
+    // untrusted：未命中显式规则 → 需批准（本轮无人工通道 → 回灌）
+    return base(escalate('未命中白名单规则（untrusted 档只放行显式规则）'), null)
+  }
+  return base(allow(), ruleId)
 }
 
 /** 档位转换（对齐 §4.1 表 + §8.2 修订） */
-function convertForProfile(
+export function convertForProfile(
   profile: RuntimeProfile,
   decision: PolicyDecision,
 ): PolicyDecision {
@@ -444,7 +440,7 @@ function convertForProfile(
   }
 }
 
-/** 把档位接到 R2 的 `ToolPolicy.check` 接缝上（R6 只替换 `rules`） */
+/** 把档位接到 R2 的 `ToolPolicy.check` 接缝上（档位转换 + 委托引擎） */
 export function createRuntimeToolPolicy(
   profile: RuntimeProfile,
   options: RuntimeToolPolicyOptions = {},

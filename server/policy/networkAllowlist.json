@@ -1,0 +1,38 @@
+{
+  "base": [],
+  "by_profile": {
+    "read_only": [
+      "arxiv.org",
+      "export.arxiv.org",
+      "api.semanticscholar.org",
+      "doi.org",
+      "openreview.net",
+      "aclanthology.org",
+      "www.semanticscholar.org"
+    ],
+    "workspace_write": [
+      "pypi.org",
+      "files.pythonhosted.org",
+      "huggingface.co",
+      "cdn-lfs.huggingface.co",
+      "cdn-lfs-us-1.huggingface.co",
+      "github.com",
+      "codeload.github.com",
+      "raw.githubusercontent.com",
+      "objects.githubusercontent.com",
+      "conda.anaconda.org",
+      "repo.anaconda.com",
+      "download.pytorch.org",
+      "registry.npmjs.org",
+      "storage.googleapis.com"
+    ],
+    "danger_full_access": [
+      "arxiv.org",
+      "export.arxiv.org",
+      "api.semanticscholar.org",
+      "doi.org",
+      "openreview.net",
+      "aclanthology.org"
+    ]
+  }
+}

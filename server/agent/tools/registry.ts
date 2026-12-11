@@ -25,6 +25,7 @@ import type {
 } from '../types'
 import { forbiddenMessage, safePolicyCheck } from '../policy'
 import { hintForErrorKind } from '../hints'
+import { permissionProfileForRole } from '../../policy/profiles'
 import { argsPreview } from './result'
 import { applyPatchTool } from './applyPatch'
 import { buildFinishTool, FINISH_NAME } from './finish'
@@ -142,8 +143,11 @@ function registryFor(name: string, role: RoleManifest): RegisteredTool | null {
 
 export function buildToolSetForRole(role: RoleManifest): RegisteredTool[] {
   const names = ROLE_GROUP_TOOL_NAMES[role.group] ?? ROLE_GROUP_TOOL_NAMES.coding
+  // R6（§3.4 第①层）：档位没给的工具，模型连看都看不到
+  const profile = permissionProfileForRole(role.role_id, role.group)
   const tools: RegisteredTool[] = []
   for (const name of names) {
+    if (!profile.tools.includes(name)) continue
     const tool = registryFor(name, role)
     if (tool) tools.push(tool)
   }

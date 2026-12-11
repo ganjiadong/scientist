@@ -57,6 +57,46 @@ export interface DbExecTaskRow extends ExecTaskView {
   log_file_path: string
 }
 
+/** R6（§3.8）：策略决策审计行 */
+export interface PolicyDecisionRow {
+  decision_id: string
+  pipeline_id: string
+  step_id: string | null
+  tool_call_id: string | null
+  kind: string
+  subject: string
+  decision: string
+  matched_rule: string | null
+  justification: string | null
+  scope: string | null
+  decided_by: string
+  created_at: string
+}
+
+/** R6（§3.7.3）：审批行 */
+export interface ApprovalRow {
+  approval_id: string
+  pipeline_id: string
+  node_id: string
+  step_id: string | null
+  tool_call_id: string
+  kind: string
+  payload_json: string
+  justification: string
+  matched_rule: string | null
+  signature: string | null
+  created_at: string
+  expires_at: string
+  decision: string | null
+  scope: string | null
+  decided_by: string | null
+  decided_at: string | null
+}
+
+function newLocalId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+}
+
 export interface LegacyDiskState {
   version?: number
   profiles?: DbProfileRow[]
@@ -389,6 +429,43 @@ export class PaperFactoryDb {
         FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_attempts_pipe ON pipeline_attempts(pipeline_id, started_at);
+
+      CREATE TABLE IF NOT EXISTS policy_decisions (
+        decision_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        step_id TEXT,
+        tool_call_id TEXT,
+        kind TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        matched_rule TEXT,
+        justification TEXT,
+        scope TEXT,
+        decided_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS approvals (
+        approval_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        node_id TEXT NOT NULL DEFAULT '',
+        step_id TEXT,
+        tool_call_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        justification TEXT NOT NULL,
+        matched_rule TEXT,
+        signature TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decision TEXT,
+        scope TEXT,
+        decided_by TEXT,
+        decided_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_policy_decisions_pipe ON policy_decisions(pipeline_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_approvals_pipe ON approvals(pipeline_id, created_at);
     `)
     // R4（§3.10）：旧库增量列（CREATE 里已带默认值，这里兜已有表）
     this.ensureColumn('pipelines', 'workflow_version', 'INTEGER NOT NULL DEFAULT 1')
@@ -409,6 +486,93 @@ export class PaperFactoryDb {
     } catch (err) {
       console.error(`[Paper Factory] 补列失败 ${table}.${column}:`, err)
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // R6（§3.8）策略决策审计 + （§3.7.3）审批
+  // -------------------------------------------------------------------------
+
+  insertPolicyDecision(
+    entry: Omit<PolicyDecisionRow, 'decision_id'> & { decision_id?: string },
+  ): void {
+    const id = entry.decision_id ?? newLocalId('pd')
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO policy_decisions
+         (decision_id, pipeline_id, step_id, tool_call_id, kind, subject, decision, matched_rule, justification, scope, decided_by, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        sqlStr(id),
+        sqlStr(entry.pipeline_id, ''),
+        sqlOptStr(entry.step_id ?? null),
+        sqlOptStr(entry.tool_call_id ?? null),
+        sqlStr(entry.kind, 'exec'),
+        sqlStr(entry.subject, ''),
+        sqlStr(entry.decision, 'allow'),
+        sqlOptStr(entry.matched_rule ?? null),
+        sqlOptStr(entry.justification ?? null),
+        sqlOptStr(entry.scope ?? null),
+        sqlStr(entry.decided_by, 'policy'),
+        sqlStr(entry.created_at, new Date().toISOString()),
+      )
+  }
+
+  listPolicyDecisions(pipelineId: string, limit = 500): PolicyDecisionRow[] {
+    return this.db
+      .prepare(`SELECT * FROM policy_decisions WHERE pipeline_id = ? ORDER BY created_at ASC LIMIT ?`)
+      .all(pipelineId, Math.max(1, limit)) as unknown as PolicyDecisionRow[]
+  }
+
+  insertApproval(
+    entry: Omit<ApprovalRow, 'decision' | 'scope' | 'decided_by' | 'decided_at'>,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO approvals
+         (approval_id, pipeline_id, node_id, step_id, tool_call_id, kind, payload_json, justification, matched_rule, signature, created_at, expires_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        sqlStr(entry.approval_id),
+        sqlStr(entry.pipeline_id, ''),
+        sqlStr(entry.node_id, ''),
+        sqlOptStr(entry.step_id ?? null),
+        sqlStr(entry.tool_call_id, ''),
+        sqlStr(entry.kind, 'exec'),
+        sqlStr(entry.payload_json, '{}'),
+        sqlStr(entry.justification, ''),
+        sqlOptStr(entry.matched_rule ?? null),
+        sqlOptStr(entry.signature ?? null),
+        sqlStr(entry.created_at, new Date().toISOString()),
+        sqlStr(entry.expires_at, new Date().toISOString()),
+      )
+  }
+
+  resolveApproval(
+    approvalId: string,
+    decision: string,
+    scope: string,
+    decidedBy: string,
+    decidedAt: string,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE approvals SET decision = ?, scope = ?, decided_by = ?, decided_at = ? WHERE approval_id = ?`,
+      )
+      .run(
+        sqlStr(decision, 'deny'),
+        sqlStr(scope, 'deny'),
+        sqlStr(decidedBy, 'timeout'),
+        sqlStr(decidedAt, new Date().toISOString()),
+        sqlStr(approvalId),
+      )
+  }
+
+  listApprovals(pipelineId: string, limit = 200): ApprovalRow[] {
+    return this.db
+      .prepare(`SELECT * FROM approvals WHERE pipeline_id = ? ORDER BY created_at ASC LIMIT ?`)
+      .all(pipelineId, Math.max(1, limit)) as unknown as ApprovalRow[]
   }
 
   runTransaction(fn: () => void): void {

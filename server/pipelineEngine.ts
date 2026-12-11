@@ -38,6 +38,8 @@ import {
   type PolicyAuditEvent,
   type RuntimeProfile,
 } from './agent/runtime/policy'
+import { createToolPolicy, type PolicyAuditSink } from './policy'
+import type { ApprovalStore } from './policy/approvals'
 import { budgetForRole } from './agent/types'
 import type {
   AgentEvent,
@@ -292,6 +294,10 @@ export interface PipelineEngineHooks {
   getStorageRoot?: () => string | null
   /** R5（§3.5）：任务目录（`<task_dir>/AGENTS.md` / `AGENTS.override.md`） */
   getTaskDir?: (run: PipelineRecord) => string | null
+  /** R6（§3.8）：策略决策审计（store 落 `policy_decisions` 表；缺省只在内存事件里） */
+  getPolicyAudit?: () => PolicyAuditSink | null
+  /** R6（§3.7.3）：审批缓存（仅 untrusted / on_request 档使用；缺省不挂人审） */
+  getApprovals?: () => ApprovalStore | null
 }
 
 /** R2B：手动模式审阅闸门的运行时句柄（不参与序列化） */
@@ -547,7 +553,12 @@ export class PipelineEngine {
     this.runtime = runtime ?? resolveRuntimeProfile(process.env)
     this.toolPolicy = isLegacyRuntime(this.runtime)
       ? allowAllPolicy
-      : createRuntimeToolPolicy(this.runtime, { onAudit: (event) => this.onPolicyAudit(event) })
+      : createToolPolicy({
+          runtime: this.runtime,
+          audit: hooks.getPolicyAudit?.() ?? null,
+          approvals: hooks.getApprovals?.() ?? null,
+          onAudit: (event) => this.onPolicyAudit(event),
+        })
   }
 
   /** 当前运行档位（只读；前端/日志用） */
@@ -2362,7 +2373,32 @@ export class PipelineEngine {
     const roleProfile = runtimeProfileForRole(this.runtime, roleId)
     const stepPolicy: ToolPolicy = this.legacy
       ? this.toolPolicy
-      : createRuntimeToolPolicy(roleProfile, { onAudit: (event) => this.onPolicyAudit(event) })
+      : createToolPolicy({
+          runtime: roleProfile,
+          role_id: roleId,
+          run_id: run.id,
+          pipeline_id: run.id,
+          step_id: run.awaiting_step_id ?? null,
+          audit: this.hooks.getPolicyAudit?.() ?? null,
+          approvals: this.hooks.getApprovals?.() ?? null,
+          onAudit: (event) => this.onPolicyAudit(event),
+          onApprovalRequested: (request) => {
+            this.pushEvent(run, 'approval_requested', {
+              approval_id: request.approval_id,
+              kind: request.kind,
+              justification: request.justification,
+              payload: request.payload,
+              expires_at: request.expires_at,
+            })
+          },
+          onApprovalResolved: (request, decision, decidedBy) => {
+            this.pushEvent(run, 'approval_resolved', {
+              approval_id: request.approval_id,
+              decision,
+              decided_by: decidedBy,
+            })
+          },
+        })
     const goalContext = this.renderGoalForAttempt(run)
     const goalView = this.goalViewFor(run.state.goal)
     // R2B：acceptance 闸门只在「本步有可能达成剩余验收条件」时才装到循环上：

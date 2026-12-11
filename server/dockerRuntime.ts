@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import type { ContainerProxyConfig } from '../frontend/src/api/types'
+import { dnsFilterEnabled } from './policy/dnsFilter'
 
 const execFileAsync = promisify(execFile)
 
@@ -76,6 +77,52 @@ export function buildSecurityFlagsList(sec?: ContainerSecurityOptions): string[]
   return flags
 }
 
+// ---------------------------------------------------------------------------
+// R6 · /share 只读 + 网络 DNS 过滤（规格 §3.5 / §3.6）
+// ---------------------------------------------------------------------------
+
+export type ShareMountMode = 'ro' | 'rw'
+export const SHARE_MODE_ENV = 'PAPER_FACTORY_SHARE_MODE'
+
+/** `PAPER_FACTORY_SHARE_MODE=ro|rw`，默认 `ro`（跨项目污染风险优先） */
+export function resolveShareMode(env: Record<string, string | undefined> = process.env): ShareMountMode {
+  const raw = String(env[SHARE_MODE_ENV] ?? '').trim().toLowerCase()
+  return raw === 'rw' ? 'rw' : 'ro'
+}
+
+/** `-v <host>:/share:ro|rw` 的第二个参数 */
+export function buildShareMountArg(absShared: string, mode: ShareMountMode): string {
+  return `${absShared}:/share:${mode}`
+}
+
+/**
+ * 容器的 `--dns` 参数（网关地址由 `docker network inspect bridge` 读取，**不硬编码**）。
+ * 关掉过滤（`PAPER_FACTORY_DNS_FILTER=0`）或读不到网关 → 空数组（保留 Docker 默认 DNS）。
+ */
+export function buildDnsArgs(options: { enabled: boolean; gateway: string | null }): string[] {
+  if (!options.enabled || !options.gateway) return []
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(options.gateway)) return []
+  return ['--dns', options.gateway]
+}
+
+/** 只读共享目录时的缓存位置（`HF_HOME` 迁到任务本地，见 §3.5） */
+export const WORKSPACE_CACHE_ENV: Record<string, string> = {
+  HF_HOME: '/workspace/.cache/huggingface',
+  HF_DATASETS_CACHE: '/workspace/.cache/datasets',
+  TRANSFORMERS_CACHE: '/workspace/.cache/huggingface/transformers',
+  HUGGINGFACE_HUB_CACHE: '/workspace/.cache/huggingface/hub',
+  TORCH_HOME: '/workspace/.cache/torch',
+}
+
+/** 共享目录可写时沿用旧的 `/share` 缓存布局 */
+export const SHARE_CACHE_ENV: Record<string, string> = {
+  HF_HOME: '/share/huggingface',
+  HF_DATASETS_CACHE: '/share/datasets',
+  TRANSFORMERS_CACHE: '/share/huggingface/transformers',
+  HUGGINGFACE_HUB_CACHE: '/share/huggingface/hub',
+  TORCH_HOME: '/share/models/torch',
+}
+
 export function buildExternalCliBridgeCommand(containerName: string, cwd = '/workspace'): string {
   const safeName = containerName.replace(/[^a-zA-Z0-9_.-]/g, '') || 'pf_container'
   const safeCwd = cwd.trim() || '/workspace'
@@ -112,6 +159,28 @@ export function applyProxyEnv(
 
 export class DockerRuntime {
   private healthCache: { expiresAt: number; data: DockerHealthInfo } | null = null
+  /** R6：docker bridge 网关（`--dns` 用；undefined = 还没查过） */
+  private bridgeGateway: string | null | undefined
+
+  /**
+   * 读 `docker network inspect bridge` 的网关地址（容器 `--dns` 指向它 = 指向宿主 DNS 过滤器）。
+   * **不硬编码 172.17.0.1**：自定义 docker 网络/rootless 场景下网关不是这个地址。
+   */
+  async resolveBridgeGateway(): Promise<string | null> {
+    if (this.bridgeGateway !== undefined) return this.bridgeGateway
+    try {
+      const { stdout } = await execFileAsync(
+        'docker',
+        ['network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}'],
+        { timeout: 4000 },
+      )
+      const value = stdout.trim()
+      this.bridgeGateway = /^\d{1,3}(\.\d{1,3}){3}$/.test(value) ? value : null
+    } catch {
+      this.bridgeGateway = null
+    }
+    return this.bridgeGateway
+  }
 
   async checkHealth(forceRefresh = false): Promise<DockerHealthInfo> {
     if (!forceRefresh && this.healthCache && Date.now() < this.healthCache.expiresAt) {
@@ -272,6 +341,12 @@ export class DockerRuntime {
     await execFileAsync('docker', ['rm', '-f', containerName], { timeout: 5000 }).catch(() => undefined)
 
     const securityFlags = buildSecurityFlagsList(opts.security)
+    const shareMode = resolveShareMode()
+    if (shareMode === 'rw') {
+      console.warn(
+        '[Paper Factory] /share 以 rw 挂载：共享目录可写，存在跨项目污染风险（PAPER_FACTORY_SHARE_MODE=rw）',
+      )
+    }
     const args: string[] = [
       'run',
       '-d',
@@ -289,8 +364,17 @@ export class DockerRuntime {
       '-v',
       `${absWorkspace}:/workspace:rw`,
       '-v',
-      `${absShared}:/share:rw`,
+      buildShareMountArg(absShared, shareMode),
     ]
+
+    // R6：容器 DNS 指向宿主白名单解析器（网关地址实时读取，不硬编码）
+    if (dnsFilterEnabled()) {
+      const gateway = await this.resolveBridgeGateway()
+      args.push(...buildDnsArgs({ enabled: true, gateway }))
+      if (!gateway) {
+        console.warn('[Paper Factory] 读取 docker bridge 网关失败，容器 DNS 过滤本轮未生效')
+      }
+    }
 
     if (opts.shmSize && opts.shmSize.trim()) {
       args.push('--shm-size', opts.shmSize.trim())
@@ -303,13 +387,10 @@ export class DockerRuntime {
     }
 
     const mergedEnv: Record<string, string> = {
-      HF_HOME: '/share/huggingface',
-      HF_DATASETS_CACHE: '/share/datasets',
-      TRANSFORMERS_CACHE: '/share/huggingface/transformers',
-      HUGGINGFACE_HUB_CACHE: '/share/huggingface/hub',
-      TORCH_HOME: '/share/models/torch',
+      ...(shareMode === 'ro' ? WORKSPACE_CACHE_ENV : SHARE_CACHE_ENV),
       PAPER_FACTORY_SHARED_DIR: '/share',
       PAPER_FACTORY_TASK_DIR: '/workspace',
+      PAPER_FACTORY_SHARE_MODE: shareMode,
     }
 
     applyProxyEnv(mergedEnv, opts.proxy)

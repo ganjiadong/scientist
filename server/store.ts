@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { ApprovalStore } from './policy/approvals'
 import type {
   AgentGroupKey,
   AgentModelSource,
@@ -187,6 +188,8 @@ export class ScientistStore {
   readonly tasks = new Map<string, StoredTask>()
   readonly timeline: TimelineEventView[] = []
   readonly pipelines: PipelineEngine
+  /** R6（§3.7.3）：审批缓存 + 落库（`approvals` 表） */
+  readonly approvals: ApprovalStore
   baseline: ContainerBaselineConfig
   migratedFromJson: string | null = null
   private dirtyPipelineTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -197,6 +200,39 @@ export class ScientistStore {
     const dbPath = dataDir ? path.join(this.dataDir, 'paper_factory.db') : this.storageLayout.db_path
     this.db = new PaperFactoryDb(dbPath)
     this.baseline = this.db.loadBaseline(defaultBaselineConfig())
+
+    // R6（§3.7.3）：审批请求落 `approvals` 表（进程内缓存 allow_for_run / allow_rule）
+    this.approvals = new ApprovalStore({
+      persistence: {
+        insertApproval: (request) => {
+          try {
+            this.db.insertApproval({
+              approval_id: request.approval_id,
+              pipeline_id: request.pipeline_id,
+              node_id: request.node_id,
+              step_id: request.step_id ?? null,
+              tool_call_id: request.tool_call_id,
+              kind: request.kind,
+              payload_json: JSON.stringify(request.payload ?? {}),
+              justification: request.justification,
+              matched_rule: request.matched_rule ?? null,
+              signature: request.signature ?? null,
+              created_at: request.created_at,
+              expires_at: request.expires_at,
+            })
+          } catch (err) {
+            console.error('[Paper Factory] 审批落库失败:', err)
+          }
+        },
+        resolveApproval: (approvalId, decision, scope, decidedBy, decidedAt) => {
+          try {
+            this.db.resolveApproval(approvalId, decision, scope, decidedBy, decidedAt)
+          } catch (err) {
+            console.error('[Paper Factory] 审批结果落库失败:', err)
+          }
+        },
+      },
+    })
 
     this.pipelines = new PipelineEngine({
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
@@ -264,6 +300,25 @@ export class ScientistStore {
         }
       },
       loadAttempts: (runId) => this.db.listPipelineAttempts(runId),
+      // R6（§3.8）：策略决策审计落 `policy_decisions` 表
+      getPolicyAudit: () => ({
+        record: (entry) => {
+          try {
+            this.db.insertPolicyDecision({
+              ...entry,
+              step_id: entry.step_id ?? null,
+              tool_call_id: entry.tool_call_id ?? null,
+              matched_rule: entry.matched_rule ?? null,
+              justification: entry.justification ?? null,
+              scope: entry.scope ?? null,
+            })
+          } catch (err) {
+            console.error('[Paper Factory] 策略决策落库失败:', err)
+          }
+        },
+      }),
+      // R6（§3.7.3）：审批缓存（仅 untrusted / on_request 档会用到）
+      getApprovals: () => this.approvals,
       onTaskResetWorkspace: (run, cleanCodeWorkspace) =>
         this.resetTaskWorkspaceDir(run, Boolean(cleanCodeWorkspace)),
       onLogAppended: (runId, entry) => {
