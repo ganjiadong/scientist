@@ -1,0 +1,596 @@
+﻿/**
+ * R2 · Agent 工具循环（§3.1）
+ *
+ * 采样（带 tools）→ 模型返回 tool_calls → 宿主执行 → 结果作为消息回灌 → 再采样
+ * …… → 模型自停（不再请求工具）→ 步骤结束
+ *
+ * 两条不可妥协的语义：
+ * 1. **工具失败是消息，不是异常**（失败不中断循环，只有守卫命中 / abort 才中断）
+ * 2. **模型自停是正常结束路径**，`submit_result` / `finish` 只是更可靠的交付方式
+ */
+import { addUsage, callLlm, emptyUsage, extractJsonObject, isAbortError } from '../llm/index'
+import type { LlmResult } from '../llm/types'
+import type {
+  AgentEvent,
+  AgentStepInput,
+  AgentStepResult,
+  AgentToolState,
+  ChatMessageInput,
+  RoleManifest,
+  ToolCallRecord,
+  ToolCallRequest,
+  ToolHandlerOutcome,
+  ToolSpec,
+  TurnInput,
+} from './types'
+import { safePolicyCheck } from './policy'
+import { renderToolCallsAsText, renderToolResultMessage } from './tools/result'
+import {
+  buildToolOutcome,
+  namesOfCalls,
+  resolveStepTools,
+  runToolCalls,
+  writeScopeForRole,
+} from './tools/registry'
+import { FINISH_NAME } from './tools/finish'
+import { SUBMIT_RESULT_NAME, validateRolePayload } from './tools/submitResult'
+import type { PolicyDecision, RegisteredTool, ToolResult } from './types'
+
+/** 自停时结构化解析失败的最多纠正次数（§3.1） */
+export const MAX_SELF_STOP_CORRECTIONS = 2
+/** 连续相同 (name, canonical args) 次数上限（§3.7） */
+export const NO_PROGRESS_REPEAT_LIMIT = 3
+/** 粗暴上下文截断：保留最近 N 条消息（R5 换成真压缩） */
+export const MAX_HISTORY_MESSAGES = 16
+
+export const WALL_CLOCK_WARNING =
+  '时间预算即将耗尽：请立即用 submit_result 提交当前结果（或 finish 说明阻塞原因），不要再开始新的探索。'
+
+export const CORRECTION_PROMPT =
+  '请使用 submit_result 提交结构化结果，或继续调用工具。若已经完成，请调用 submit_result 并按角色 schema 填写字段。'
+
+/** 按键排序的稳定 JSON（no-progress 判定用，对齐 Codex 的 command_canonicalization） */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null)
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, v]) => `${JSON.stringify(key)}:${canonicalJson(v)}`)
+  return `{${entries.join(',')}}`
+}
+
+export function buildSystemPrompt(role: RoleManifest, tools: ToolSpec[]): string {
+  const names = tools.map((tool) => tool.name)
+  const lines: string[] = [role.system_prompt.trim()]
+  lines.push('')
+  lines.push('## 工作方式')
+  lines.push(
+    '- 你是一个能操作工作区的 Agent：需要信息就调用工具去读，不要凭空猜测文件内容或执行结果。',
+  )
+  lines.push('- 改文件优先用 apply_patch（定点修改）；新建文件才用 write_file。')
+  lines.push('- 工具调用失败会以 [tool_error] 消息回给你，里面带 exit_code / hint，请据此自行修复后再试。')
+  lines.push(`- 可用工具：${names.join(', ') || '（无）'}`)
+  lines.push('')
+  lines.push('## 收尾')
+  lines.push(
+    '- 完成或确认无法推进时结束本步：优先调用 submit_result 提交结构化结果；也可以用 finish 显式声明自停。',
+  )
+  lines.push('- 也可以直接给出最终结果文本（不再请求工具），宿主会按 schema 校验。')
+  if (role.output_schema_hint) {
+    lines.push('')
+    lines.push('## 结构化结果示例（submit_result 的形态）')
+    lines.push(role.output_schema_hint)
+  }
+  return lines.join('\n')
+}
+
+export function buildInstructionMessage(input: AgentStepInput): string {
+  const sections: string[] = [`# 本步任务\n${input.instruction.trim()}`]
+  if (input.context.goal_context) {
+    sections.push(`# 目标（goal）\n${input.context.goal_context.trim()}`)
+  }
+  if (input.context.digest && input.context.digest.trim()) {
+    sections.push(`# 上下文\n${input.context.digest.trim()}`)
+  }
+  for (const section of input.context.sections ?? []) {
+    sections.push(`# ${section.title}\n${section.body.trim()}`)
+  }
+  sections.push(
+    '# 输出要求\n' +
+      '结束时必须给出符合角色 schema 的结构化结果（用 submit_result 提交最稳妥）。',
+  )
+  return sections.join('\n\n')
+}
+
+/**
+ * R2B 接缝（§3.1 / 任务 4.15）：steer 队列。
+ * R2 为空实现——真的 steer 语义（goal_update / interrupt / 去重）由 R2B 接管。
+ */
+function drainPendingInput(
+  history: ChatMessageInput[],
+  pendingInput: TurnInput[] | undefined,
+  emit: (event: AgentEvent) => void,
+): void {
+  void history
+  void pendingInput
+  void emit
+  // TODO(R2B): 从 run 级 steer 队列拉取未消费条目，转成 user/system 消息追加到 history。
+}
+
+/** R2B 接缝：自停前的 plan / acceptance 检查（R2 只占位，永远放行） */
+export function checkPlanBeforeStop(state: AgentToolState): { allow: boolean; reason?: string } {
+  void state
+  // TODO(R2B): 要求 plan 全部 completed / goal acceptance 通过才允许自停。
+  return { allow: true }
+}
+
+function historyBytes(history: ChatMessageInput[]): number {
+  let total = 0
+  for (const message of history) total += Buffer.byteLength(message.content ?? '', 'utf8') + 16
+  return total
+}
+
+function parsePayloadText(
+  text: string,
+  role: RoleManifest,
+): { ok: true; payload: Record<string, unknown> } | { ok: false; issues: string } {
+  const raw = extractJsonObject(text ?? '')
+  if (!raw) return { ok: false, issues: '未能从模型输出里提取到 JSON 对象' }
+  const validation = validateRolePayload(raw, role.output_schema)
+  if (!validation.ok) return { ok: false, issues: validation.issues ?? 'schema 校验失败' }
+  return { ok: true, payload: validation.payload ?? raw }
+}
+
+function correctionMessage(role: RoleManifest, issues: string): string {
+  const hint = role.output_schema_hint ? `\n\n示例：\n${role.output_schema_hint}` : ''
+  return `${CORRECTION_PROMPT}\n\n上一次输出未通过校验：${issues}${hint}`
+}
+
+/** 粗暴上下文压缩（R5 换成真压缩 / 摘要） */
+function compactHistory(
+  history: ChatMessageInput[],
+  emit: (event: AgentEvent) => void,
+): void {
+  if (history.length <= MAX_HISTORY_MESSAGES + 2) return
+  const head = history.slice(0, 2)
+  const body = history.slice(2)
+  const dropped = body.length - MAX_HISTORY_MESSAGES
+  if (dropped <= 0) return
+  const kept = body.slice(body.length - MAX_HISTORY_MESSAGES)
+  const note: ChatMessageInput = {
+    role: 'user',
+    content: `[... 上下文已压缩：省略了更早的 ${dropped} 条消息（中间工具输出与推理），最近 ${MAX_HISTORY_MESSAGES} 条保留 ...]`,
+  }
+  history.length = 0
+  history.push(...head, note, ...kept)
+  emit({ type: 'agent_turn_compacted', dropped_messages: dropped, summary_chars: note.content.length })
+}
+
+/** 累计回灌字节超限时，把更早的工具输出换成占位（§3.7 maxToolOutputBytes） */
+function compactOldToolOutputs(
+  history: ChatMessageInput[],
+  emit: (event: AgentEvent) => void,
+): number {
+  const toolMessageIndexes: number[] = []
+  for (let i = 0; i < history.length; i += 1) {
+    if (history[i].role === 'user' && history[i].content.startsWith('[tool_results]')) {
+      toolMessageIndexes.push(i)
+    }
+  }
+  if (toolMessageIndexes.length <= 2) return 0
+  const toStub = toolMessageIndexes.slice(0, toolMessageIndexes.length - 2)
+  let summaryChars = 0
+  for (const index of toStub) {
+    const stub = '[... 早期工具输出已省略（超出 maxToolOutputBytes），如需请重新读取 ...]'
+    summaryChars += stub.length
+    history[index] = { role: 'user', content: stub }
+  }
+  emit({ type: 'agent_turn_compacted', dropped_messages: toStub.length, summary_chars: summaryChars })
+  return toStub.length
+}
+
+interface TerminalOutcome {
+  accepted: boolean
+  payload: Record<string, unknown> | null
+  result: ToolCallRecord
+}
+
+async function handleTerminalCall(
+  call: ToolCallRequest,
+  options: {
+    role: RoleManifest
+    cwd: string
+    turn: number
+    policy: AgentStepInput['policy']
+    tool?: RegisteredTool
+  },
+): Promise<TerminalOutcome> {
+  const startedAt = Date.now()
+  const policy: PolicyDecision = await safePolicyCheck(options.policy, call, {
+    role: options.role,
+    cwd: options.cwd,
+  })
+  const record = (outcome: ToolHandlerOutcome): ToolCallRecord =>
+    buildToolOutcome(call, outcome, {
+      durationMs: Date.now() - startedAt,
+      turn: options.turn,
+      ...(policy.decision === 'allow' ? {} : { policy }),
+    }).record
+
+  if (policy.decision === 'forbidden') {
+    return {
+      accepted: false,
+      payload: null,
+      result: record({
+        ok: false,
+        content: `工具 ${call.name} 被策略拒绝执行：${policy.justification}`,
+        error_kind: 'policy_forbidden',
+      }),
+    }
+  }
+
+  if (call.name === SUBMIT_RESULT_NAME) {
+    const validation = validateRolePayload(call.arguments ?? {}, options.role.output_schema)
+    if (validation.ok) {
+      return {
+        accepted: true,
+        payload: validation.payload ?? null,
+        result: record({ ok: true, content: 'submit_result 已接受，本步结束。' }),
+      }
+    }
+    return {
+      accepted: false,
+      payload: null,
+      result: record({
+        ok: false,
+        content: `submit_result 参数未通过 schema 校验：${validation.issues ?? ''}`,
+        error_kind: 'invalid_payload',
+        hint: '按提示里的字段路径修正后重新提交；仍未确定时先继续调用工具收集信息。',
+      }),
+    }
+  }
+
+  if (call.name === FINISH_NAME) {
+    const args = call.arguments ?? {}
+    const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
+    if (!reason) {
+      return {
+        accepted: false,
+        payload: null,
+        result: record({
+          ok: false,
+          content: 'finish 需要参数 reason（一句话说明为什么停）',
+          error_kind: 'invalid_arguments',
+        }),
+      }
+    }
+    if (args.deliver === undefined || args.deliver === null) {
+      // finish 不带 deliver：合法的"无结构化产出自停"
+      return {
+        accepted: true,
+        payload: null,
+        result: record({ ok: true, content: `finish: ${reason}` }),
+      }
+    }
+    const validation = validateRolePayload(args.deliver, options.role.output_schema)
+    if (validation.ok) {
+      return {
+        accepted: true,
+        payload: validation.payload ?? null,
+        result: record({ ok: true, content: `finish: ${reason}` }),
+      }
+    }
+    return {
+      accepted: false,
+      payload: null,
+      result: record({
+        ok: false,
+        content: `finish.deliver 未通过 schema 校验：${validation.issues ?? ''}`,
+        error_kind: 'invalid_payload',
+        hint: '按字段路径修正 deliver，或改用 submit_result 提交。',
+      }),
+    }
+  }
+
+  return {
+    accepted: false,
+    payload: null,
+    result: record({
+      ok: false,
+      content: `本步的收尾工具只有 ${SUBMIT_RESULT_NAME} / ${FINISH_NAME}，收到的是 ${call.name}`,
+      error_kind: 'invalid_arguments',
+    }),
+  }
+}
+
+/** 主循环（§3.1 伪代码的落地版；顺序影响守卫语义，勿随意调整） */
+export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResult> {
+  const role = input.role
+  const budget = input.budget
+  const signal = input.signal
+  const emit = (event: AgentEvent): void => {
+    try {
+      input.onEvent?.(event)
+    } catch {
+      // 事件回调不能影响循环
+    }
+  }
+
+  const tools = resolveStepTools(role, input.tools)
+  const specs = tools.map((tool) => tool.spec)
+  const toolByName = new Map(tools.map((tool) => [tool.spec.name, tool]))
+  const writeScope = writeScopeForRole(role)
+  const state: AgentToolState = { plan: [], background_task_ids: [] }
+  const llm = input.llmCall ?? callLlm
+  const cwd = input.cwd ?? '.'
+  const startedAt = Date.now()
+  const temperature = input.temperature ?? role.temperature
+  const maxTokens = input.maxTokens ?? role.max_tokens
+
+  const history: ChatMessageInput[] = [
+    { role: 'system', content: buildSystemPrompt(role, specs) },
+    { role: 'user', content: buildInstructionMessage(input) },
+  ]
+
+  let usage = emptyUsage()
+  const records: ToolCallRecord[] = []
+  let turns = 0
+  let totalToolCalls = 0
+  let corrections = 0
+  let wallClockWarned = false
+  let lastText = ''
+  let lastSignature: string | null = null
+  let signatureStreak = 0
+  let failureToolName: string | null = null
+  let failureStreak = 0
+  let toolOutputBytes = 0
+
+  const finish = async (
+    payload: Record<string, unknown> | null,
+    finishReason: 'self_stop' | 'submit_result' | 'finish',
+  ): Promise<AgentStepResult> => {
+    try {
+      await input.onFinish?.(payload)
+    } catch {
+      // 收尾回调不能影响结果
+    }
+    emit({
+      type: 'agent_step_finished',
+      finish_reason: finishReason,
+      turns,
+      tool_calls: totalToolCalls,
+    })
+    return {
+      finished: true,
+      finalPayload: payload,
+      toolCalls: records,
+      usage,
+      turns,
+      finish_reason: finishReason,
+      plan: state.plan,
+      last_text: lastText,
+    }
+  }
+
+  const fail = (
+    kind: 'budget' | 'no_progress' | 'aborted' | 'llm' | 'invalid_payload',
+    message: string,
+  ): AgentStepResult => {
+    emit({ type: 'agent_step_finished', finish_reason: 'error', turns, tool_calls: totalToolCalls })
+    return {
+      finished: false,
+      finalPayload: null,
+      toolCalls: records,
+      usage,
+      turns,
+      error: { kind, message },
+      plan: state.plan,
+      last_text: lastText,
+    }
+  }
+
+  for (let turn = 1; ; turn += 1) {
+    turns = turn
+
+    // ---- 守卫 1：abort
+    if (signal.aborted) return fail('aborted', '步骤被取消（abort signal）')
+
+    // ---- 守卫 2：轮次预算
+    if (turn > budget.maxTurns) {
+      return fail('budget', `达到 maxTurns=${budget.maxTurns} 仍未收敛`)
+    }
+
+    // ---- 守卫 3：工具调用总数
+    if (totalToolCalls >= budget.maxToolCalls) {
+      emit({ type: 'agent_budget_warning', kind: 'tool_calls', remaining: 0 })
+      return fail('budget', `达到 maxToolCalls=${budget.maxToolCalls}`)
+    }
+
+    // ---- 守卫 4：墙钟（先注入提示 + 宽限 1 轮，再强制结束）
+    const elapsed = Date.now() - startedAt
+    if (elapsed >= budget.maxWallClockMs) {
+      if (!wallClockWarned) {
+        wallClockWarned = true
+        history.push({ role: 'user', content: WALL_CLOCK_WARNING })
+        emit({ type: 'agent_budget_warning', kind: 'wall_clock', remaining: 0 })
+      } else {
+        return fail(
+          'budget',
+          `达到 maxWallClockMs=${budget.maxWallClockMs}（墙钟预算耗尽，已给过 1 轮宽限）`,
+        )
+      }
+    }
+
+    // ---- R2B 接缝：steer 队列（R2 空实现）
+    drainPendingInput(history, input.pendingInput, emit)
+
+    emit({ type: 'agent_turn_started', turn, history_bytes: historyBytes(history) })
+
+    let res: LlmResult
+    try {
+      res = await llm(input.cfg, history, {
+        ...(specs.length > 0 ? { tools: specs } : {}),
+        signal,
+        ...(temperature !== undefined ? { temperature } : {}),
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(input.onToken ? { onToken: input.onToken } : {}),
+      })
+    } catch (err) {
+      if (signal.aborted || isAbortError(err)) {
+        return fail('aborted', `步骤被取消：${(err as Error)?.message ?? ''}`)
+      }
+      return fail('llm', `LLM 调用失败：${(err as Error)?.message ?? String(err)}`)
+    }
+
+    usage = addUsage(usage, res.usage)
+    lastText = res.text ?? ''
+
+    // ---- finish_reason=length：直接判预算（§3.1）
+    if (res.finish_reason === 'length' || res.truncated) {
+      return fail(
+        'budget',
+        '模型输出被截断（finish_reason=length）：请拆分任务或提高该角色 max_tokens',
+      )
+    }
+
+    const calls = res.tool_calls ?? []
+
+    // ---- 模型自停：第一等结束路径
+    if (calls.length === 0) {
+      const parsed = parsePayloadText(res.text, role)
+      if (parsed.ok) {
+        const planCheck = checkPlanBeforeStop(state)
+        if (planCheck.allow) return finish(parsed.payload, 'self_stop')
+        history.push({ role: 'user', content: planCheck.reason ?? '计划尚未完成，请继续。' })
+        continue
+      }
+      if (corrections < MAX_SELF_STOP_CORRECTIONS) {
+        corrections += 1
+        history.push({ role: 'assistant', content: res.text || '(空响应)' })
+        history.push({ role: 'user', content: correctionMessage(role, parsed.issues) })
+        continue
+      }
+      return fail(
+        'invalid_payload',
+        `模型自停但未产出可校验的结构化结果（已纠正 ${corrections} 次）：${parsed.issues}`,
+      )
+    }
+
+    // ---- 收尾工具：优先处理（submit_result / finish）
+    const terminalCalls = calls.filter(
+      (call) => call.name === SUBMIT_RESULT_NAME || call.name === FINISH_NAME,
+    )
+    if (terminalCalls.length > 0) {
+      history.push({ role: 'assistant', content: renderToolCallsAsText(calls) || res.text })
+      const failedResults: ToolResult[] = []
+      for (const call of terminalCalls) {
+        const outcome = await handleTerminalCall(call, {
+          role,
+          cwd,
+          turn,
+          policy: input.policy,
+          ...(toolByName.get(call.name) ? { tool: toolByName.get(call.name) } : {}),
+        })
+        records.push(outcome.result)
+        totalToolCalls += 1
+        if (outcome.accepted) {
+          return finish(
+            outcome.payload,
+            call.name === FINISH_NAME ? 'finish' : 'submit_result',
+          )
+        }
+        void outcome.result
+        failedResults.push({
+          call_id: outcome.result.call_id,
+          ok: false,
+          content: outcome.result.error ?? '收尾工具参数不合法',
+          duration_ms: outcome.result.duration_ms,
+          ...(outcome.result.hint ? { hint: outcome.result.hint } : {}),
+          ...(outcome.result.error_kind ? { error_kind: outcome.result.error_kind } : {}),
+        })
+      }
+      history.push({
+        role: 'user',
+        content: renderToolResultMessage(failedResults, namesOfCalls(calls)),
+      })
+      continue
+    }
+
+    // ---- 普通工具：执行 → 结果回灌
+    const executed = await runToolCalls(calls, tools, {
+      role,
+      run: input.run,
+      workspace: input.workspace,
+      cwd,
+      signal,
+      policy: input.policy,
+      state,
+      turn,
+      ...(writeScope ? { writeScope } : {}),
+      ...(input.onEvent ? { onEvent: input.onEvent } : {}),
+    })
+    records.push(...executed.records)
+    totalToolCalls += executed.records.length
+
+    history.push({ role: 'assistant', content: renderToolCallsAsText(calls) })
+    history.push({
+      role: 'user',
+      content: renderToolResultMessage(executed.results, namesOfCalls(calls)),
+    })
+
+    // ---- 守卫 5：no-progress（连续 3 次相同 name + canonical args）
+    for (const call of calls) {
+      const signature = `${call.name}:${canonicalJson(call.arguments ?? {})}`
+      if (signature === lastSignature) signatureStreak += 1
+      else {
+        lastSignature = signature
+        signatureStreak = 1
+      }
+      if (signatureStreak >= NO_PROGRESS_REPEAT_LIMIT) {
+        return fail(
+          'no_progress',
+          `连续 ${NO_PROGRESS_REPEAT_LIMIT} 次相同的工具调用（${call.name}），判定为无进展`,
+        )
+      }
+    }
+
+    // ---- 守卫 6：同一工具连续失败
+    for (const record of executed.records) {
+      if (!record.ok) {
+        if (failureToolName === record.name) failureStreak += 1
+        else {
+          failureToolName = record.name
+          failureStreak = 1
+        }
+        if (failureStreak >= budget.maxConsecutiveFailures) {
+          return fail(
+            'budget',
+            `工具 ${record.name} 连续失败 ${failureStreak} 次（上限 ${budget.maxConsecutiveFailures}），中断本步`,
+          )
+        }
+      } else if (failureToolName === record.name) {
+        failureToolName = null
+        failureStreak = 0
+      }
+    }
+
+    // ---- 守卫 7：累计回灌字节 / 上下文压缩
+    for (const result of executed.results) {
+      toolOutputBytes += Buffer.byteLength(result.content ?? '', 'utf8')
+    }
+    if (toolOutputBytes > budget.maxToolOutputBytes) {
+      const stubbed = compactOldToolOutputs(history, emit)
+      if (stubbed > 0) toolOutputBytes = 0
+      else emit({ type: 'agent_budget_warning', kind: 'output_bytes', remaining: 0 })
+    }
+    compactHistory(history, emit)
+
+    // ---- 轮次上限兜底（下一轮开头还会再判一次，这里保证不越过预算）
+    if (turn >= budget.maxTurns) {
+      return fail('budget', `达到 maxTurns=${budget.maxTurns} 仍未收敛`)
+    }
+  }
+}
+
+export default runAgentStep

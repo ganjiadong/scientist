@@ -1,0 +1,395 @@
+/**
+ * R2 · Agent 工具循环：共享类型契约（README §4.4 命名，只增不改）
+ *
+ * 设计约束：
+ * - `ToolSpec` / `ToolCallRequest` / `LlmUsage` 复用 R1（`server/llm/types.ts`），不重复定义。
+ * - `agentLoop` 只依赖本文件 + `tools/registry.ts` + `tools/result.ts`，便于 R2B/R5 替换注入层。
+ */
+import type {
+  AgentGroupKey,
+  ApplyPatchResult,
+  FindResult,
+  GrepResult,
+  ViewFileResult,
+} from '../../frontend/src/api/types'
+import type {
+  ChatMessageInput,
+  JsonSchema,
+  LlmCallConfig,
+  LlmCallOptions,
+  LlmResult,
+  LlmUsage,
+  ToolCallRequest,
+  ToolSpec,
+} from '../llm/types'
+
+export type { ChatMessageInput, LlmUsage, ToolCallRequest, ToolSpec }
+
+// ---------------------------------------------------------------------------
+// 角色与预算（§3.7）
+// ---------------------------------------------------------------------------
+
+export type ToolRoleGroup = AgentGroupKey
+
+/** 角色 manifest：B 波由 `buildRoleManifest(roleId, binding)` 生成；R2 只增字段 */
+export interface RoleManifest {
+  role_id: string
+  display_name?: string
+  group: ToolRoleGroup
+  system_prompt: string
+  output_schema: JsonSchema
+  /** 文本模式的 schema 示例（R1 `getRoleOutputHint`），用于纠正提示 */
+  output_schema_hint?: string
+  temperature?: number
+  max_tokens?: number
+  /** 只用增字段：缺省走 `budgetForGroup(group)` */
+  max_turns?: number
+  max_tool_calls?: number
+  max_wall_clock_ms?: number
+}
+
+export interface AgentBudget {
+  /** coding 24；review/writing/ideation 12 */
+  maxTurns: number
+  /** 60 */
+  maxToolCalls: number
+  /** 编码 20 分钟 / 评审 6 分钟 */
+  maxWallClockMs: number
+  /** 单步累计回灌工具输出上限 400KB */
+  maxToolOutputBytes: number
+  /** 同一工具连续失败 5 次 → 中断 */
+  maxConsecutiveFailures: number
+}
+
+/** 规格 §3.7 默认值（表驱动，便于 R5 覆盖） */
+export const DEFAULT_AGENT_BUDGETS: Record<ToolRoleGroup, AgentBudget> = {
+  ideation: {
+    maxTurns: 12,
+    maxToolCalls: 60,
+    maxWallClockMs: 10 * 60 * 1000,
+    maxToolOutputBytes: 400 * 1024,
+    maxConsecutiveFailures: 5,
+  },
+  coding: {
+    maxTurns: 24,
+    maxToolCalls: 60,
+    maxWallClockMs: 20 * 60 * 1000,
+    maxToolOutputBytes: 400 * 1024,
+    maxConsecutiveFailures: 5,
+  },
+  review: {
+    maxTurns: 12,
+    maxToolCalls: 60,
+    maxWallClockMs: 6 * 60 * 1000,
+    maxToolOutputBytes: 400 * 1024,
+    maxConsecutiveFailures: 5,
+  },
+  writing: {
+    maxTurns: 12,
+    maxToolCalls: 60,
+    maxWallClockMs: 10 * 60 * 1000,
+    maxToolOutputBytes: 400 * 1024,
+    maxConsecutiveFailures: 5,
+  },
+}
+
+/** 角色组默认预算 + 角色级覆盖（`RoleManifest.max_turns` 等只增字段） */
+export function budgetForGroup(
+  group: ToolRoleGroup,
+  override: Partial<AgentBudget> = {},
+): AgentBudget {
+  const base = DEFAULT_AGENT_BUDGETS[group] ?? DEFAULT_AGENT_BUDGETS.coding
+  return { ...base, ...stripUndefined(override) }
+}
+
+export function budgetForRole(
+  role: RoleManifest,
+  override: Partial<AgentBudget> = {},
+): AgentBudget {
+  const fromRole: Partial<AgentBudget> = {
+    maxTurns: role.max_turns,
+    maxToolCalls: role.max_tool_calls,
+    maxWallClockMs: role.max_wall_clock_ms,
+  }
+  return budgetForGroup(role.group, { ...stripUndefined(fromRole), ...stripUndefined(override) })
+}
+
+function stripUndefined<T extends Record<string, unknown>>(value: T): Partial<T> {
+  const out: Record<string, unknown> = {}
+  for (const [key, v] of Object.entries(value)) {
+    if (v !== undefined && v !== null) out[key] = v
+  }
+  return out as Partial<T>
+}
+
+// ---------------------------------------------------------------------------
+// 策略接缝（§3.8，R6 替换实现）
+// ---------------------------------------------------------------------------
+
+export type PolicyDecision =
+  | { decision: 'allow' }
+  | { decision: 'prompt'; justification: string }
+  | { decision: 'forbidden'; justification: string }
+
+export interface ToolPolicy {
+  check(
+    call: ToolCallRequest,
+    ctx: { role: RoleManifest; cwd: string },
+  ): PolicyDecision | Promise<PolicyDecision>
+}
+
+// ---------------------------------------------------------------------------
+// 工具结果（§3.4 / §3.5）
+// ---------------------------------------------------------------------------
+
+export interface TruncationMeta {
+  truncated: boolean
+  total_bytes: number
+  returned_bytes: number
+  head_bytes: number
+  tail_bytes: number
+  /** 容器内（工作区相对）路径，如 `.pf/artifacts/tool_<call_id>.log` */
+  spill_path?: string
+  /** 给模型看的一句话 */
+  note: string
+  omitted_bytes?: number
+  omitted_lines?: number
+}
+
+export type ToolErrorKind =
+  | 'invalid_arguments'
+  | 'invalid_payload'
+  | 'not_found'
+  | 'conflict'
+  | 'too_large'
+  | 'scope_denied'
+  | 'policy_forbidden'
+  | 'handler_error'
+
+export interface ToolResult {
+  call_id: string
+  ok: boolean
+  content: string
+  truncated?: TruncationMeta
+  policy?: PolicyDecision
+  duration_ms: number
+  /** 结构化摘要（只增字段，R3/R7 用） */
+  data?: Record<string, unknown>
+  /** 确定性错误定位提示（§3.4），由 hints.ts 或 handler 生成 */
+  hint?: string
+  exit_code?: number | null
+  task_id?: string
+  spill_path?: string
+  error_kind?: ToolErrorKind
+}
+
+export interface ToolCallRecord {
+  call_id: string
+  name: string
+  arguments: Record<string, unknown>
+  ok: boolean
+  duration_ms: number
+  turn: number
+  exit_code?: number | null
+  truncated?: boolean
+  spill_path?: string
+  policy?: PolicyDecision
+  error?: string
+  error_kind?: ToolErrorKind
+  hint?: string
+  data?: Record<string, unknown>
+}
+
+// ---------------------------------------------------------------------------
+// 工具实现契约
+// ---------------------------------------------------------------------------
+
+/** 工作区能力子集；`DiskFileWorkspace` 结构化满足（不新增 fileStore 依赖） */
+export interface AgentWorkspaceLike {
+  readonly rootDir: string
+  viewFile(relPath: string, startLine?: number, endLine?: number): ViewFileResult
+  findFiles(globPattern?: string, relDir?: string, maxResults?: number): FindResult
+  grepFiles(pattern: string, relDir?: string, maxResults?: number): GrepResult
+  applyPatch(
+    relPath: string,
+    searchBlock: string,
+    replaceBlock: string,
+    createIfMissing?: boolean,
+  ): ApplyPatchResult
+}
+
+export interface PlanItem {
+  step: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+/** 工具可读写的步骤内状态（update_plan 写入；R2B 用它做收敛判定） */
+export interface AgentToolState {
+  plan: PlanItem[]
+  plan_explanation?: string
+  /** B 波 exec_command 记录后台任务 id，步骤结束时清理 */
+  background_task_ids: string[]
+}
+
+export interface ToolContext {
+  workspace: AgentWorkspaceLike
+  role: RoleManifest
+  run: PipelineRunRef
+  /** 工作区相对 cwd，默认 '.' */
+  cwd: string
+  call: ToolCallRequest
+  signal: AbortSignal
+  state: AgentToolState
+  /** writing 组写目录白名单（如 ['paper/']）；undefined 表示不限 */
+  write_scope?: string[]
+  emit?: (event: AgentEvent) => void
+}
+
+export interface ToolHandlerOutcome {
+  ok: boolean
+  content: string
+  hint?: string
+  error_kind?: ToolErrorKind
+  exit_code?: number | null
+  truncated?: TruncationMeta
+  spill_path?: string
+  data?: Record<string, unknown>
+}
+
+export type ToolHandler = (
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+) => ToolHandlerOutcome | Promise<ToolHandlerOutcome>
+
+export interface RegisteredTool {
+  spec: ToolSpec
+  handler: ToolHandler
+  /** 收尾工具：agentLoop 在分派前拦截（不进入 registry 执行路径） */
+  terminal?: 'submit_result' | 'finish'
+  /** 写目录白名单（writing 组 apply_patch 限 paper/） */
+  write_scope?: string[]
+}
+
+// ---------------------------------------------------------------------------
+// 循环输入 / 输出
+// ---------------------------------------------------------------------------
+
+export interface PipelineRunRef {
+  run_id: string
+  project_id?: string | null
+  session_id?: string | null
+  stage?: number | null
+}
+
+/** R2B steer 队列条目（README §4.4 命名；R2 只留空实现） */
+export interface TurnInput {
+  input_id: string
+  kind: 'user_message' | 'system_note' | 'goal_update'
+  text: string
+  consumed: boolean
+}
+
+/** R2 由调用方用现 getTaskSummary 等拼出；R5 换成真装配 */
+export interface ContextBundle {
+  /** 已拼装好的上下文文本 */
+  digest: string
+  /** goal 注入层（R2B 接入，R2 忽略） */
+  goal_context?: string
+  /** 附加分节，渲染成小标题 */
+  sections?: Array<{ title: string; body: string }>
+}
+
+export type AgentLlmCall = (
+  cfg: LlmCallConfig,
+  messages: ChatMessageInput[],
+  options: LlmCallOptions,
+) => Promise<LlmResult>
+
+export interface AgentStepInput {
+  run: PipelineRunRef
+  role: RoleManifest
+  /** 本步任务描述（由 span 生成） */
+  instruction: string
+  /** 按角色能力过滤后的工具集；缺省用 registry 的角色默认集 */
+  tools?: ToolSpec[]
+  context: ContextBundle
+  budget: AgentBudget
+  signal: AbortSignal
+  onEvent?: (e: AgentEvent) => void
+  policy: ToolPolicy
+  /** 模型绑定（B 波由 runLiveStep 传入 resolveRoleExecution 结果） */
+  cfg: LlmCallConfig
+  /** 工作区实例（B 波传 DiskFileWorkspace） */
+  workspace: AgentWorkspaceLike
+  /** 注入底层 LLM 调用（测试用假 LLM；缺省 R1 `callLlm`） */
+  llmCall?: AgentLlmCall
+  cwd?: string
+  /** R2B steer 队列接缝；R2 传空/不传 */
+  pendingInput?: TurnInput[]
+  temperature?: number
+  maxTokens?: number
+  onToken?: (chunk: string) => void
+  /** 收尾工具被接受后的额外处理（B 波清理后台任务） */
+  onFinish?: (payload: Record<string, unknown> | null) => void | Promise<void>
+}
+
+export type AgentFinishReason = 'self_stop' | 'submit_result' | 'finish'
+
+export interface AgentStepError {
+  kind: 'budget' | 'no_progress' | 'aborted' | 'llm' | 'invalid_payload'
+  message: string
+}
+
+export interface AgentStepResult {
+  finished: boolean
+  finalPayload: Record<string, unknown> | null
+  toolCalls: ToolCallRecord[]
+  usage: LlmUsage
+  turns: number
+  error?: AgentStepError
+  /** 结束方式（只增字段） */
+  finish_reason?: AgentFinishReason
+  /** 最终 plan 状态（R2B 收敛判定用） */
+  plan?: PlanItem[]
+  /** 最后一条 assistant 文本，便于诊断 */
+  last_text?: string
+}
+
+// ---------------------------------------------------------------------------
+// 事件（§3.10）
+// ---------------------------------------------------------------------------
+
+export type AgentEvent =
+  | { type: 'agent_turn_started'; turn: number; history_bytes: number }
+  | {
+      type: 'tool_call_started'
+      call_id: string
+      name: string
+      args_preview: string
+      task_id?: string
+    }
+  | {
+      type: 'tool_call_finished'
+      call_id: string
+      name: string
+      ok: boolean
+      exit_code: number | null
+      duration_ms: number
+      truncated: boolean
+      spill_path?: string
+    }
+  | { type: 'agent_turn_compacted'; dropped_messages: number; summary_chars: number }
+  | {
+      type: 'agent_budget_warning'
+      kind: 'turns' | 'tool_calls' | 'wall_clock' | 'output_bytes'
+      remaining: number
+    }
+  | { type: 'policy_pending'; call_id: string; name: string; justification: string }
+  | { type: 'policy_forbidden'; call_id: string; name: string; justification: string }
+  | { type: 'plan_updated'; explanation?: string; plan: PlanItem[] }
+  | {
+      type: 'agent_step_finished'
+      finish_reason: AgentFinishReason | 'error'
+      turns: number
+      tool_calls: number
+    }

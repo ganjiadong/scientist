@@ -1,0 +1,365 @@
+﻿/**
+ * R2 · 工具注册表（§3.2 / §3.4 / §3.8）
+ *
+ * 三件事：
+ * 1. 按角色组过滤工具集（review/ideation 看不到 apply_patch / write_file）
+ * 2. **每个工具调用必须先过 `policy.check`**（R6 只替换实现，不改这里）
+ * 3. `parallelSafe` 分组并发（上限 4），失败一律转成 `ToolResult` 消息而不是抛异常
+ */
+import type {
+  AgentEvent,
+  AgentToolState,
+  AgentWorkspaceLike,
+  PipelineRunRef,
+  PolicyDecision,
+  RegisteredTool,
+  RoleManifest,
+  ToolCallRecord,
+  ToolCallRequest,
+  ToolHandlerOutcome,
+  ToolPolicy,
+  ToolResult,
+  ToolRoleGroup,
+  ToolSpec,
+} from '../types'
+import { forbiddenMessage, safePolicyCheck } from '../policy'
+import { hintForErrorKind } from '../hints'
+import { argsPreview } from './result'
+import { applyPatchTool } from './applyPatch'
+import { buildFinishTool, FINISH_NAME } from './finish'
+import { grepTool } from './grep'
+import { listFilesTool } from './listFiles'
+import { readFileTool } from './readFile'
+import { buildSubmitResultTool, SUBMIT_RESULT_NAME } from './submitResult'
+import { updatePlanTool } from './updatePlan'
+import { writeFileTool } from './writeFile'
+
+/** 并发上限（§4.2） */
+export const MAX_PARALLEL_TOOL_CALLS = 4
+
+/**
+ * 角色组 → 工具名（§3.2 表）。
+ * 注：`exec_command`（ideation/coding/review 的只读用途）属 R2 B 波，本波不注册。
+ */
+export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
+  ideation: ['read_file', 'list_files', 'grep', 'update_plan', FINISH_NAME, SUBMIT_RESULT_NAME],
+  coding: [
+    'read_file',
+    'list_files',
+    'grep',
+    'apply_patch',
+    'write_file',
+    'update_plan',
+    FINISH_NAME,
+    SUBMIT_RESULT_NAME,
+  ],
+  review: ['read_file', 'list_files', 'grep', 'update_plan', FINISH_NAME, SUBMIT_RESULT_NAME],
+  writing: ['read_file', 'list_files', 'grep', 'apply_patch', 'update_plan', FINISH_NAME, SUBMIT_RESULT_NAME],
+}
+
+/** writing 组只能改 paper/ 目录（§3.2：评审/写作不能改被判对象） */
+export const WRITING_WRITE_SCOPE = ['paper/']
+
+/** 单个工具结果的硬上限（防 handler 失控；正常工具自身已有更严的额度） */
+export const HARD_TOOL_RESULT_BYTES = 128 * 1024
+
+function registryFor(name: string, role: RoleManifest): RegisteredTool | null {
+  switch (name) {
+    case 'read_file':
+      return readFileTool
+    case 'list_files':
+      return listFilesTool
+    case 'grep':
+      return grepTool
+    case 'apply_patch':
+      return applyPatchTool
+    case 'write_file':
+      return writeFileTool
+    case 'update_plan':
+      return updatePlanTool
+    case FINISH_NAME:
+      return buildFinishTool(role)
+    case SUBMIT_RESULT_NAME:
+      return buildSubmitResultTool(role)
+    default:
+      return null
+  }
+}
+
+export function buildToolSetForRole(role: RoleManifest): RegisteredTool[] {
+  const names = ROLE_GROUP_TOOL_NAMES[role.group] ?? ROLE_GROUP_TOOL_NAMES.coding
+  const tools: RegisteredTool[] = []
+  for (const name of names) {
+    const tool = registryFor(name, role)
+    if (tool) tools.push(tool)
+  }
+  return tools
+}
+
+export function toolSpecsForRole(role: RoleManifest): ToolSpec[] {
+  return buildToolSetForRole(role).map((tool) => tool.spec)
+}
+
+/**
+ * 步内实际可用工具：调用方传入的 `tools` 只作为**过滤器**使用，
+ * 防止 B 波接线时误把 review 角色拿到 apply_patch。
+ */
+export function resolveStepTools(role: RoleManifest, requested?: ToolSpec[]): RegisteredTool[] {
+  const allowed = buildToolSetForRole(role)
+  if (!requested || requested.length === 0) return allowed
+  const byName = new Map(allowed.map((tool) => [tool.spec.name, tool]))
+  const filtered: RegisteredTool[] = []
+  for (const spec of requested) {
+    const tool = byName.get(spec.name)
+    if (tool && !filtered.includes(tool)) filtered.push(tool)
+  }
+  return filtered.length > 0 ? filtered : allowed
+}
+
+export function writeScopeForRole(role: RoleManifest): string[] | undefined {
+  return role.group === 'writing' ? WRITING_WRITE_SCOPE : undefined
+}
+
+export interface RunToolCallsOptions {
+  role: RoleManifest
+  run: PipelineRunRef
+  workspace: AgentWorkspaceLike
+  cwd: string
+  signal: AbortSignal
+  policy: ToolPolicy
+  state: AgentToolState
+  turn: number
+  onEvent?: (event: AgentEvent) => void
+  writeScope?: string[]
+}
+
+export interface RunToolCallsResult {
+  results: ToolResult[]
+  records: ToolCallRecord[]
+}
+
+function clipHard(content: string): string {
+  const bytes = Buffer.byteLength(content, 'utf8')
+  if (bytes <= HARD_TOOL_RESULT_BYTES) return content
+  const head = Buffer.from(content, 'utf8').subarray(0, HARD_TOOL_RESULT_BYTES).toString('utf8')
+  return `${head}\n... [工具结果超过 ${HARD_TOOL_RESULT_BYTES} 字节硬上限，已截断] ...`
+}
+
+/** ToolHandlerOutcome → ToolResult + ToolCallRecord（registry 与 agentLoop 收尾工具共用） */
+export function buildToolOutcome(
+  call: ToolCallRequest,
+  outcome: ToolHandlerOutcome,
+  options: { durationMs: number; turn: number; policy?: PolicyDecision },
+): { result: ToolResult; record: ToolCallRecord } {
+  const errorKind = outcome.ok ? undefined : outcome.error_kind ?? 'handler_error'
+  const hint = outcome.ok
+    ? undefined
+    : outcome.hint ?? hintForErrorKind(errorKind) ?? undefined
+  const content = clipHard(outcome.content ?? '')
+  const durationMs = Math.max(0, Math.round(options.durationMs))
+
+  const result: ToolResult = {
+    call_id: call.id,
+    ok: outcome.ok,
+    content,
+    duration_ms: durationMs,
+    ...(outcome.truncated ? { truncated: outcome.truncated } : {}),
+    ...(options.policy ? { policy: options.policy } : {}),
+    ...(hint ? { hint } : {}),
+    ...(outcome.exit_code !== undefined ? { exit_code: outcome.exit_code } : {}),
+    ...(outcome.data ? { data: outcome.data } : {}),
+    ...(outcome.spill_path ? { spill_path: outcome.spill_path } : {}),
+    ...(errorKind ? { error_kind: errorKind } : {}),
+  }
+
+  const record: ToolCallRecord = {
+    call_id: call.id,
+    name: call.name,
+    arguments: call.arguments ?? {},
+    ok: outcome.ok,
+    duration_ms: durationMs,
+    turn: options.turn,
+    ...(outcome.exit_code !== undefined ? { exit_code: outcome.exit_code } : {}),
+    ...(outcome.truncated ? { truncated: outcome.truncated.truncated } : {}),
+    ...(outcome.spill_path ? { spill_path: outcome.spill_path } : {}),
+    ...(options.policy ? { policy: options.policy } : {}),
+    ...(outcome.data ? { data: outcome.data } : {}),
+    ...(hint ? { hint } : {}),
+    ...(errorKind ? { error_kind: errorKind } : {}),
+    ...(outcome.ok ? {} : { error: content.slice(0, 500) }),
+  }
+
+  return { result, record }
+}
+
+interface ExecutedCall {
+  result: ToolResult
+  record: ToolCallRecord
+}
+
+async function executeToolCall(
+  call: ToolCallRequest,
+  byName: Map<string, RegisteredTool>,
+  options: RunToolCallsOptions,
+): Promise<ExecutedCall> {
+  const startedAt = Date.now()
+  options.onEvent?.({
+    type: 'tool_call_started',
+    call_id: call.id,
+    name: call.name,
+    args_preview: argsPreview(call),
+  })
+
+  const tool = byName.get(call.name)
+  const finalize = (outcome: ToolHandlerOutcome, policy?: PolicyDecision): ExecutedCall => {
+    const built = buildToolOutcome(call, outcome, {
+      durationMs: Date.now() - startedAt,
+      turn: options.turn,
+      ...(policy ? { policy } : {}),
+    })
+    options.onEvent?.({
+      type: 'tool_call_finished',
+      call_id: call.id,
+      name: call.name,
+      ok: built.result.ok,
+      exit_code: typeof built.result.exit_code === 'number' ? built.result.exit_code : null,
+      duration_ms: built.result.duration_ms,
+      truncated: Boolean(built.result.truncated?.truncated),
+      ...(built.result.spill_path ? { spill_path: built.result.spill_path } : {}),
+    })
+    return built
+  }
+
+  if (!tool) {
+    return finalize({
+      ok: false,
+      content: `未知工具：${call.name}（可用工具：${Array.from(byName.keys()).join(', ')}）`,
+      error_kind: 'invalid_arguments',
+      hint: '只能调用 tools 列表里出现的工具名。',
+    })
+  }
+
+  // ---- 铁律：先过 policy.check（R6 只替换实现）
+  const policy = await safePolicyCheck(options.policy, call, {
+    role: options.role,
+    cwd: options.cwd,
+  })
+  if (policy.decision === 'forbidden') {
+    options.onEvent?.({
+      type: 'policy_forbidden',
+      call_id: call.id,
+      name: call.name,
+      justification: policy.justification,
+    })
+    return finalize(
+      {
+        ok: false,
+        content: forbiddenMessage(call, policy),
+        error_kind: 'policy_forbidden',
+        hint: '换一种被允许的做法达成同一目标；做不到就直接报告阻塞原因。',
+      },
+      policy,
+    )
+  }
+  if (policy.decision === 'prompt') {
+    options.onEvent?.({
+      type: 'policy_pending',
+      call_id: call.id,
+      name: call.name,
+      justification: policy.justification,
+    })
+  }
+
+  if (options.signal.aborted) {
+    return finalize(
+      { ok: false, content: '调用未执行：步骤已取消（abort）', error_kind: 'handler_error' },
+      policy,
+    )
+  }
+
+  const writeScope = tool.write_scope ?? options.writeScope
+  try {
+    const outcome = await tool.handler(call.arguments ?? {}, {
+      workspace: options.workspace,
+      role: options.role,
+      run: options.run,
+      cwd: options.cwd,
+      call,
+      signal: options.signal,
+      state: options.state,
+      ...(writeScope ? { write_scope: writeScope } : {}),
+      ...(options.onEvent ? { emit: options.onEvent } : {}),
+    })
+    return finalize(outcome, policy)
+  } catch (err) {
+    return finalize(
+      {
+        ok: false,
+        content: `工具 ${call.name} 执行异常：${(err as Error)?.message ?? String(err)}`,
+        error_kind: 'handler_error',
+        hint: '换一种方式达成同一目标，或报告阻塞。',
+      },
+      policy,
+    )
+  }
+}
+
+function isParallelSafe(call: ToolCallRequest, byName: Map<string, RegisteredTool>): boolean {
+  const tool = byName.get(call.name)
+  if (!tool) return false
+  if (tool.terminal) return false
+  return Boolean(tool.spec.parallelSafe)
+}
+
+/**
+ * 执行一轮内的全部工具调用：`parallelSafe` 连续段并发（≤4），其余串行。
+ * 结果顺序与入参一致。
+ */
+export async function runToolCalls(
+  calls: ToolCallRequest[],
+  tools: RegisteredTool[],
+  options: RunToolCallsOptions,
+): Promise<RunToolCallsResult> {
+  const byName = new Map(tools.map((tool) => [tool.spec.name, tool]))
+  const executed = new Map<number, ExecutedCall>()
+
+  let index = 0
+  while (index < calls.length) {
+    if (isParallelSafe(calls[index], byName)) {
+      const batch: number[] = []
+      while (
+        index < calls.length &&
+        batch.length < MAX_PARALLEL_TOOL_CALLS &&
+        isParallelSafe(calls[index], byName)
+      ) {
+        batch.push(index)
+        index += 1
+      }
+      const done = await Promise.all(
+        batch.map((callIndex) => executeToolCall(calls[callIndex], byName, options)),
+      )
+      done.forEach((item, offset) => executed.set(batch[offset], item))
+      continue
+    }
+    const current = index
+    index += 1
+    executed.set(current, await executeToolCall(calls[current], byName, options))
+  }
+
+  const results: ToolResult[] = []
+  const records: ToolCallRecord[] = []
+  for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
+    const item = executed.get(callIndex)
+    if (!item) continue
+    results.push(item.result)
+    records.push(item.record)
+  }
+  return { results, records }
+}
+
+/** 名称映射（渲染回灌消息用） */
+export function namesOfCalls(calls: ToolCallRequest[]): Record<string, string> {
+  const names: Record<string, string> = {}
+  for (const call of calls) names[call.id] = call.name
+  return names
+}
