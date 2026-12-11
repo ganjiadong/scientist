@@ -20,6 +20,14 @@ import type {
   SessionDetailResponse,
 } from '../frontend/src/api/types'
 import { callLlmChat, extractJsonObject, type LlmCallConfig } from './llmClient'
+import {
+  callLlmStructured,
+  getRoleOutputHint,
+  getRoleOutputSchema,
+  getRoleOutputSchemaName,
+  isAbortError,
+  isStructuredOutputError,
+} from './llm'
 import { AGENT_ROLES, ALL_STAGES, ROLE_MAP, STAGE_LABELS } from './roles'
 
 export const DEFAULT_BUDGET: PipelineBudgetConfig = {
@@ -49,6 +57,8 @@ export const TERMINAL_STATUSES = new Set<PipelineStatus>([
 export interface ResolvedRoleExecution {
   binding: AgentRoleBindingView
   llmConfig: LlmCallConfig | null
+  /** 端点故障转移候选（同 provider 优先，其次任意启用端点）；默认不启用 */
+  fallbacks: LlmCallConfig[]
 }
 
 export interface ContainerHookAction {
@@ -127,12 +137,14 @@ export interface PipelineRecord {
   generation: number
   isExecuting: boolean
   timer: ReturnType<typeof setTimeout> | null
+  /** 运行时取消句柄：不参与序列化（与 timer / isExecuting 同级） */
+  abort: AbortController | null
   logListeners: Set<() => void>
 }
 
 export type SerializedPipelineRecord = Omit<
   PipelineRecord,
-  'isExecuting' | 'timer' | 'logListeners' | 'generation'
+  'isExecuting' | 'timer' | 'abort' | 'logListeners' | 'generation'
 > & { generation?: number }
 
 function nowIso(): string {
@@ -211,63 +223,22 @@ const CODING_ROLES = new Set([
   'ablation_coder',
 ])
 
+/** 角色结构化输出提示（单一真相：server/llm/schemas/roleOutputs.ts） */
 function roleJsonSchemaHint(roleId: string): string {
-  switch (roleId) {
-    case 'limitation_extractor':
-      return '{"summary":"...", "limitations":[{"limitation_id":"lim_1","statement":"...","severity":"high"}]}'
-    case 'limitation_verifier':
-      return '{"summary":"...", "verdict":"Verified" | "NeedsRevision", "verified":true, "accepted_ids":["lim_1"], "rejected_ids":[]}'
-    case 'idea_generator':
-      return '{"summary":"...", "ideas":[{"idea_id":"idea_1","title":"...","hypothesis":"...","novelty_score":8.5}]}'
-    case 'novelty_checker':
-      return '{"summary":"...", "verdict":"Passed", "passed":true, "ideas":[{"idea_id":"idea_1","title":"...","novelty_score":8.7}]}'
-    case 'baseline_coder':
-    case 'subset_coder':
-    case 'subset_engineer':
-    case 'fullset_coder':
-    case 'fullset_engineer':
-    case 'ablation_coder':
-      return (
-        '{"summary":"...", "primary_metric":"val_score", "primary_metric_value":0.0, ' +
-        '"patches":[{"path":"relative/file.py","content":"完整文件内容","create_if_missing":true}], ' +
-        '"commands":["python train.py --epochs 3"]}'
-      )
-    case 'subset_critic':
-    case 'fullset_critic':
-      return '{"summary":"...", "verdict":"Good" | "Engineer" | "Bad", "score":8.5, "rationale":"..."}'
-    case 'spec_auditor':
-      return '{"summary":"...", "verdict":"Passed" | "Failed", "passed":true, "mismatches":[]}'
-    case 'idea_evolver':
-      return '{"summary":"...", "ideas":[{"idea_id":"idea_evolved_1","title":"...","novelty_score":9.0}]}'
-    case 'idea_selector':
-      return '{"summary":"...", "verdict":"Good", "selected":{"idea_id":"...","title":"...","novelty_score":9.0}}'
-    case 'ablation_planner':
-      return '{"summary":"...", "components":["..."], "experiments":[{"name":"...","config":"..."}]}'
-    case 'ablation_critic':
-      return '{"summary":"...", "verdict":"Good" | "Refine", "score":8.8}'
-    case 'result_comparator':
-      return '{"summary":"...", "verdict":"StrictlyBetter" | "NotBetter", "strictly_better":true, "baseline_metric_value":0.0, "candidate_metric_value":0.0}'
-    case 'initial_drafter':
-    case 'rebuttal_coder':
-    case 'paper_enhancer':
-      return '{"summary":"...", "draft_title":"...", "sections":{"abstract":"...","methodology":"...","experiments":"...","conclusion":"..."}}'
-    case 'peer_reviewer':
-      return '{"summary":"...", "verdict":"Accept" | "Rebuttal", "score":8.2, "decision":"Accept"|"WeakAccept", "weaknesses":["..."]}'
-    case 'meta_reviewer':
-      return '{"summary":"...", "verdict":"Accept" | "Refine", "decision":"Accept", "score":8.5, "rationale":"..."}'
-    case 'ref_verifier':
-      return '{"summary":"...", "verdict":"Passed", "passed":true, "citation_checks":[{"ref_id":"...","title":"...","venue":"...","verified":true,"note":"..."}]}'
-    case 'method_code_auditor':
-      return (
-        '{"summary":"...", "verdict":"Passed" | "Failed", "integrity_passed":true, "issues":[], ' +
-        '"ablation_metrics":{"baseline":0.0,"full_method":0.0}, ' +
-        '"method_code_alignments":[{"component":"...","paper_claim":"...","code_symbol":"...","aligned":true,"note":"..."}]}'
-      )
-    default:
-      return '{"summary":"...", "verdict":"..."}'
-  }
+  return getRoleOutputHint(roleId)
 }
 
+/** 把本地取消信号转成与 LLM 层一致的 aborted 错误（不走 pauseOnFailure） */
+function abortErrorOf(signal: AbortSignal): Error {
+  const reason = signal.reason
+  const message =
+    reason instanceof Error && reason.message ? `已取消：${reason.message}` : '流水线已取消'
+  return Object.assign(new Error(message), {
+    name: 'AbortError',
+    kind: 'aborted',
+    retryable: false,
+  })
+}
 export class PipelineEngine {
   private runs = new Map<string, PipelineRecord>()
   private hooks: PipelineEngineHooks
@@ -305,6 +276,7 @@ export class PipelineEngine {
         generation: raw.generation ?? 0,
         isExecuting: false,
         timer: null,
+        abort: null,
         logListeners: new Set(),
       }
       this.runs.set(record.id, record)
@@ -314,7 +286,7 @@ export class PipelineEngine {
   serializeOne(runId: string): SerializedPipelineRecord | null {
     const r = this.runs.get(runId)
     if (!r) return null
-    const { isExecuting: _e, timer: _t, logListeners: _l, ...rest } = r
+    const { isExecuting: _e, timer: _t, abort: _a, logListeners: _l, ...rest } = r
     return {
       ...rest,
       logEntries: rest.logEntries.slice(-2000),
@@ -324,7 +296,7 @@ export class PipelineEngine {
 
   serializeAll(): SerializedPipelineRecord[] {
     return Array.from(this.runs.values()).map((r) => {
-      const { isExecuting: _e, timer: _t, logListeners: _l, ...rest } = r
+      const { isExecuting: _e, timer: _t, abort: _a, logListeners: _l, ...rest } = r
       return {
         ...rest,
         logEntries: rest.logEntries.slice(-2000),
@@ -434,6 +406,7 @@ export class PipelineEngine {
       generation: 0,
       isExecuting: false,
       timer: null,
+      abort: null,
       logListeners: new Set(),
       state: this.buildInitialState(executionMode, Boolean(params.step_mode)),
     }
@@ -500,6 +473,9 @@ export class PipelineEngine {
       throw Object.assign(new Error(`流水线任务不存在: ${runId}`), { status: 404 })
     }
     this.clearTimer(run)
+    // 先中断上一代次仍在飞行的 LLM 请求，避免旧输出回写到已重置的状态
+    run.abort?.abort()
+    run.abort = null
     run.generation += 1
     run.isExecuting = false
     run.status = 'pending'
@@ -541,6 +517,8 @@ export class PipelineEngine {
       throw Object.assign(new Error(`流水线任务不存在: ${runId}`), { status: 404 })
     }
     this.clearTimer(run)
+    run.abort?.abort()
+    run.abort = null
     run.generation += 1
     run.isExecuting = false
     this.runs.delete(runId)
@@ -1093,7 +1071,7 @@ export class PipelineEngine {
     durationMs: number
   }> {
     const start = Date.now()
-    const { binding, llmConfig } = this.hooks.resolveRoleExecution(
+    const { binding, llmConfig, fallbacks } = this.hooks.resolveRoleExecution(
       roleId,
       run.overrides,
       run.prompt_overrides,
@@ -1165,28 +1143,51 @@ export class PipelineEngine {
         : '如本阶段需要编写调研脚本/分析笔记或运行工具命令（如 curl、python、bibtex、pdflatex），同样请在结构化 JSON 中附带可选的 patches 与 commands 数组，系统将全部通过 docker exec 在项目容器内安全执行。\n') +
       `请给出严谨分析，并在末尾提供 \`\`\`json\n${roleJsonSchemaHint(roleId)}\n\`\`\` 结构化结果。`
 
-    const reply = await callLlmChat(
-      llmConfig,
+    // 取消接线（D07）：本步骤 LLM 请求与后续 docker exec 共用同一 AbortSignal
+    const controller = new AbortController()
+    run.abort?.abort()
+    run.abort = controller
+
+    const structured = await callLlmStructured(
+      { ...llmConfig, fallbacks },
       [
         { role: 'system', content: binding.system_prompt },
         { role: 'user', content: userPrompt },
       ],
       {
+        schema: getRoleOutputSchema(roleId),
+        schemaName: getRoleOutputSchemaName(roleId),
+        schemaHint: roleJsonSchemaHint(roleId),
         temperature: binding.temperature,
         maxTokens: binding.max_tokens,
+        signal: controller.signal,
+        stream: true,
         onToken: (piece) => {
           tokenBuf += piece
           flushTokenBuf(false)
+        },
+        onLog: (level, message) => {
+          this.pushLog(
+            run,
+            stage,
+            roleId,
+            level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info',
+            message,
+          )
+        },
+        onModelSwitch: (info) => {
+          this.recordModelSwitch(run, [roleId], `auto-failover → ${info.to.model}`)
         },
       },
     )
     flushTokenBuf(true)
 
+    const reply = structured.text
     if (!reply.trim()) {
       throw new Error(`LLM (${llmConfig.model}) 返回了空内容，无法继续推进。`)
     }
 
-    const parsedJson = extractJsonObject(reply)
+    const parsedJson: Record<string, unknown> = structured.data
     const execResults: ContainerActionExecResult[] = []
 
     // Enforce container execution for ALL stages (Stage 1..6) via unified Container Exec Gateway (docker exec)
@@ -1201,6 +1202,8 @@ export class PipelineEngine {
       }
 
       for (const rawPatch of patches) {
+        // 取消后不再继续落盘（D07）
+        if (controller.signal.aborted) throw abortErrorOf(controller.signal)
         if (!rawPatch || typeof rawPatch !== 'object') continue
         const p = rawPatch as Record<string, unknown>
         const relPath = typeof p.path === 'string' ? p.path.trim() : typeof p.rel_path === 'string' ? p.rel_path.trim() : ''
@@ -1227,6 +1230,8 @@ export class PipelineEngine {
       }
 
       for (const cmd of commands) {
+        // 取消后不再继续 docker exec（D07）
+        if (controller.signal.aborted) throw abortErrorOf(controller.signal)
         this.pushLog(run, stage, roleId, 'tool', `[容器隔离 docker exec] $ ${cmd}`)
         const res = await this.hooks.onContainerAction!(run.linked_session_id!, {
           type: 'exec',
@@ -1463,13 +1468,50 @@ export class PipelineEngine {
       if (run.generation !== runGeneration || !this.runs.has(run.id)) {
         return false
       }
+      // 取消 / 重启用不走 pauseOnFailure：此时状态已是 cancelled / restarting（D07）
+      if (isAbortError(err)) {
+        this.pushLog(
+          run,
+          currentStage,
+          currentRole || null,
+          'warn',
+          `[已取消] ${(err as Error).message || 'LLM 请求被中断，不再重试'}`,
+        )
+        return false
+      }
       const msg = (err as Error).message || '步骤执行异常'
       if (currentRole) {
+        if (isStructuredOutputError(err)) {
+          // 结构化输出 fail-closed（D30）：日志必须带具体校验路径
+          const detail =
+            err.issues.length > 0
+              ? err.issues.map((i) => `${i.path}: ${i.message}`).join('; ')
+              : msg
+          this.pushLog(
+            run,
+            currentStage,
+            currentRole,
+            'error',
+            `[结构化输出失败] reason=${err.reason} · ${detail}${
+              err.attempts.length > 0 ? ` · 已尝试: ${err.attempts.join(' | ')}` : ''
+            }`,
+          )
+          if (err.reason === 'truncated') {
+            this.pushLog(
+              run,
+              currentStage,
+              currentRole,
+              'error',
+              '[修复指引] 该角色 max_tokens 不足导致输出被截断，请调高 max_tokens 后重试该步骤',
+            )
+          }
+        }
         this.pauseOnFailure(run, currentStage, currentRole, msg)
       }
       return false
     } finally {
       run.isExecuting = false
+      run.abort = null
     }
   }
 
@@ -1525,6 +1567,9 @@ export class PipelineEngine {
     }
 
     if (action === 'cancel') {
+      // 先中断在飞请求（不再重试、不再新增 docker exec），再落终态
+      run.abort?.abort(new Error('用户手动取消流水线'))
+      run.abort = null
       if (!TERMINAL_STATUSES.has(run.status)) {
         this.finish(run, 'cancelled', '用户手动取消流水线')
       }

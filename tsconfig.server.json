@@ -1,0 +1,12 @@
+{
+  "extends": "./frontend/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "lib": ["ES2022", "DOM"],
+    "types": ["node"],
+    "moduleResolution": "bundler",
+    "noUnusedLocals": false,
+    "noUnusedParameters": false
+  },
+  "include": ["server.ts", "server/**/*.ts", "frontend/src/api/types.ts"]
+}

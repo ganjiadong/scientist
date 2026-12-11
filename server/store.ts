@@ -1687,19 +1687,35 @@ export class ScientistStore {
       prompt_overridden: promptOverridden,
     }
 
-    const llmConfig: LlmCallConfig | null = profile
-      ? {
-          provider: profile.provider,
-          base_url: profile.base_url,
-          api_key: profile.raw_api_key,
-          model: profile.model,
-          http_proxy: profile.http_proxy,
-          timeout_sec: profile.timeout_sec,
-          extra_params: profile.extra_params,
-        }
-      : null
+    const llmConfig: LlmCallConfig | null = profile ? this.toLlmConfig(profile) : null
 
-    return { binding, llmConfig }
+    return { binding, llmConfig, fallbacks: this.buildFallbackConfigs(profile) }
+  }
+
+  /** 端点故障转移候选：同 provider 优先，其次任意启用端点（默认不启用，见 §3.8） */
+  private buildFallbackConfigs(primary: StoredProfile | undefined): LlmCallConfig[] {
+    const primaryName = primary?.name
+    const primaryProvider = (primary?.provider ?? '').toLowerCase()
+    const enabled = Array.from(this.profiles.values()).filter(
+      (p) => p.enabled !== false && p.name !== primaryName && p.base_url.trim() && p.model.trim(),
+    )
+    const ordered = [
+      ...enabled.filter((p) => (p.provider ?? '').toLowerCase() === primaryProvider),
+      ...enabled.filter((p) => (p.provider ?? '').toLowerCase() !== primaryProvider),
+    ]
+    return ordered.map((p) => this.toLlmConfig(p))
+  }
+
+  private toLlmConfig(profile: StoredProfile): LlmCallConfig {
+    return {
+      provider: profile.provider,
+      base_url: profile.base_url,
+      api_key: profile.raw_api_key,
+      model: profile.model,
+      http_proxy: profile.http_proxy,
+      timeout_sec: profile.timeout_sec,
+      extra_params: profile.extra_params,
+    }
   }
 
   resolveAgentModel(
