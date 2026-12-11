@@ -172,7 +172,7 @@ export type PolicyDecision = { decision: 'allow' } | { decision: 'prompt'; justi
 | R2 | 真 Agent 工具循环 | ✅ 完成 | 2026-12-11 | A 波 `0459056` + B 波 `6f4b16f`；复核：typecheck 0 error / test **70 pass** / build exit 0；`applyLiveOutputToState` 未改；前端 diff 纯新增（95 行 0 删除） |
 | R2B | 运行形态对齐 Codex（goal + yolo + 自停 + steer） | ✅ 完成 | 2026-12-11 | commit `f1468e0`；复核：typecheck 0 error / test **114 pass** / build exit 0；`chatWithStep` 已无直连 LLM 与 3500 截断；`Omit` 已同步 `pendingInput`/`reviewWaiter`；前端 diff 纯新增（266 行 0 删除） |
 | R3 | 证据链与指标落地 | ✅ 完成 | 2026-12-11 | commit `dfaa52f`；复核：typecheck 0 / test **149 pass** / build 0；红线 grep 通过（无 LLM 数字直赋，唯一写入 `primary_metric_value: bestMetric.value`；`state.integrity` 仅来自计算式 `buildCoeReport`；引用判定为 `verified===true && evidence.ref`）；前端纯新增 162 行 0 删除 |
-| R4 | 控制面状态机与门禁 | ☐ 未开始 | | |
+| R4 | 控制面状态机与门禁 | 🔄 进行中 | | 委派 `6425029c`；基线 `dfaa52f`（R3 完成）；要求 §3.3 全表表驱动覆盖 + legacy/v2 双路径共存 |
 | R5 | 上下文与成本预算 | ☐ 未开始 | | |
 | R6 | 沙箱与命令策略 | ☐ 未开始 | | |
 | R7 | 可观测性与持久化 | ☐ 未开始 | | |
