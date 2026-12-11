@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import type {
   AgentChatMessage,
   AgentRoleBindingView,
@@ -43,6 +44,7 @@ import type { ApprovalStore } from './policy/approvals'
 import type { AgentShareCapability } from './agent/types'
 import { budgetForRole } from './agent/types'
 import type {
+  AgentBudget,
   AgentEvent,
   AgentExecCapability,
   AgentGoalView,
@@ -61,8 +63,11 @@ import type {
 import {
   consecutiveFailures,
   createGoalFromRun,
+  describeCriterion,
+  evaluateAcceptance,
   goalRunStatus,
   settleGoal,
+  type AcceptanceKind,
   transitionGoal,
   validateBlockRequest,
   type GoalStatus,
@@ -106,7 +111,32 @@ import {
   type ContextBundle as AssembledContextBundle,
 } from './context/assemble'
 import { buildStepDigest, renderStepDigests, type StepDigest } from './context/digest'
-import { buildEvidenceOnlyLayers, isEvidenceOnlyRole } from './agent/review/isolation'
+import {
+  buildEvidenceOnlyLayers,
+  coercePeerReview,
+  isEvidenceOnlyRole,
+  type CoercedPeerReview,
+} from './agent/review/isolation'
+import {
+  aggregatePanel,
+  describePanel,
+  panelEnabled,
+  panelVariants,
+  resolvePanelSize,
+  type PanelVariant,
+} from './agent/review/panel'
+import { spawnableRolesOf } from './agent/subagents/registry'
+import { subagentToolPolicy } from './agent/subagents/policy'
+import { validateSpawnRequest, type SubagentRunOutcome } from './agent/subagents/spawn'
+import { SubagentRuntime, type SubagentPlan } from './agent/subagents/runtime'
+import { parentRemainingOf } from './agent/subagents/budget'
+import {
+  branchRoot,
+  createBranchWorkspace,
+  describeMerge,
+  mergeBranch,
+} from './agent/branches/isolation'
+import { addUsage, emptyUsage } from './llm/usage'
 import { branchUsageOf, renderBranchCosts } from './agent/branches/ledger'
 import { fileChangesFromToolCall } from './telemetry/changeLedger'
 import {
@@ -1647,6 +1677,8 @@ export class PipelineEngine {
         if (selected) {
           run.state.h_best = selected
         }
+        // R8b（§3.4）：选中分支合并回主工作区（文件级；冲突写 .conflict）
+        if (selected?.idea_id) this.mergeSelectedBranch(run, selected.idea_id)
         // R8（§3.9）：选择器的成本权衡说明（空 = 没权衡，UI 会标出来）
         const costNote =
           typeof parsed?.cost_efficiency_note === 'string' ? parsed.cost_efficiency_note.trim() : ''
@@ -2444,7 +2476,9 @@ export class PipelineEngine {
     const compactionsBefore = compaction.mode === 'none' ? 0 : 1
 
 
-    const workspace = this.agentWorkspaceFor(run)
+    // R8b（§3.4）：分支隔离 —— v2 run 的 idea 作用域各自一个 DiskFileWorkspace
+    const stepScopeKey = options.scopeKey ?? run.state.current_scope_key ?? RUN_SCOPE_KEY
+    const workspace = this.workspaceForScope(run, stepScopeKey)
     // R6b（§3.5）：`share_pull` 的宿主侧拉取能力（写时间线 file_pulled_from_share）
     const share: AgentShareCapability | undefined = this.hooks.getAgentShare?.(run) ?? undefined
     const baseExec =
@@ -2580,6 +2614,20 @@ export class PipelineEngine {
           return decision
         }
       : undefined
+    // R8b（§3.3）：派生运行时 —— 只有 `can_spawn` 非空的角色才真正装上（其余角色连工具都看不到）
+    const childUsages: LlmUsage[] = []
+    const subagents = this.buildSubagentRuntime({
+      run,
+      stage,
+      roleId,
+      workspace,
+      ...(exec ? { exec } : {}),
+      ...(share ? { share } : {}),
+      signal: controller.signal,
+      parentBudget: budget,
+      stepScopeKey,
+      onChildUsage: (usage) => childUsages.push(usage),
+    })
     const agentInput: AgentStepInput = {
       run: {
         run_id: run.id,
@@ -2601,11 +2649,13 @@ export class PipelineEngine {
       },
       budget,
       signal: controller.signal,
-      policy: stepPolicy,
+      // R8b（§3.2）：派生类控制面工具按 `can_spawn` 授权；其余工具仍走 R6 的 ToolPolicy
+      policy: subagents ? subagentToolPolicy(stepPolicy, roleId) : stepPolicy,
       cfg: { ...llmConfig, fallbacks },
       workspace,
       ...(exec ? { exec } : {}),
       ...(share ? { share } : {}),
+      ...(subagents ? { subagents } : {}),
       // R2B：steer 队列（工具 batch 之间 drain）+ goal 视图 + 手动审阅闸门
       pendingInput: run.pendingInput,
       ...(goalView && goalGateArmed ? { goal: goalView } : {}),
@@ -2673,13 +2723,36 @@ export class PipelineEngine {
     let agentResult: AgentStepResult
     let blockedRequest: { reason: string; needs: string } | null = null
     try {
-      agentResult = await runAgentStep(agentInput)
+      const panelPlan = this.panelPlanFor(roleId, evidenceOnly)
+      agentResult = panelPlan
+        ? await this.runReviewPanel(agentInput, { run, stage, roleId, variants: panelPlan })
+        : await runAgentStep(agentInput)
     } finally {
       flushTokenBuf(true)
       // 异常 / 中止路径的兜底清理（onFinish 已清理时由 cleanupDone 短路）
       await cleanup(null)
       // R2B：档位审计（policy_unmatched / policy_denied）落事件
       this.flushPolicyAudits(run, stage, roleId)
+    }
+
+    // R8b（§3.3）：子 Agent 的 LLM 用量计入父 run 的本步（成本不漏记）
+    if (childUsages.length > 0) {
+      for (const childUsage of childUsages) agentResult.usage = addUsage(agentResult.usage, childUsage)
+      this.pushEvent(run, 'subagent_usage_merged', {
+        stage,
+        role_id: roleId,
+        scope_key: stepScopeKey,
+        children: childUsages.length,
+        input_tokens: childUsages.reduce((sum, item) => sum + item.input_tokens, 0),
+        output_tokens: childUsages.reduce((sum, item) => sum + item.output_tokens, 0),
+      })
+      this.pushLog(
+        run,
+        stage,
+        roleId,
+        'info',
+        `[子 Agent] ${childUsages.length} 次子运行的 LLM 用量已并入本步成本`,
+      )
     }
 
     if (agentResult.blocked_request) blockedRequest = agentResult.blocked_request
@@ -2944,6 +3017,464 @@ export class PipelineEngine {
       })),
       scope_status: scopeStatus,
     })
+  }
+
+  // ---------------------------------------------------------------------------
+  // R8b（四项有界接线）：分支工作区 / 派生运行时 / 评审团扇出
+  // ---------------------------------------------------------------------------
+
+  /** 分支隔离只在 v2 run 生效（`workflow_version===1` 的 legacy 行为一字不动） */
+  private branchIsolationActive(run: PipelineRecord): boolean {
+    return this.useInterpreter(run)
+  }
+
+  /** R8b（§3.4）：按作用域取工作区；idea 作用域 → `<task_dir>/branches/<scope>/` */
+  private workspaceForScope(run: PipelineRecord, scopeKey: string): AgentWorkspaceLike {
+    const base = this.agentWorkspaceFor(run)
+    if (!this.branchIsolationActive(run)) return base
+    if (!scopeKey || scopeKey === RUN_SCOPE_KEY) return base
+    if (!/^[A-Za-z0-9._-]+$/.test(scopeKey)) return base
+    try {
+      return createBranchWorkspace(base.rootDir, scopeKey)
+    } catch (err) {
+      this.pushLog(
+        run,
+        run.current_stage,
+        run.current_role,
+        'warn',
+        `[分支隔离] ${scopeKey} 建立分支工作区失败：${(err as Error).message}；退回主工作区`,
+      )
+      return base
+    }
+  }
+
+  /** R8b（§3.4）：`idea_selector` 选中的分支合并回主工作区（冲突写 `.conflict` 并推事件） */
+  private mergeSelectedBranch(run: PipelineRecord, ideaId: string): void {
+    if (!this.branchIsolationActive(run)) return
+    const base = this.agentWorkspaceFor(run)
+    let fromRoot: string
+    try {
+      fromRoot = branchRoot(base.rootDir, ideaId)
+    } catch {
+      return
+    }
+    if (!fs.existsSync(fromRoot)) return
+    try {
+      const merged = mergeBranch({ fromRoot, toRoot: base.rootDir })
+      this.pushEvent(run, 'branch_merged', {
+        stage: run.current_stage,
+        role_id: 'idea_selector',
+        scope_key: ideaId,
+        copied: merged.copied,
+        conflicts: merged.conflicts,
+        skipped: merged.skipped.length,
+      })
+      this.pushLog(
+        run,
+        run.current_stage,
+        'idea_selector',
+        merged.conflicts.length > 0 ? 'warn' : 'info',
+        `[分支合并] ${describeMerge(merged)}`,
+      )
+    } catch (err) {
+      this.pushLog(
+        run,
+        run.current_stage,
+        'idea_selector',
+        'warn',
+        `[分支合并失败] ${ideaId}：${(err as Error).message}`,
+      )
+    }
+  }
+
+  /** R8b（§3.6）：评审团计划 —— 只有 evidence_only 的 `peer_reviewer` 才扇出；n=1 走单次 */
+  private panelPlanFor(roleId: string, evidenceOnly: boolean): PanelVariant[] | null {
+    if (this.legacy || !evidenceOnly || roleId !== 'peer_reviewer') return null
+    if (!panelEnabled(process.env)) return null
+    const variants = panelVariants(resolvePanelSize(process.env))
+    return variants.length > 1 ? variants : null
+  }
+
+  /**
+   * R8b（§3.6）：评审团扇出 —— 每个变体独立上下文（evidence_only）、互相不可见，
+   * 汇总取中位数 / `must_fix` 并集去重 / 极差 > 4 标 `controversial`。
+   * 返回的 `finalPayload` 保持 `PeerReview` 的既有字段（`score` / `weaknesses`），
+   * 因此 `applyLiveOutputToState` 的 `peer_reviewer` 分支无需改动。
+   */
+  private async runReviewPanel(
+    input: AgentStepInput,
+    opts: { run: PipelineRecord; stage: number; roleId: string; variants: PanelVariant[] },
+  ): Promise<AgentStepResult> {
+    const reviews: CoercedPeerReview[] = []
+    const details: Array<Record<string, unknown>> = []
+    const toolCalls: ToolCallRecord[] = []
+    let usage = emptyUsage()
+    let turns = 0
+    let lastText = ''
+    for (const [index, variant] of opts.variants.entries()) {
+      const focus = `\n\n## 评审团分工（${index + 1}/${opts.variants.length}）：${variant.label}\n${variant.rubric}`
+      const layers = (input.context.layers ?? []).map((layer) =>
+        layer.id === 'instruction' ? { ...layer, content: `${layer.content}${focus}` } : layer,
+      )
+      this.pushEvent(opts.run, 'panel_variant_started', {
+        stage: opts.stage,
+        role_id: opts.roleId,
+        panel_variant: index + 1,
+        panel_variant_id: variant.id,
+        focus: variant.focus,
+        scope_key: RUN_SCOPE_KEY,
+      })
+      const result = await runAgentStep({
+        ...input,
+        instruction: `${input.instruction}${focus}`,
+        context: { ...input.context, layers },
+        reviewGate: undefined,
+        onFinish: undefined,
+      })
+      if (
+        result.error &&
+        (result.error.kind === 'aborted' || result.error.kind === 'budget' || result.error.kind === 'blocked')
+      ) {
+        // 取消 / 预算 / 阻塞：交给外层既有逻辑处理，不吞掉
+        return result
+      }
+      const coerced = coercePeerReview(result.finalPayload)
+      reviews.push(coerced)
+      details.push({
+        variant_id: variant.id,
+        label: variant.label,
+        focus: variant.focus,
+        rubric_scores: coerced.rubric_scores,
+        score: coerced.score,
+        must_fix: coerced.must_fix.length,
+        dropped_opinions: coerced.dropped_opinions.length,
+        rubric_complete: coerced.rubric_complete,
+      })
+      toolCalls.push(...result.toolCalls)
+      usage = addUsage(usage, result.usage)
+      turns += result.turns
+      lastText = (result.last_text ?? '').trim() || lastText
+      this.pushEvent(opts.run, 'panel_variant_finished', {
+        stage: opts.stage,
+        role_id: opts.roleId,
+        panel_variant: index + 1,
+        panel_variant_id: variant.id,
+        score: coerced.score,
+        must_fix: coerced.must_fix.length,
+        dropped_opinions: coerced.dropped_opinions.length,
+        scope_key: RUN_SCOPE_KEY,
+      })
+    }
+    const panel = aggregatePanel(reviews)
+    const summary = describePanel(panel)
+    this.pushEvent(opts.run, 'review_panel_aggregated', {
+      stage: opts.stage,
+      role_id: opts.roleId,
+      n_reviewers: panel.n_reviewers,
+      score: panel.score,
+      rubric_scores: panel.rubric_scores,
+      must_fix: panel.must_fix,
+      controversial: panel.controversial,
+      has_controversy: panel.has_controversy,
+      dropped_opinions: panel.dropped_opinions,
+      scope_key: RUN_SCOPE_KEY,
+    })
+    this.pushLog(
+      opts.run,
+      opts.stage,
+      opts.roleId,
+      panel.has_controversy ? 'warn' : 'info',
+      `[评审团] ${summary}`,
+    )
+    return {
+      finished: true,
+      finalPayload: {
+        score: panel.score,
+        rubric_scores: panel.rubric_scores,
+        must_fix: panel.must_fix,
+        // 既有字段：下游 `applyLiveOutputToState` 直接吃 weaknesses / score
+        weaknesses: panel.must_fix,
+        evidence_refs: panel.evidence_refs,
+        controversial: panel.controversial,
+        has_controversy: panel.has_controversy,
+        n_reviewers: panel.n_reviewers,
+        panel: details,
+        summary,
+      },
+      toolCalls,
+      usage,
+      turns,
+      finish_reason: 'submit_result',
+      last_text: summary || lastText,
+      plan: [],
+      review_reopens: 0,
+    }
+  }
+
+  /** R8b（§3.3）：装派生运行时（`can_spawn` 为空 → null，模型连工具都看不到） */
+  private buildSubagentRuntime(input: {
+    run: PipelineRecord
+    stage: number
+    roleId: string
+    workspace: AgentWorkspaceLike
+    exec?: AgentExecCapability
+    share?: AgentShareCapability
+    signal: AbortSignal
+    parentBudget: AgentBudget
+    stepScopeKey: string
+    onChildUsage: (usage: LlmUsage) => void
+  }): SubagentRuntime | null {
+    if (this.legacy || spawnableRolesOf(input.roleId).length === 0) return null
+    const remaining = parentRemainingOf(input.parentBudget, {}, null)
+    let runtime: SubagentRuntime
+    runtime = new SubagentRuntime({
+      depth: 1,
+      validate: (request) => {
+        const running = runtime
+          .recordsSnapshot()
+          .filter((record) => record.status === 'running')
+          .map((record) => record.scope_id)
+        const verdict = validateSpawnRequest({
+          parent_role_id: input.roleId,
+          request,
+          remaining,
+          depth: 2,
+          base_budget: input.parentBudget,
+          active_scopes: running,
+        })
+        if (!verdict.ok || !verdict.request) return { ok: false, errors: verdict.errors }
+        const plan: SubagentPlan = {
+          role_id: verdict.request.role_id,
+          scope_id: verdict.request.scope_id,
+          task: verdict.request.task,
+          inputs: verdict.request.inputs ?? [],
+          acceptance: verdict.request.acceptance ?? [],
+          budget: verdict.budget?.allocated ?? input.parentBudget,
+          depth: 2,
+          // R2B §8.3：子 Agent 继承父 run 的档位（不允许提档）
+          runtime_profile_name: describeRuntimeProfile(runtimeProfileForRole(this.runtime, input.roleId)),
+        }
+        return { ok: true, errors: [], plan }
+      },
+      run: (plan, signal) =>
+        this.runSubagentStep({
+          run: input.run,
+          stage: input.stage,
+          parentRoleId: input.roleId,
+          plan,
+          signal,
+          exec: input.exec,
+          share: input.share,
+          onChildUsage: input.onChildUsage,
+        }),
+      onEvent: (event) => {
+        const payload = { ...event.payload }
+        delete payload.budget
+        this.pushEvent(input.run, event.type, {
+          ...payload,
+          stage: input.stage,
+          role_id: input.roleId,
+          scope_key: String(event.payload.scope_id ?? input.stepScopeKey),
+        })
+      },
+    })
+    return runtime
+  }
+
+  /** R8b（§3.3）：子 Agent 的一次独立运行（独立 scope / 独立上下文 / 宿主判定 acceptance） */
+  private async runSubagentStep(input: {
+    run: PipelineRecord
+    stage: number
+    parentRoleId: string
+    plan: SubagentPlan
+    signal: AbortSignal
+    exec?: AgentExecCapability
+    share?: AgentShareCapability
+    onChildUsage: (usage: LlmUsage) => void
+  }): Promise<SubagentRunOutcome> {
+    const childRoleId = input.plan.role_id
+    const run = input.run
+    const resolved = this.hooks.resolveRoleExecution(childRoleId, run.overrides, run.prompt_overrides)
+    if (!resolved.llmConfig || !resolved.llmConfig.base_url.trim() || !resolved.llmConfig.model.trim()) {
+      return { status: 'failed', error: `子角色 ${childRoleId} 未绑定有效的 LLM 端点` }
+    }
+    const binding = resolved.binding
+    const role = buildRoleManifest(childRoleId, binding)
+    const workspace = this.workspaceForScope(run, input.plan.scope_id)
+    const contextWindow =
+      typeof resolved.context_window === 'number' && resolved.context_window > 0
+        ? resolved.context_window
+        : null
+    const tokenBudget = createTokenBudget({
+      window: contextWindow,
+      reserve_output: binding.max_tokens,
+    })
+    const acceptance = input.plan.acceptance.map((item, index) => ({
+      id: item.id ?? `child_acc_${index + 1}`,
+      kind: item.kind as AcceptanceKind,
+      spec: item.spec ?? {},
+      satisfied: false,
+    }))
+    // R2B §8.3：子 Agent 的上下文 = 角色 manifest + AGENTS.md + task + inputs + 台账事实（**无父 transcript**）
+    const digests = run.steps.map((step) => buildStepDigest({ step }))
+    const instruction = [
+      `## 子任务（由 ${input.parentRoleId} 派生 · 作用域 ${input.plan.scope_id}）`,
+      input.plan.task,
+      '',
+      input.plan.inputs.length > 0 ? `需要你先读的输入文件：${input.plan.inputs.join(', ')}` : '',
+      '## 完成条件（宿主判定，不是你说了算）',
+      ...acceptance.map((item) => `- ${describeCriterion(item)}`),
+      '看不到父 Agent 的对话历史；只依据本任务与工作区文件工作，做完用 submit_result 汇报。',
+    ]
+      .filter((part) => part.trim().length > 0)
+      .join('\n')
+    const instructions = this.loadStepInstructions(run, childRoleId, input.stage)
+    const context = assembleContext({
+      system: PLATFORM_RULES,
+      role_contract: [
+        `- 角色：${binding.display_name} (${childRoleId}) · group=${binding.group}`,
+        `- 输出 schema：${getRolePrompt(childRoleId)?.front_matter.output_schema ?? 'AgentOutput'}`,
+        `- 预算：max_turns=${input.plan.budget.maxTurns} · max_tool_calls=${input.plan.budget.maxToolCalls} · 墙钟 ${Math.round(input.plan.budget.maxWallClockMs / 1000)}s`,
+      ].join('\n'),
+      project_instructions: instructions.text,
+      run_state: [
+        '## 父 run 的历史事实（单行摘要，不含作者叙述细节）',
+        renderStepDigests(digests.slice(-6)) || '（尚无历史步骤）',
+      ].join('\n'),
+      references:
+        input.plan.inputs.length > 0
+          ? `### 输入文件（自己 read_file / grep）\n${input.plan.inputs.join('\n')}`
+          : '',
+      instruction,
+      budget: tokenBudget,
+    })
+    const childPolicy: ToolPolicy = this.legacy
+      ? allowAllPolicy
+      : createToolPolicy({
+          // 继承父档位（R2B §8.3：子 Agent 只能同档或更严）
+          runtime: runtimeProfileForRole(this.runtime, input.parentRoleId),
+          role_id: childRoleId,
+          run_id: run.id,
+          pipeline_id: run.id,
+          step_id: null,
+          audit: this.hooks.getPolicyAudit?.() ?? null,
+          approvals: this.hooks.getApprovals?.() ?? null,
+          onAudit: (event) => this.onPolicyAudit(event),
+          onApprovalRequested: (request) => {
+            this.pushEvent(run, 'approval_requested', {
+              approval_id: request.approval_id,
+              kind: request.kind,
+              justification: request.justification,
+              payload: request.payload,
+              expires_at: request.expires_at,
+              scope_key: input.plan.scope_id,
+            })
+          },
+          onApprovalResolved: (request, decision, decidedBy) => {
+            this.pushEvent(run, 'approval_resolved', {
+              approval_id: request.approval_id,
+              decision,
+              decided_by: decidedBy,
+              scope_key: input.plan.scope_id,
+            })
+          },
+        })
+    const startedAt = Date.now()
+    const result = await runAgentStep({
+      run: {
+        run_id: run.id,
+        project_id: run.project_id,
+        session_id: run.linked_session_id,
+        stage: input.stage,
+      },
+      role,
+      instruction,
+      context: {
+        digest: '',
+        sections: [],
+        layers: context.layers,
+        estimated_tokens: context.estimated_tokens,
+        budget: tokenBudget,
+        dropped: context.dropped,
+      },
+      budget: input.plan.budget,
+      signal: input.signal,
+      policy: childPolicy,
+      cfg: { ...resolved.llmConfig, fallbacks: resolved.fallbacks },
+      workspace,
+      ...(input.exec ? { exec: input.exec } : {}),
+      ...(input.share ? { share: input.share } : {}),
+      temperature: binding.temperature,
+      maxTokens: binding.max_tokens,
+      ...(this.hooks.agentLlmCall ? { llmCall: this.hooks.agentLlmCall } : {}),
+      tokenBudget,
+      onEvent: (event) => {
+        if (event.type !== 'tool_call_started' && event.type !== 'agent_step_finished') return
+        this.pushEvent(run, 'subagent_agent_event', {
+          stage: input.stage,
+          role_id: childRoleId,
+          scope_key: input.plan.scope_id,
+          agent_event: event.type,
+          ...(event.type === 'tool_call_started' ? { name: event.name, args_preview: event.args_preview } : {}),
+          ...(event.type === 'agent_step_finished'
+            ? { finish_reason: event.finish_reason, turns: event.turns, tool_calls: event.tool_calls }
+            : {}),
+        })
+      },
+    })
+    input.onChildUsage(result.usage)
+    const cost = stepCost(resolved.llmConfig.model, result.usage)
+    const payload = result.finalPayload ?? {}
+    // 宿主判定完成条件（不采信自述）：证据来自父 run 的台账 / 步骤 / 状态
+    const evaluation = evaluateAcceptance(
+      {
+        goal_id: `goal_${input.plan.scope_id}`,
+        pipeline_id: run.id,
+        objective: input.plan.task,
+        status: 'active',
+        acceptance,
+        token_budget: null,
+        tokens_used: 0,
+        time_budget_sec: null,
+        time_used_seconds: 0,
+        created_at: new Date(startedAt).toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      {
+        steps: run.steps,
+        state: run.state,
+        metrics: ledgerOf(run).map((metric) => ({
+          metric_id: metric.metric_id,
+          name: metric.name,
+          value: metric.value,
+        })),
+        approvals: run.state.goal_approvals ?? [],
+      },
+    )
+    const files = new Set<string>()
+    for (const call of result.toolCalls) {
+      if (call.name !== 'apply_patch' && call.name !== 'write_file') continue
+      const path = typeof call.arguments?.path === 'string' ? call.arguments.path : ''
+      if (path) files.add(path)
+    }
+    const metricName = typeof payload.primary_metric_name === 'string' ? payload.primary_metric_name : ''
+    const metricValue = Number(payload.primary_metric_value)
+    const metrics =
+      metricName && Number.isFinite(metricValue) ? [{ name: metricName, value: metricValue }] : []
+    return {
+      status: result.error ? 'failed' : 'succeeded',
+      verdict: typeof payload.verdict === 'string' && payload.verdict ? payload.verdict : result.error ? 'Failed' : 'Done',
+      summary:
+        (typeof payload.summary === 'string' && payload.summary) ||
+        (result.last_text ?? '') ||
+        `子 Agent ${childRoleId} 于作用域 ${input.plan.scope_id} 结束`,
+      metrics,
+      files_touched: [...files],
+      cost_usd: cost.cost_usd,
+      steps: result.turns,
+      acceptance_met: evaluation.allSatisfied,
+      ...(result.error ? { error: result.error.message } : {}),
+    }
   }
 
   /** agent 文件工具的工作区（hooks 提供；缺省退回 run.workspace_path） */

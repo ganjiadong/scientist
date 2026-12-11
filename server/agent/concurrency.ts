@@ -89,12 +89,41 @@ export function resolveConcurrencyLimits(env: Record<string, string | undefined>
 }
 
 /** 进程级闸门（全部 run 共享：模型端点的配额是全局的） */
-export const GLOBAL_GATES = (() => {
-  const limits = resolveConcurrencyLimits()
-  return {
-    llm: new Semaphore(limits.llm),
-    branches: new Semaphore(limits.branches),
-    cpu: new Semaphore(limits.cpu),
-    limits,
+export const GLOBAL_GATES: {
+  llm: Semaphore
+  branches: Semaphore
+  cpu: Semaphore
+  limits: { llm: number; branches: number; cpu: number }
+} = {
+  llm: new Semaphore(0),
+  branches: new Semaphore(0),
+  cpu: new Semaphore(0),
+  limits: { llm: 0, branches: 0, cpu: 0 },
+}
+
+/**
+ * 重建全局闸门（启动时一次；测试用它把上限压到 1 来验证“真的串行了”）。
+ * **默认语义不变**：不传参 = 读 env，缺省仍是 8 / 2 / 4。
+ */
+export function configureGlobalGates(
+  overrides: Partial<{ llm: number; branches: number; cpu: number }> = {},
+  env: Record<string, string | undefined> = process.env,
+): void {
+  const base = resolveConcurrencyLimits(env)
+  const limits = {
+    llm: Math.max(1, Math.floor(overrides.llm ?? base.llm)),
+    branches: Math.max(1, Math.floor(overrides.branches ?? base.branches)),
+    cpu: Math.max(1, Math.floor(overrides.cpu ?? base.cpu)),
   }
-})()
+  GLOBAL_GATES.llm = new Semaphore(limits.llm)
+  GLOBAL_GATES.branches = new Semaphore(limits.branches)
+  GLOBAL_GATES.cpu = new Semaphore(limits.cpu)
+  GLOBAL_GATES.limits = limits
+}
+
+configureGlobalGates()
+
+/** 统一入口：按类型过闸（agentLoop / exec_command / spawn 各用一条） */
+export function withGlobalGate<T>(kind: 'llm' | 'branches' | 'cpu', work: () => Promise<T>): Promise<T> {
+  return GLOBAL_GATES[kind].run(work)
+}

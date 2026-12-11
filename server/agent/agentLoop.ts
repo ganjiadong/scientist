@@ -41,6 +41,7 @@ import { SUBMIT_RESULT_NAME, validateRolePayload } from './tools/submitResult'
 import { stripGoalMarkers } from '../pipeline/goalContext'
 import type { PolicyDecision, RegisteredTool, ToolResult } from './types'
 import { LAYER_TITLES } from '../context/assemble'
+import { withGlobalGate } from './concurrency'
 import {
   createTokenBudget,
   estimateTokensWithCalibration,
@@ -690,13 +691,15 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
 
     let res: LlmResult
     try {
-      res = await llm(input.cfg, history, {
-        ...(specs.length > 0 ? { tools: specs } : {}),
-        signal,
-        ...(temperature !== undefined ? { temperature } : {}),
-        ...(maxTokens !== undefined ? { maxTokens } : {}),
-        ...(input.onToken ? { onToken: input.onToken } : {}),
-      })
+      res = await withGlobalGate('llm', () =>
+        llm(input.cfg, history, {
+          ...(specs.length > 0 ? { tools: specs } : {}),
+          signal,
+          ...(temperature !== undefined ? { temperature } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+          ...(input.onToken ? { onToken: input.onToken } : {}),
+        }),
+      )
     } catch (err) {
       if (signal.aborted || isAbortError(err)) {
         return fail('aborted', `步骤被取消：${(err as Error)?.message ?? ''}`)

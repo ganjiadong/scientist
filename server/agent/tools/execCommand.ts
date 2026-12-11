@@ -16,6 +16,7 @@ import type {
 } from '../types'
 import { buildHint } from '../hints'
 import { DEFAULT_STREAM_BUDGET_BYTES, truncateToolOutput } from '../truncate'
+import { withGlobalGate } from '../concurrency'
 
 export const EXEC_COMMAND_NAME = 'exec_command'
 /** 默认 yield（§3.2） */
@@ -327,12 +328,15 @@ export const execCommandTool: RegisteredTool = {
     const startedAt = Date.now()
     let snapshot: AgentExecSnapshot
     try {
-      snapshot = await exec.run({
-        cmd,
-        ...(cwd ? { cwd } : {}),
-        wait_ms: yieldMs,
-        ...(timeoutMs !== null ? { timeout_ms: timeoutMs } : {}),
-      })
+      // R8b（§3.5）：CPU 类工作走 `MAX_CONCURRENT_CPU_TASKS` 闸门（GPU 类留给 P2 的租约）
+      snapshot = await withGlobalGate('cpu', () =>
+        exec.run({
+          cmd,
+          ...(cwd ? { cwd } : {}),
+          wait_ms: yieldMs,
+          ...(timeoutMs !== null ? { timeout_ms: timeoutMs } : {}),
+        }),
+      )
     } catch (err) {
       return execFailure(EXEC_COMMAND_NAME, err)
     }

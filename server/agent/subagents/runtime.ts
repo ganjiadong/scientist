@@ -5,6 +5,7 @@
  * 父 Agent 的 `wait_subagent` 只是读同一份结果，不会把子 transcript 塞回父上下文。
  */
 import { buildSubagentSummary, type SubagentRunOutcome } from './spawn'
+import { withGlobalGate } from '../concurrency'
 import type { SubagentMessage, SubagentSummary, SpawnSubagentRequest } from './types'
 import type { AgentBudget } from '../types'
 
@@ -59,6 +60,8 @@ export interface SubagentRuntimeOptions {
     plan?: SubagentPlan
   }
   onEvent?: (event: { type: string; payload: Record<string, unknown> }) => void
+  /** 并发闸门（缺省 = 全局分支闸门 `MAX_CONCURRENT_BRANCHES`） */
+  gate?: (work: () => Promise<SubagentRunOutcome>) => Promise<SubagentRunOutcome>
 }
 
 export class SubagentRuntime implements SubagentControl {
@@ -137,7 +140,9 @@ export class SubagentRuntime implements SubagentControl {
       },
     })
     try {
-      const outcome = await this.opts.run(plan, controller.signal)
+      const outcome = await (this.opts.gate ?? ((work) => withGlobalGate('branches', work)))(() =>
+        this.opts.run(plan, controller.signal),
+      )
       const summary = buildSubagentSummary({
         subagent_id: subagentId,
         role_id: plan.role_id,
