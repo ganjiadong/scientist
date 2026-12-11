@@ -299,65 +299,147 @@ export function ProjectsPage({
             {/* GPU 占卡调度概览 */}
             {gpuLeases && (
               <div className="card px-3 py-2.5">
-                <div className="mb-2 flex items-center gap-2">
+                <div className="mb-2 flex flex-wrap items-center gap-2">
                   <Cpu className="h-3.5 w-3.5 text-sky-400" />
-                  <span className="text-xs font-semibold text-ink-900">GPU 占卡调度视图</span>
+                  <span className="text-xs font-semibold text-ink-900">本机 GPU 实时状态与占卡调度</span>
                   <span className="font-mono text-[11px] text-ink-500 tabular-nums">
-                    {Object.keys(gpuLeases.owners ?? {}).length}/{gpuLeases.device_count ?? 0} 卡已分配
+                    {(gpuLeases.devices ?? []).filter((d) => d.busy).length}/{gpuLeases.device_count ?? 0} 卡忙碌
                   </span>
+                  {gpuLeases.driver_version && (
+                    <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
+                      Driver {gpuLeases.driver_version}
+                    </span>
+                  )}
+                  {gpuLeases.cuda_version && (
+                    <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
+                      CUDA {gpuLeases.cuda_version}
+                    </span>
+                  )}
                 </div>
-                <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-                  {(gpuLeases.devices ?? []).map((dev) => (
-                    <div
-                      key={dev.id}
-                      className={cx(
-                        'rounded-md border px-2.5 py-2 transition',
-                        dev.busy
-                          ? 'border-sky-500/35 bg-sky-500/10'
-                          : 'border-line bg-surface/60',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] font-semibold text-ink-900">
-                          GPU {dev.id}
-                        </span>
-                        <span
+
+                {!gpuLeases.nvidia_available ? (
+                  <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                    未检测到可用 NVIDIA GPU 环境：{gpuLeases.probe_error ?? 'nvidia-smi 不可用'}。仍可使用 CPU 模板运行容器。
+                  </div>
+                ) : (gpuLeases.devices ?? []).length === 0 ? (
+                  <div className="rounded-md border border-line bg-surface/50 px-3 py-2 text-[11px] text-ink-500">
+                    nvidia-smi 未返回任何 GPU 设备。
+                  </div>
+                ) : (
+                  <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                    {(gpuLeases.devices ?? []).map((dev) => {
+                      const memPct =
+                        dev.memory_total_mb > 0
+                          ? Math.min(100, Math.round((dev.memory_used_mb / dev.memory_total_mb) * 100))
+                          : 0
+                      return (
+                        <div
+                          key={dev.id}
                           className={cx(
-                            'font-mono text-[10px]',
-                            dev.busy ? 'text-sky-300' : 'text-emerald-400',
+                            'rounded-md border px-2.5 py-2 transition',
+                            dev.busy_reason === 'platform'
+                              ? 'border-sky-500/40 bg-sky-500/10'
+                              : dev.busy_reason === 'external'
+                                ? 'border-amber-500/45 bg-amber-500/10'
+                                : 'border-line bg-surface/60',
                           )}
                         >
-                          {dev.busy ? '已租用' : '空闲'}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 truncate text-[10px] text-ink-500">
-                        {dev.name} · {dev.memory_gb} GB
-                      </div>
-                      {dev.owner_session_id ? (
-                        <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
-                          <button
-                            type="button"
-                            className="font-mono text-sky-300 hover:underline"
-                            onClick={() => onOpenSession(dev.owner_session_id!)}
-                          >
-                            容器 {dev.owner_session_id.slice(0, 10)}
-                          </button>
-                          {dev.owner_pipeline_id && (
-                            <button
-                              type="button"
-                              className="ml-auto font-mono text-amber-300 hover:underline"
-                              onClick={() => onOpenPipeline(dev.owner_pipeline_id!)}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] font-semibold text-ink-900">
+                              GPU {dev.id}
+                            </span>
+                            <span
+                              className={cx(
+                                'font-mono text-[10px] font-medium',
+                                dev.busy_reason === 'platform'
+                                  ? 'text-sky-300'
+                                  : dev.busy_reason === 'external'
+                                    ? 'text-amber-300'
+                                    : 'text-emerald-400',
+                              )}
                             >
-                              流水线
-                            </button>
+                              {dev.busy_reason === 'platform'
+                                ? '平台占用'
+                                : dev.busy_reason === 'external'
+                                  ? '外部占用'
+                                  : '空闲'}
+                            </span>
+                          </div>
+
+                          <div className="mt-0.5 truncate text-[10px] text-ink-500" title={dev.name}>
+                            {dev.name}
+                          </div>
+
+                          <div className="mt-1.5 space-y-1">
+                            <div className="flex items-center justify-between font-mono text-[10px] text-ink-700 tabular-nums">
+                              <span>
+                                显存 {dev.memory_used_mb}/{dev.memory_total_mb} MiB
+                              </span>
+                              <span>
+                                {dev.utilization_pct !== null ? `${dev.utilization_pct}%` : '—'}
+                                {dev.temperature_c !== null ? ` · ${dev.temperature_c}°C` : ''}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-canvas">
+                              <div
+                                className={cx(
+                                  'h-full transition-all',
+                                  dev.busy_reason === 'external'
+                                    ? 'bg-amber-400'
+                                    : dev.busy_reason === 'platform'
+                                      ? 'bg-sky-400'
+                                      : 'bg-emerald-400/70',
+                                )}
+                                style={{ width: `${memPct}%` }}
+                              />
+                            </div>
+                          </div>
+
+                          {dev.owner_session_id ? (
+                            <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
+                              <button
+                                type="button"
+                                className="font-mono text-sky-300 hover:underline"
+                                onClick={() => onOpenSession(dev.owner_session_id!)}
+                              >
+                                容器 {dev.owner_session_id.slice(0, 10)}
+                              </button>
+                              {dev.owner_pipeline_id && (
+                                <button
+                                  type="button"
+                                  className="ml-auto font-mono text-amber-300 hover:underline"
+                                  onClick={() => onOpenPipeline(dev.owner_pipeline_id!)}
+                                >
+                                  流水线
+                                </button>
+                              )}
+                            </div>
+                          ) : dev.external_busy ? (
+                            <div className="mt-1.5 space-y-0.5 text-[10px] text-amber-200">
+                              {dev.external_processes.length > 0 ? (
+                                dev.external_processes.slice(0, 2).map((proc) => (
+                                  <div
+                                    key={proc.pid}
+                                    className="truncate font-mono"
+                                    title={`PID ${proc.pid} ${proc.process_name} (${proc.used_memory_mb} MiB)`}
+                                  >
+                                    PID {proc.pid} · {proc.process_name.split('/').pop()} ({proc.used_memory_mb}M)
+                                  </div>
+                                ))
+                              ) : (
+                                <div className="font-mono">
+                                  外部显存占用 ≥{gpuLeases.external_busy_threshold_mb} MiB，禁止冲突分配
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="mt-1.5 text-[10px] text-ink-300">可绑定新容器任务</div>
                           )}
                         </div>
-                      ) : (
-                        <div className="mt-1.5 text-[10px] text-ink-300">可绑定新容器任务</div>
-                      )}
-                    </div>
-                  ))}
-                </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
             )}
 

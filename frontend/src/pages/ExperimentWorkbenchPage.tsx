@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Ban,
   Boxes,
+  Cpu,
   FileCode2,
   History,
   Loader2,
@@ -24,6 +25,7 @@ import {
   createSession,
   deleteSession,
   execCommand,
+  fetchGpuLeases,
   getSession,
   killTask,
   listProposals,
@@ -36,6 +38,7 @@ import { errorText } from '../api/client'
 import type {
   ContainerTemplateView,
   ExecTaskView,
+  GpuLeaseView,
   ProposalView,
   SessionDetailResponse,
   SessionView,
@@ -86,6 +89,8 @@ export function ExperimentWorkbenchPage({
 
   const [execForm, setExecForm] = useState({ cmd: '', cwd: '/workspace', waitMs: 5000 })
   const [createOpen, setCreateOpen] = useState(false)
+  const [gpuLeases, setGpuLeases] = useState<GpuLeaseView | null>(null)
+  const [createError, setCreateError] = useState<string | null>(null)
   const [createForm, setCreateForm] = useState({
     template: '',
     image: '',
@@ -95,6 +100,14 @@ export function ExperimentWorkbenchPage({
     parent_exp_id: '',
     env: {} as Record<string, string>,
   })
+
+  useEffect(() => {
+    if (!createOpen) return
+    setCreateError(null)
+    void fetchGpuLeases()
+      .then((leases) => setGpuLeases(leases))
+      .catch(() => undefined)
+  }, [createOpen])
 
   // ------------------------------------------------------------- 会话列表
   const loadSessions = useCallback(async () => {
@@ -267,6 +280,7 @@ export function ExperimentWorkbenchPage({
   const submitCreateSession = async () => {
     if (!projectId) return
     setBusy('create')
+    setCreateError(null)
     try {
       const gpuIds = createForm.gpu_ids
         .split(',')
@@ -286,7 +300,9 @@ export function ExperimentWorkbenchPage({
       await loadSessions()
       onSessionChange(created.id)
     } catch (caught) {
-      setError(errorText(caught))
+      const msg = errorText(caught)
+      setCreateError(msg)
+      toast.push(msg, 'error')
     } finally {
       setBusy(null)
     }
@@ -552,7 +568,7 @@ export function ExperimentWorkbenchPage({
       <Modal
         open={createOpen}
         title="新建实验会话"
-        description="选择模板后可覆盖镜像 / GPU / shell_prefix / env，并绑定方案与父实验"
+        description="基于真实 Docker 与本机 NVIDIA GPU 启动实验容器，支持模板覆盖、GPU 选择与工作区挂载"
         onClose={() => setCreateOpen(false)}
         footer={
           <>
@@ -571,14 +587,27 @@ export function ExperimentWorkbenchPage({
           </>
         }
       >
-        <div className="space-y-2">
+        <div className="space-y-2.5">
+          {createError && (
+            <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-200">
+              {createError}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="label">容器模板</label>
               <select
                 className="input"
                 value={createForm.template}
-                onChange={(event) => setCreateForm({ ...createForm, template: event.target.value })}
+                onChange={(event) => {
+                  const nextName = event.target.value
+                  const tpl = templates.find((t) => t.name === nextName)
+                  setCreateForm({
+                    ...createForm,
+                    template: nextName,
+                    gpu_ids: tpl ? tpl.gpu_ids.join(',') : createForm.gpu_ids,
+                  })
+                }}
               >
                 <option value="">（不指定）</option>
                 {templates.map((template) => (
@@ -597,16 +626,85 @@ export function ExperimentWorkbenchPage({
                 onChange={(event) => setCreateForm({ ...createForm, image: event.target.value })}
               />
             </div>
-            <div>
-              <label className="label">GPU（逗号分隔）</label>
+            <div className="col-span-2 rounded-md border border-line bg-surface/50 p-2">
+              <div className="mb-1.5 flex items-center gap-2">
+                <Cpu className="h-3.5 w-3.5 text-sky-400" />
+                <span className="text-[11px] font-semibold text-ink-900">分配 GPU（留空 = 纯 CPU 容器）</span>
+                <button
+                  type="button"
+                  className="btn ml-auto !px-2 !py-0.5 text-[10px]"
+                  onClick={() => setCreateForm({ ...createForm, gpu_ids: '' })}
+                >
+                  仅用 CPU
+                </button>
+              </div>
+              {gpuLeases && !gpuLeases.nvidia_available ? (
+                <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                  未检测到 NVIDIA 显卡：{gpuLeases.probe_error ?? 'nvidia-smi 不可用'}。请选择 cpu-debug 模板并留空 GPU。
+                </div>
+              ) : gpuLeases && gpuLeases.devices.length > 0 ? (
+                <div className="mb-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {gpuLeases.devices.map((dev) => {
+                    const selectedList = createForm.gpu_ids
+                      .split(',')
+                      .map((x) => x.trim())
+                      .filter(Boolean)
+                    const chosen = selectedList.includes(dev.id)
+                    const toggle = () => {
+                      const next = chosen
+                        ? selectedList.filter((x) => x !== dev.id)
+                        : [...selectedList, dev.id]
+                      setCreateForm({ ...createForm, gpu_ids: next.join(',') })
+                    }
+                    return (
+                      <button
+                        key={dev.id}
+                        type="button"
+                        disabled={dev.busy}
+                        onClick={toggle}
+                        className={cx(
+                          'rounded border px-2 py-1 text-left text-[10px] transition disabled:cursor-not-allowed disabled:opacity-45',
+                          chosen
+                            ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                            : 'border-line bg-panel text-ink-700 hover:border-slate-600',
+                        )}
+                      >
+                        <div className="flex items-center justify-between font-mono font-semibold">
+                          <span>GPU {dev.id}</span>
+                          <span
+                            className={
+                              dev.busy_reason === 'external'
+                                ? 'text-amber-300'
+                                : dev.busy
+                                  ? 'text-sky-300'
+                                  : 'text-emerald-400'
+                            }
+                          >
+                            {dev.busy_reason === 'platform'
+                              ? '平台占用'
+                              : dev.busy_reason === 'external'
+                                ? '外部占用'
+                                : chosen
+                                  ? '已选'
+                                  : '空闲'}
+                          </span>
+                        </div>
+                        <div className="truncate text-[9px] text-ink-500">
+                          {dev.memory_used_mb}/{dev.memory_total_mb}M · {dev.name}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : null}
               <input
                 className="input font-mono text-[11px]"
-                placeholder="0,1"
+                placeholder="手动输入 GPU ID（逗号分隔，例如 0,1，留空为 CPU 模式）"
                 value={createForm.gpu_ids}
                 onChange={(event) => setCreateForm({ ...createForm, gpu_ids: event.target.value })}
               />
             </div>
-            <div>
+            <div className="col-span-2">
               <label className="label">shell_prefix（可选）</label>
               <input
                 className="input font-mono text-[11px]"

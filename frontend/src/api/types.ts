@@ -6,6 +6,7 @@
 export interface HealthResponse {
   status: string
   sqlite_wal_enabled: boolean
+  storage_mode: string
   allowed_cidrs_count: number
   ip_whitelist_enabled: boolean
   config_loaded: boolean
@@ -13,6 +14,11 @@ export interface HealthResponse {
   database: string | null
   version: string
   client_ip: string
+  docker_available: boolean
+  docker_version: string | null
+  docker_error: string | null
+  nvidia_available: boolean
+  gpu_count: number
 }
 
 export interface MeResponse {
@@ -22,21 +28,61 @@ export interface MeResponse {
   ip_whitelist_enabled: boolean
 }
 
+export interface GpuExternalProcess {
+  pid: number
+  process_name: string
+  used_memory_mb: number
+}
+
 export interface GpuDeviceView {
   id: string
+  uuid?: string
   name: string
   memory_gb: number
+  memory_total_mb: number
+  memory_used_mb: number
+  utilization_pct: number | null
+  temperature_c: number | null
   busy: boolean
+  busy_reason: 'platform' | 'external' | null
+  external_busy: boolean
+  external_processes: GpuExternalProcess[]
   owner_session_id: string | null
   owner_pipeline_id: string | null
 }
 
 export interface GpuLeaseView {
   enabled: boolean
+  nvidia_available: boolean
+  probe_error: string | null
+  driver_version: string | null
+  cuda_version: string | null
+  external_busy_threshold_mb: number
   owners: Record<string, string>
   leases: Record<string, string[]>
   devices: GpuDeviceView[]
   device_count: number
+  checked_at: string
+}
+
+export interface MountRootStatus {
+  path: string
+  exists: boolean
+  writable: boolean
+  from_env: boolean
+  locked: boolean
+}
+
+export interface MountPolicyView {
+  allowed_roots: string[]
+  env_roots: string[]
+  projects_root: string
+  config_path: string
+  root_statuses: MountRootStatus[]
+}
+
+export interface MountPolicyUpdate {
+  allowed_roots: string[]
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +566,7 @@ export interface PipelineView {
   execution_mode: PipelineExecutionMode
   current_stage: number
   current_role: string | null
+  failed_role_id: string | null
   awaiting_step_id: string | null
   linked_session_id: string | null
   step_mode: boolean
@@ -616,6 +663,7 @@ export interface PipelineStateSnapshot {
   total_agent_calls: number
   stage_status: Record<string, string>
   finished_reason: string | null
+  failed_role_id: string | null
   error_message: string | null
 }
 

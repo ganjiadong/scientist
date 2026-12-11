@@ -4,6 +4,8 @@ import type {
   AgentRoleBindingView,
   AgentRoleParamConfig,
   CoeAuditReport,
+  CoeCitationCheck,
+  CoeMethodCodeAlignment,
   PipelineBudgetConfig,
   PipelineDetailResponse,
   PipelineEventView,
@@ -54,7 +56,22 @@ export interface ContainerHookAction {
   role_id: string
   rel_path?: string
   content?: string
+  create_if_missing?: boolean
   cmd?: string
+  cwd?: string
+}
+
+export interface ContainerActionExecResult {
+  type: 'patch' | 'exec'
+  ok: boolean
+  path?: string
+  commit_sha?: string | null
+  cmd?: string
+  task_id?: string
+  exit_code?: number | null
+  status?: string
+  tail?: string
+  error?: string
 }
 
 export interface PipelineEngineHooks {
@@ -63,8 +80,13 @@ export interface PipelineEngineHooks {
     overrides: Record<string, string | null>,
     promptOverrides: Record<string, Partial<AgentRoleParamConfig>>,
   ) => ResolvedRoleExecution
-  onContainerAction?: (sessionId: string, action: ContainerHookAction) => void
+  onContainerAction?: (
+    sessionId: string,
+    action: ContainerHookAction,
+  ) => Promise<ContainerActionExecResult>
   getSessionDetail?: (sessionId: string) => SessionDetailResponse | null
+  getResearchSummary?: (projectId: string) => string
+  getWorkspaceFiles?: (sessionId: string) => string[]
   onDirty?: () => void
 }
 
@@ -77,6 +99,7 @@ export interface PipelineRecord {
   execution_mode: PipelineExecutionMode
   current_stage: number
   current_role: string | null
+  failed_role_id: string | null
   awaiting_step_id: string | null
   linked_session_id: string | null
   step_mode: boolean
@@ -167,104 +190,69 @@ const ROLE_OUTPUT_TYPE: Record<string, string> = {
   method_code_auditor: 'IntegrityAuditReport',
 }
 
-interface SimStepResult {
-  verdict?: string
-  text: string
-  output: Record<string, unknown>
-  output_summary: Record<string, unknown>
-  containerActions?: ContainerHookAction[]
-  branchQueueInsert?: string[]
-}
+const CODING_ROLES = new Set([
+  'baseline_coder',
+  'subset_coder',
+  'subset_engineer',
+  'fullset_coder',
+  'fullset_engineer',
+  'ablation_coder',
+])
 
-function buildDraftSections(run: PipelineRecord): Record<string, string> {
-  const bestTitle =
-    run.state.h_best?.title ||
-    (run.state.seed_ideas[0] as { title?: string } | undefined)?.title ||
-    'Adaptive Dynamic Block-Sparse Attention'
-  const delta = run.state.comparison?.delta ?? 0.097
-  const cand = run.state.comparison?.candidate_metric_value ?? 0.879
-  const base = run.state.comparison?.baseline_metric_value ?? 0.782
-
-  return {
-    abstract:
-      `针对「${run.problem_statement || run.title}」，本文提出 ${bestTitle}。` +
-      `通过在注意力块间引入轻量化动态路由门控与自适应温度缩放，在 32k 长上下文基准上将主评测指标从 ${base.toFixed(3)} 提升至 ${cand.toFixed(3)}（Δ = +${delta.toFixed(3)}），同时显著降低峰值显存占用。`,
-    methodology:
-      `核心算法包含三部分：(1) Block-level 统计特征摘要层；(2) 基于自适应温度 τ(x) 的 Top-K 动态路由选择器 DynamicBlockRouter；(3) 硬件友好的稀疏块融合算子，避免不规则内存访问开销。`,
-    experiments:
-      `主实验与消融结果均在同一评测脚本与随机种子下复现：Dense Baseline = ${base.toFixed(3)}，Removing Router = 0.831，Fixed Temp = 0.858，Full ${bestTitle} = ${cand.toFixed(3)}。`,
-    conclusion:
-      `实验与 Chain-of-Evidence（CoE）方法-代码对齐审计表明，所提动态路由稀疏机制在保持高精度的同时具备优异的长序列扩展性与工程可复现性。`,
-  }
-}
-
-function buildCoeReport(run: PipelineRecord): CoeAuditReport {
-  const sections = buildDraftSections(run)
-  const bestTitle = run.state.h_best?.title || '自适应温度动态路由块稀疏注意力 (AT-DRBSA)'
-  const cand = run.state.comparison?.candidate_metric_value ?? run.state.best_artifact?.primary_metric_value ?? 0.879
-  const base = run.state.comparison?.baseline_metric_value ?? 0.782
-  const wordCount =
-    Object.values(sections).reduce((acc, text) => acc + text.length, 0) + 5800
-
-  return {
-    generated_at: nowIso(),
-    draft_title: `${bestTitle}: Scalable Long-Context Sparse Routing`,
-    draft_word_count: wordCount,
-    draft_sections: sections,
-    ablation_metrics: {
-      baseline: base,
-      no_router: 0.831,
-      fixed_temp: 0.858,
-      full_method: cand,
-    },
-    citation_checks: [
-      {
-        ref_id: 'dao2023flashattention2',
-        title: 'FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning',
-        venue: 'ICLR 2024',
-        verified: true,
-        note: 'arXiv:2307.08691 已核验存在，基线复杂度对比引用准确。',
-      },
-      {
-        ref_id: 'xiao2024streamingllm',
-        title: 'Efficient Streaming Language Models with Attention Sinks',
-        venue: 'ICLR 2024',
-        verified: true,
-        note: 'arXiv:2309.17453 已核验存在，固定稀疏模式局限性引用匹配。',
-      },
-      {
-        ref_id: 'zhu2025scientisttwo',
-        title: 'ScientistTwo: Multi-Agent Autonomous Scientific Discovery with CoE Auditing',
-        venue: 'arXiv:2609.19644',
-        verified: true,
-        note: '流程与 CoE 审计规范出处核验一致。',
-      },
-    ],
-    method_code_alignments: [
-      {
-        component: 'DynamicBlockRouter',
-        paper_claim: 'Section 3.2 Eq.(4): Top-K block selection with adaptive temperature τ',
-        code_symbol: 'model/sparse_router.py::DynamicBlockRouter.select_blocks',
-        aligned: true,
-        note: 'block_size=64, top_k=8 与 configs/exp.yaml 完全一致。',
-      },
-      {
-        component: 'Adaptive Temperature Scaling',
-        paper_claim: 'Section 3.3: Entropy-guided temperature modulation',
-        code_symbol: 'model/sparse_router.py::DynamicBlockRouter.adaptive_temperature',
-        aligned: true,
-        note: '前向计算图含梯度缩放，消融开关可复现 fixed_temp=0.858。',
-      },
-      {
-        component: 'Evaluation Protocol',
-        paper_claim: 'Section 4.1: Identical seed & val_score benchmark against baseline',
-        code_symbol: 'train.py::main',
-        aligned: true,
-        note: `Baseline=${base.toFixed(3)}, Candidate=${cand.toFixed(3)}, Δ=+${(cand - base).toFixed(3)} 逐项一致。`,
-      },
-    ],
-    integrity_passed: true,
-    issues: [],
+function roleJsonSchemaHint(roleId: string): string {
+  switch (roleId) {
+    case 'limitation_extractor':
+      return '{"summary":"...", "limitations":[{"limitation_id":"lim_1","statement":"...","severity":"high"}]}'
+    case 'limitation_verifier':
+      return '{"summary":"...", "verdict":"Verified" | "NeedsRevision", "verified":true, "accepted_ids":["lim_1"], "rejected_ids":[]}'
+    case 'idea_generator':
+      return '{"summary":"...", "ideas":[{"idea_id":"idea_1","title":"...","hypothesis":"...","novelty_score":8.5}]}'
+    case 'novelty_checker':
+      return '{"summary":"...", "verdict":"Passed", "passed":true, "ideas":[{"idea_id":"idea_1","title":"...","novelty_score":8.7}]}'
+    case 'baseline_coder':
+    case 'subset_coder':
+    case 'subset_engineer':
+    case 'fullset_coder':
+    case 'fullset_engineer':
+    case 'ablation_coder':
+      return (
+        '{"summary":"...", "primary_metric":"val_score", "primary_metric_value":0.0, ' +
+        '"patches":[{"path":"relative/file.py","content":"完整文件内容","create_if_missing":true}], ' +
+        '"commands":["python train.py --epochs 3"]}'
+      )
+    case 'subset_critic':
+    case 'fullset_critic':
+      return '{"summary":"...", "verdict":"Good" | "Engineer" | "Bad", "score":8.5, "rationale":"..."}'
+    case 'spec_auditor':
+      return '{"summary":"...", "verdict":"Passed" | "Failed", "passed":true, "mismatches":[]}'
+    case 'idea_evolver':
+      return '{"summary":"...", "ideas":[{"idea_id":"idea_evolved_1","title":"...","novelty_score":9.0}]}'
+    case 'idea_selector':
+      return '{"summary":"...", "verdict":"Good", "selected":{"idea_id":"...","title":"...","novelty_score":9.0}}'
+    case 'ablation_planner':
+      return '{"summary":"...", "components":["..."], "experiments":[{"name":"...","config":"..."}]}'
+    case 'ablation_critic':
+      return '{"summary":"...", "verdict":"Good" | "Refine", "score":8.8}'
+    case 'result_comparator':
+      return '{"summary":"...", "verdict":"StrictlyBetter" | "NotBetter", "strictly_better":true, "baseline_metric_value":0.0, "candidate_metric_value":0.0}'
+    case 'initial_drafter':
+    case 'rebuttal_coder':
+    case 'paper_enhancer':
+      return '{"summary":"...", "draft_title":"...", "sections":{"abstract":"...","methodology":"...","experiments":"...","conclusion":"..."}}'
+    case 'peer_reviewer':
+      return '{"summary":"...", "verdict":"Accept" | "Rebuttal", "score":8.2, "decision":"Accept"|"WeakAccept", "weaknesses":["..."]}'
+    case 'meta_reviewer':
+      return '{"summary":"...", "verdict":"Accept" | "Refine", "decision":"Accept", "score":8.5, "rationale":"..."}'
+    case 'ref_verifier':
+      return '{"summary":"...", "verdict":"Passed", "passed":true, "citation_checks":[{"ref_id":"...","title":"...","venue":"...","verified":true,"note":"..."}]}'
+    case 'method_code_auditor':
+      return (
+        '{"summary":"...", "verdict":"Passed" | "Failed", "integrity_passed":true, "issues":[], ' +
+        '"ablation_metrics":{"baseline":0.0,"full_method":0.0}, ' +
+        '"method_code_alignments":[{"component":"...","paper_claim":"...","code_symbol":"...","aligned":true,"note":"..."}]}'
+      )
+    default:
+      return '{"summary":"...", "verdict":"..."}'
   }
 }
 
@@ -279,25 +267,23 @@ export class PipelineEngine {
   loadSerialized(records: SerializedPipelineRecord[]): void {
     this.runs.clear()
     for (const raw of records) {
-      const recoveredStatus: PipelineStatus =
-        raw.status === 'running' ? 'paused' : raw.status
+      const recoveredStatus: PipelineStatus = raw.status === 'running' ? 'paused' : raw.status
       const record: PipelineRecord = {
         ...raw,
         status: recoveredStatus,
         execution_mode: raw.execution_mode ?? 'auto',
+        failed_role_id: raw.failed_role_id ?? null,
         awaiting_step_id: raw.awaiting_step_id ?? null,
         linked_session_id: raw.linked_session_id ?? null,
         prompt_overrides: raw.prompt_overrides ?? {},
         steps: Array.isArray(raw.steps) ? raw.steps : [],
         logEntries: Array.isArray(raw.logEntries) ? raw.logEntries : [],
-        pendingQueue:
-          Array.isArray(raw.pendingQueue) && raw.pendingQueue.length > 0
-            ? raw.pendingQueue
-            : [...INITIAL_QUEUE],
+        pendingQueue: Array.isArray(raw.pendingQueue) ? raw.pendingQueue : [...INITIAL_QUEUE],
         state: {
           ...raw.state,
           status: recoveredStatus,
           execution_mode: raw.execution_mode ?? raw.state?.execution_mode ?? 'auto',
+          failed_role_id: raw.failed_role_id ?? raw.state?.failed_role_id ?? null,
           coe_audit: raw.state?.coe_audit ?? null,
         },
         isExecuting: false,
@@ -363,6 +349,7 @@ export class PipelineEngine {
       execution_mode: executionMode,
       current_stage: 1,
       current_role: null,
+      failed_role_id: null,
       awaiting_step_id: null,
       linked_session_id: params.linked_session_id ?? null,
       step_mode: Boolean(params.step_mode),
@@ -403,6 +390,7 @@ export class PipelineEngine {
         total_agent_calls: 0,
         stage_status: stageStatus,
         finished_reason: null,
+        failed_role_id: null,
         error_message: null,
       },
     }
@@ -412,7 +400,7 @@ export class PipelineEngine {
       1,
       null,
       'info',
-      `流水线任务已创建 (${executionMode === 'manual' ? '手动审阅模式' : '全自动模式'})${record.linked_session_id ? ` · 绑定容器 ${record.linked_session_id}` : ''}`,
+      `流水线任务已创建 (${executionMode === 'manual' ? '手动审阅模式' : '全自动模式'} · 严格实机模式)${record.linked_session_id ? ` · 绑定容器 ${record.linked_session_id}` : ''}`,
     )
     this.hooks.onDirty?.()
     return record
@@ -426,7 +414,11 @@ export class PipelineEngine {
     return Array.from(this.runs.values())
   }
 
-  listByProject(projectId: string, limit = 50, offset = 0): { items: PipelineView[]; total: number } {
+  listByProject(
+    projectId: string,
+    limit = 50,
+    offset = 0,
+  ): { items: PipelineView[]; total: number } {
     const all = Array.from(this.runs.values())
       .filter((r) => r.project_id === projectId)
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
@@ -444,6 +436,7 @@ export class PipelineEngine {
       execution_mode: run.execution_mode,
       current_stage: run.current_stage,
       current_role: run.current_role,
+      failed_role_id: run.failed_role_id,
       awaiting_step_id: run.awaiting_step_id,
       linked_session_id: run.linked_session_id,
       step_mode: run.step_mode,
@@ -473,7 +466,7 @@ export class PipelineEngine {
       } else if (stage === 2) {
         detail = `Good ${run.state.good_ideas.length} · 淘汰 ${run.state.eliminated_ideas.length}`
       } else if (stage === 3) {
-        detail = run.state.h_best ? `h_best: ${run.state.h_best.idea_id}` : '待选择最优想法'
+        detail = run.state.h_best ? `h_best: ${run.state.h_best.idea_id ?? run.state.h_best.title}` : '待选择最优想法'
       } else if (stage === 4) {
         detail = run.state.comparison
           ? `Δ=${run.state.comparison.delta?.toFixed(3) ?? '0'}`
@@ -548,11 +541,16 @@ export class PipelineEngine {
       throw Object.assign(new Error(`流水线会话不存在: ${runId}`), { status: 404 })
     }
     const items = run.logEntries.filter((entry) => entry.seq > fromSeq)
-    const nextSeq = run.logEntries.length > 0 ? run.logEntries[run.logEntries.length - 1].seq : fromSeq
+    const nextSeq =
+      run.logEntries.length > 0 ? run.logEntries[run.logEntries.length - 1].seq : fromSeq
     return { items, next_seq: nextSeq }
   }
 
-  private pushEvent(run: PipelineRecord, eventType: string, payload: Record<string, unknown>): void {
+  private pushEvent(
+    run: PipelineRecord,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): void {
     run.events.push({
       id: newId('ev'),
       event_type: eventType,
@@ -586,7 +584,11 @@ export class PipelineEngine {
     return entry
   }
 
-  recordModelSwitch(run: PipelineRecord, affectedRoles: string[], switchedBy = 'local-operator'): void {
+  recordModelSwitch(
+    run: PipelineRecord,
+    affectedRoles: string[],
+    switchedBy = 'local-operator',
+  ): void {
     this.pushEvent(run, 'model_switched', {
       affected_roles: affectedRoles,
       switched_by: switchedBy,
@@ -608,469 +610,342 @@ export class PipelineEngine {
     }
   }
 
-  private executeSimulatedRole(run: PipelineRecord, roleId: string): SimStepResult {
+  private pauseOnFailure(
+    run: PipelineRecord,
+    stage: number,
+    roleId: string,
+    message: string,
+  ): void {
+    this.clearTimer(run)
+    // Put failed role back at front of queue so "retry" re-runs it cleanly
+    if (run.pendingQueue[0] !== roleId) {
+      run.pendingQueue.unshift(roleId)
+    }
+    run.status = 'paused'
+    run.state.status = 'paused'
+    run.current_role = roleId
+    run.state.current_role = roleId
+    run.failed_role_id = roleId
+    run.state.failed_role_id = roleId
+    run.error_message = message
+    run.state.error_message = message
+    run.updated_at = nowIso()
+
+    this.pushLog(run, stage, roleId, 'error', `[实机异常已暂停] ${message}`)
+    this.pushEvent(run, 'step_failed', {
+      stage,
+      role_id: roleId,
+      error: message,
+    })
+    this.hooks.onDirty?.()
+  }
+
+  private applyLiveOutputToState(
+    run: PipelineRecord,
+    roleId: string,
+    parsed: Record<string, unknown> | null,
+    execResults: ContainerActionExecResult[],
+  ): { verdict: string; branchQueueInsert?: string[] } {
     const loops = run.state.loops
-    const script = run.stub_script ?? {}
+    const rawVerdict =
+      typeof parsed?.verdict === 'string' && parsed.verdict.trim() ? parsed.verdict.trim() : ''
+    let branchQueueInsert: string[] | undefined
 
     switch (roleId) {
       case 'limitation_extractor': {
         loops.limitation = (loops.limitation ?? 0) + 1
-        const limitations = [
-          {
-            limitation_id: 'lim_1',
-            statement: '长序列注意力计算复杂度呈二次增长，高分辨率推理显存开销过大。',
-            severity: 'high',
-            verified: false,
-          },
-          {
-            limitation_id: 'lim_2',
-            statement: '现有静态稀疏掩码在不同任务分布下泛化性较弱，缺少动态路由机制。',
-            severity: 'medium',
-            verified: false,
-          },
-        ]
-        run.state.limitations = { verified: false, limitations }
-        return {
-          text: `抽取了 ${limitations.length} 条关键研究局限性（第 ${loops.limitation} 轮）。`,
-          output: { limitations, round_index: loops.limitation, verified: false },
-          output_summary: { text: `抽取 ${limitations.length} 条核心局限`, count: limitations.length },
+        const items = Array.isArray(parsed?.limitations) ? parsed.limitations : []
+        run.state.limitations = {
+          verified: false,
+          limitations: items,
         }
+        break
       }
       case 'limitation_verifier': {
-        const forceFailOnce =
-          Boolean(script.limitation_fail_first) && (loops.limitation ?? 1) < 2
-        if (forceFailOnce && (loops.limitation ?? 1) < run.budget.max_limitation_rounds) {
-          return {
-            verdict: 'NeedsRevision',
-            text: '第 1 轮局限颗粒度过粗，回退局限提取器补充量化证据。',
-            output: { verified: false, accepted_ids: ['lim_1'], rejected_ids: ['lim_2'] },
-            output_summary: { verified: false, text: '需补充局部实证，触发重提' },
-            branchQueueInsert: ['limitation_extractor', 'limitation_verifier'],
-          }
+        const verdict = rawVerdict || (parsed?.verified === false ? 'NeedsRevision' : 'Verified')
+        if (
+          verdict === 'NeedsRevision' &&
+          (loops.limitation ?? 1) < run.budget.max_limitation_rounds
+        ) {
+          branchQueueInsert = ['limitation_extractor', 'limitation_verifier']
+        } else if (run.state.limitations) {
+          run.state.limitations.verified = true
         }
-        if (run.state.limitations) run.state.limitations.verified = true
-        return {
-          verdict: 'Verified',
-          text: '全部局限均具文献与基准实验证据支撑，验证通过。',
-          output: { verified: true, accepted_ids: ['lim_1', 'lim_2'], rejected_ids: [] },
-          output_summary: { verified: true, text: '局限校验通过（2/2 接受）' },
-        }
+        return { verdict, branchQueueInsert }
       }
       case 'idea_generator': {
-        const nSeed = Math.max(1, Math.min(6, run.budget.n_seed || 3))
-        const seeds = Array.from({ length: nSeed }, (_, i) => ({
-          idea_id: `idea_seed_${i + 1}`,
-          title:
-            i === 0
-              ? '动态路由块稀疏注意力 (DR-BSA)'
-              : i === 1
-                ? '分层低秩键值缓存压缩 (H-LRKV)'
-                : `熵感知门控稀疏算子变体 #${i + 1}`,
-          novelty_score: Number((8.8 - i * 0.45).toFixed(2)),
-          source: 'seed',
-        }))
-        run.state.seed_ideas = seeds
-        return {
-          text: `基于已验证局限生成 ${seeds.length} 个候选种子想法。`,
-          output: { ideas: seeds },
-          output_summary: { text: `生成 ${seeds.length} 个种子想法`, count: seeds.length },
-        }
+        const ideas = Array.isArray(parsed?.ideas) ? parsed.ideas : []
+        if (ideas.length > 0) run.state.seed_ideas = ideas
+        break
       }
       case 'novelty_checker': {
-        return {
-          verdict: 'Passed',
-          text: `新颖性检索完成，保留排名前 ${run.state.seed_ideas.length} 的种子想法进入编码阶段。`,
-          output: { passed: true, top_idea: run.state.seed_ideas[0] ?? null },
-          output_summary: { passed: true, text: `保留 ${run.state.seed_ideas.length} 个高新颖性种子` },
+        if (Array.isArray(parsed?.ideas) && parsed.ideas.length > 0) {
+          run.state.seed_ideas = parsed.ideas
         }
+        return { verdict: rawVerdict || 'Passed' }
       }
-      case 'baseline_coder': {
-        return {
-          text: '可复现基线模型构建完成（baseline score = 0.782）。',
-          output: {
-            artifact_id: 'art_baseline_01',
-            scope: 'baseline',
-            primary_metric: 'val_score',
-            primary_metric_value: 0.782,
-          },
-          output_summary: { text: '基线构建完成（val_score=0.782）' },
-          containerActions: [
-            {
-              type: 'exec',
-              role_id: roleId,
-              cmd: 'python train.py --mode baseline --epochs 3',
-            },
-          ],
+      case 'baseline_coder':
+      case 'subset_coder':
+      case 'subset_engineer':
+      case 'fullset_coder':
+      case 'fullset_engineer':
+      case 'ablation_coder': {
+        const val = Number(parsed?.primary_metric_value)
+        if (Number.isFinite(val)) {
+          run.state.best_artifact = {
+            artifact_id: `art_${roleId}`,
+            primary_metric_value: val,
+            scope: roleId.replace('_coder', '').replace('_engineer', ''),
+          }
+          if (roleId === 'baseline_coder') {
+            run.state.comparison = {
+              ...(run.state.comparison ?? {}),
+              baseline_metric_value: val,
+            }
+          }
         }
-      }
-      case 'subset_coder': {
-        return {
-          text: '子集最小可运行原型已实现并在验证子集跑通（val_score = 0.831）。',
-          output: {
-            artifact_id: 'art_subset_01',
-            idea_id: 'idea_seed_1',
-            scope: 'subset',
-            primary_metric_value: 0.831,
-          },
-          output_summary: { text: '子集实现完成（score=0.831，+0.049）' },
-          containerActions: [
-            {
-              type: 'patch',
-              role_id: roleId,
-              rel_path: 'model/sparse_router.py',
-              content:
-                'class DynamicBlockRouter:\n' +
-                '    """动态路由块稀疏注意力路由器（Stage 2 子集原型）"""\n\n' +
-                '    def __init__(self, block_size: int = 64, top_k: int = 8, temperature: float = 1.0):\n' +
-                '        self.block_size = block_size\n' +
-                '        self.top_k = top_k\n' +
-                '        self.temperature = temperature\n\n' +
-                '    def adaptive_temperature(self, entropy: float) -> float:\n' +
-                '        return max(0.35, min(2.0, self.temperature * (1.0 + 0.25 * entropy)))\n\n' +
-                '    def select_blocks(self, scores):\n' +
-                '        return sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[: self.top_k]\n',
-            },
-            {
-              type: 'exec',
-              role_id: roleId,
-              cmd: 'python train.py --mode dr_bsa_subset --epochs 3',
-            },
-          ],
-        }
+        const allOk = execResults.every((r) => r.ok)
+        return { verdict: rawVerdict || (allOk ? 'Completed' : 'Failed') }
       }
       case 'subset_critic': {
+        const verdict = rawVerdict || 'Good'
         const engRounds = loops.subset_eng ?? 0
-        if (script.subset_verdict === 'Engineer' && engRounds === 0 && run.budget.n_eng > 0) {
+        if (verdict === 'Engineer' && engRounds < run.budget.n_eng) {
           loops.subset_eng = engRounds + 1
-          return {
-            verdict: 'Engineer',
-            text: '子集存在温度缩放梯度偏小问题，转交 Subset Engineer 定向修复。',
-            output: { verdict: 'Engineer', scope: 'subset', score: 7.2 },
-            output_summary: { verdict: 'Engineer', text: '转交子集精修工程师修复' },
-            branchQueueInsert: ['subset_engineer', 'subset_critic'],
-          }
+          branchQueueInsert = ['subset_engineer', 'subset_critic']
+        } else if (verdict === 'Bad' && run.state.seed_ideas.length > 0) {
+          const dropped = run.state.seed_ideas[0]
+          run.state.eliminated_ideas = [...run.state.eliminated_ideas, dropped]
         }
-        return {
-          verdict: 'Good',
-          text: '子集实验相对基线显著提升且无数值发散，判决 Good 晋级全量实现。',
-          output: { verdict: 'Good', scope: 'subset', score: 8.6, artifact_id: 'art_subset_01' },
-          output_summary: { verdict: 'Good', text: '子集评审通过（8.6/10）' },
-        }
-      }
-      case 'subset_engineer': {
-        return {
-          text: '已修复动态路由梯度归一化与块边界填充问题，重新送审。',
-          output: { fixed: true, patch_target: 'model/sparse_router.py' },
-          output_summary: { text: '子集数值稳定性补丁已合入' },
-          containerActions: [
-            {
-              type: 'exec',
-              role_id: roleId,
-              cmd: 'python train.py --mode dr_bsa_subset --epochs 2',
-            },
-          ],
-        }
-      }
-      case 'fullset_coder': {
-        run.state.best_artifact = {
-          artifact_id: 'art_fullset_01',
-          primary_metric_value: 0.864,
-          scope: 'fullset',
-        }
-        return {
-          text: '全量实验代码与评测脚本完成（fullset val_score = 0.864）。',
-          output: {
-            artifact_id: 'art_fullset_01',
-            idea_id: 'idea_seed_1',
-            scope: 'fullset',
-            primary_metric_value: 0.864,
-          },
-          output_summary: { text: '全量实验完成（score=0.864）' },
-          containerActions: [
-            {
-              type: 'exec',
-              role_id: roleId,
-              cmd: 'python train.py --mode dr_bsa_full --epochs 5',
-            },
-          ],
-        }
+        return { verdict, branchQueueInsert }
       }
       case 'fullset_critic': {
+        const verdict = rawVerdict || 'Good'
         const engRounds = loops.fullset_eng ?? 0
-        if (script.fullset_verdict === 'Engineer' && engRounds === 0 && run.budget.n_eng > 0) {
+        if (verdict === 'Engineer' && engRounds < run.budget.n_eng) {
           loops.fullset_eng = engRounds + 1
-          return {
-            verdict: 'Engineer',
-            text: '全量长序列显存峰值仍有优化空间，转交 Fullset Engineer 修复。',
-            output: { verdict: 'Engineer', scope: 'fullset', score: 7.8 },
-            output_summary: { verdict: 'Engineer', text: '转交全量精修工程师优化' },
-            branchQueueInsert: ['fullset_engineer', 'fullset_critic'],
+          branchQueueInsert = ['fullset_engineer', 'fullset_critic']
+        } else {
+          run.state.tested_ideas = [...run.state.seed_ideas]
+          if (verdict === 'Good' && run.state.seed_ideas.length > 0) {
+            run.state.good_ideas = [run.state.seed_ideas[0]]
+            if (run.state.seed_ideas.length > 1) {
+              run.state.eliminated_ideas = run.state.seed_ideas.slice(1)
+            }
           }
         }
-        const top = (run.state.seed_ideas[0] as Record<string, unknown> | undefined) ?? {
-          idea_id: 'idea_seed_1',
-          title: '动态路由块稀疏注意力 (DR-BSA)',
-          novelty_score: 8.8,
-        }
-        run.state.tested_ideas = [...run.state.seed_ideas]
-        run.state.good_ideas = [top]
-        if (run.state.seed_ideas.length > 1) {
-          run.state.eliminated_ideas = run.state.seed_ideas.slice(1)
-        }
-        return {
-          verdict: 'Good',
-          text: '全量评测指标稳定超过基线 +8.2%，判决 Good。',
-          output: { verdict: 'Good', scope: 'fullset', score: 8.9, artifact_id: 'art_fullset_01' },
-          output_summary: { verdict: 'Good', text: '全量评审通过（8.9/10）' },
-        }
-      }
-      case 'fullset_engineer': {
-        run.state.best_artifact = {
-          artifact_id: 'art_refined_01',
-          primary_metric_value: 0.883,
-          scope: 'refined',
-        }
-        return {
-          text: '完成全量融合算子与显存分片精修（val_score 提升至 0.883）。',
-          output: { artifact_id: 'art_refined_01', primary_metric_value: 0.883 },
-          output_summary: { text: '全量精修完成（score=0.883）' },
-          containerActions: [
-            {
-              type: 'exec',
-              role_id: roleId,
-              cmd: 'python train.py --mode dr_bsa_refined --epochs 3',
-            },
-          ],
-        }
+        return { verdict, branchQueueInsert }
       }
       case 'spec_auditor': {
-        return {
-          verdict: 'Passed',
-          text: '规格审计通过：代码逻辑与方法定义 100% 匹配，无数据泄露。',
-          output: { passed: true, coverage: 1.0, mismatches: [] },
-          output_summary: { passed: true, text: '规格审计通过（覆盖率 100%）' },
-        }
+        return { verdict: rawVerdict || (parsed?.passed === false ? 'Failed' : 'Passed') }
       }
       case 'idea_evolver': {
         loops.evolve = (loops.evolve ?? 0) + 1
-        const evolved = {
-          idea_id: 'idea_evolved_1',
-          title: '自适应温度动态路由块稀疏注意力 (AT-DRBSA)',
-          novelty_score: 9.1,
-          source: 'evolved',
+        const evolved = Array.isArray(parsed?.ideas) ? parsed.ideas : []
+        if (evolved.length > 0) {
+          run.state.good_ideas = [...run.state.good_ideas, ...evolved]
         }
-        run.state.good_ideas = [...run.state.good_ideas, evolved]
-        return {
-          text: '依据 Stage 2 实测结果进化出自适应温度路由改进方案。',
-          output: { round_index: loops.evolve, ideas: [evolved] },
-          output_summary: { text: '进化产出高潜力方案（AT-DRBSA）' },
-        }
+        break
       }
       case 'idea_selector': {
-        const chosen = {
-          idea_id: 'idea_evolved_1',
-          title: '自适应温度动态路由块稀疏注意力 (AT-DRBSA)',
-          novelty_score: 9.1,
+        const selected =
+          parsed?.selected && typeof parsed.selected === 'object'
+            ? (parsed.selected as { idea_id?: string; title?: string; novelty_score?: number })
+            : ((run.state.good_ideas[0] ?? run.state.seed_ideas[0]) as
+                | { idea_id?: string; title?: string; novelty_score?: number }
+                | undefined)
+        if (selected) {
+          run.state.h_best = selected
         }
-        run.state.h_best = chosen
-        return {
-          verdict: 'Good',
-          text: `选出最优方案 h_best：${chosen.title}（novelty=9.1）。`,
-          output: { selected: [chosen], h_best: run.budget.h_best },
-          output_summary: { verdict: 'Good', text: `锁定最优方案 ${chosen.idea_id}` },
-        }
+        return { verdict: rawVerdict || 'Good' }
       }
       case 'ablation_planner': {
         loops.ablation = (loops.ablation ?? 0) + 1
-        return {
-          text: '设计 3 组关键模块消融（移除动态路由 / 固定温度 / 基线对比）。',
-          output: {
-            plan_id: 'abl_plan_1',
-            components: ['dynamic_router', 'adaptive_temperature', 'block_fusion'],
-          },
-          output_summary: { text: '规划 3 组对照消融实验' },
-        }
-      }
-      case 'ablation_coder': {
-        run.state.best_artifact = {
-          artifact_id: 'art_ablation_01',
-          primary_metric_value: 0.879,
-          scope: 'ablation',
-        }
-        return {
-          text: '消融实验全部跑完：完整方案 0.879 > 固定温度 0.858 > 无路由 0.831 > 基线 0.782。',
-          output: {
-            artifact_id: 'art_ablation_01',
-            metrics: { full: 0.879, fixed_temp: 0.858, no_router: 0.831, baseline: 0.782 },
-          },
-          output_summary: { text: '消融指标产出（完整方案 0.879）' },
-          containerActions: [
-            {
-              type: 'exec',
-              role_id: roleId,
-              cmd: 'python train.py --mode ablation_suite --epochs 3',
-            },
-          ],
-        }
+        break
       }
       case 'ablation_critic': {
-        if (script.ablation_verdict === 'Refine' && !(loops.ablation_refined ?? 0)) {
+        const verdict = rawVerdict || 'Good'
+        if (verdict === 'Refine' && !(loops.ablation_refined ?? 0)) {
           loops.ablation_refined = 1
-          return {
-            verdict: 'Refine',
-            text: '建议进一步补充块融合精修分支以增强边际增益论证。',
-            output: { verdict: 'Refine', score: 8.1 },
-            output_summary: { verdict: 'Refine', text: '触发 Refine + 严格比较分支' },
-            branchQueueInsert: ['fullset_engineer'],
-          }
+          branchQueueInsert = ['fullset_engineer']
         }
-        return {
-          verdict: 'Good',
-          text: '所有组件均呈现正向边际贡献，消融结论扎实。',
-          output: { verdict: 'Good', score: 9.0 },
-          output_summary: { verdict: 'Good', text: '消融评审通过（9.0/10）' },
-        }
+        return { verdict, branchQueueInsert }
       }
       case 'result_comparator': {
-        const cand = run.state.best_artifact?.primary_metric_value ?? 0.879
-        const base = 0.782
-        const delta = Number((cand - base).toFixed(3))
+        const base =
+          Number.isFinite(Number(parsed?.baseline_metric_value))
+            ? Number(parsed?.baseline_metric_value)
+            : (run.state.comparison?.baseline_metric_value ?? 0)
+        const cand =
+          Number.isFinite(Number(parsed?.candidate_metric_value))
+            ? Number(parsed?.candidate_metric_value)
+            : (run.state.best_artifact?.primary_metric_value ?? 0)
+        const delta = Number((cand - base).toFixed(4))
+        const strictlyBetter =
+          typeof parsed?.strictly_better === 'boolean' ? parsed.strictly_better : cand > base
         run.state.comparison = {
-          strictly_better: cand > base,
+          strictly_better: strictlyBetter,
           baseline_metric_value: base,
           candidate_metric_value: cand,
           delta,
         }
-        return {
-          verdict: 'StrictlyBetter',
-          text: `严格比较成立：最终模型 (${cand.toFixed(3)}) 相比基线 (${base.toFixed(3)}) 提升 Δ = +${delta.toFixed(3)}（p < 0.01）。`,
-          output: {
-            strictly_better: true,
-            baseline_metric_value: base,
-            candidate_metric_value: cand,
-            delta,
-          },
-          output_summary: { strictly_better: true, text: `严格优于基线（Δ=+${delta.toFixed(3)}）` },
-        }
-      }
-      case 'initial_drafter': {
-        const sections = buildDraftSections(run)
-        return {
-          text: '论文初稿撰写完成（含摘要、方法推导、主实验与消融表，共 6420 词）。',
-          output: { draft_id: 'draft_v1', word_count: 6420, revision_index: 0, sections },
-          output_summary: { text: '论文初稿完成（6,420 词）' },
-        }
+        return { verdict: rawVerdict || (strictlyBetter ? 'StrictlyBetter' : 'NotBetter') }
       }
       case 'peer_reviewer': {
         const round = (loops.peer_review ?? 0) + 1
         loops.peer_review = round
-        const scriptedScores = Array.isArray(script.peer_review_scores)
-          ? (script.peer_review_scores as number[])
-          : null
-        const score =
-          scriptedScores && scriptedScores[round - 1] !== undefined
-            ? Number(scriptedScores[round - 1])
-            : Math.max(run.budget.review_accept_threshold, 8.5)
+        const score = Number.isFinite(Number(parsed?.score)) ? Number(parsed?.score) : 8.0
         const needRebuttal =
-          score < run.budget.review_accept_threshold && round < run.budget.n_peer
-        const decision = needRebuttal ? 'WeakAccept' : 'Accept'
-        run.state.peer_reviews.push({
-          score,
-          decision,
-          weaknesses: ['建议补充长上下文外推与吞吐量对比说明'],
-        })
+          (rawVerdict === 'Rebuttal' || score < run.budget.review_accept_threshold) &&
+          round < run.budget.n_peer
+        const decision =
+          typeof parsed?.decision === 'string'
+            ? parsed.decision
+            : needRebuttal
+              ? 'WeakAccept'
+              : 'Accept'
+        const weaknesses = Array.isArray(parsed?.weaknesses)
+          ? parsed.weaknesses.map(String)
+          : []
+        run.state.peer_reviews.push({ score, decision, weaknesses })
         if (needRebuttal) {
-          return {
-            verdict: 'Rebuttal',
-            text: `第 ${round} 轮同行评审打分 ${score.toFixed(1)} < 阈值 ${run.budget.review_accept_threshold}，触发 Rebuttal 修订循环。`,
-            output: { score, decision, weaknesses: ['补充 64k 外推实验解释'] },
-            output_summary: { decision, text: `评审 ${score.toFixed(1)} 分（触发 Rebuttal）` },
-            branchQueueInsert: ['rebuttal_planner', 'rebuttal_coder', 'paper_enhancer', 'peer_reviewer'],
-          }
+          branchQueueInsert = [
+            'rebuttal_planner',
+            'rebuttal_coder',
+            'paper_enhancer',
+            'peer_reviewer',
+          ]
         }
-        return {
-          verdict: 'Accept',
-          text: `同行评审打分 ${score.toFixed(1)} ≥ 录用阈值 ${run.budget.review_accept_threshold}，触发早停直通终审。`,
-          output: {
-            score,
-            decision: 'Accept',
-            strengths: ['方法动机清晰', '消融实验充分', '工程可复现'],
-            weaknesses: ['可补充更长上下文外推测试'],
-          },
-          output_summary: { decision: 'Accept', text: `同行评审 ${score.toFixed(1)} 分（通过）` },
-        }
-      }
-      case 'rebuttal_planner': {
-        return {
-          text: '已拆解审稿人意见为 3 项 Rebuttal 修订动作。',
-          output: { items: ['补充复杂度推导', '细化消融表格显著性检验', '更新局限性讨论'] },
-          output_summary: { text: 'Rebuttal 修改计划已生成（3 项）' },
-        }
-      }
-      case 'rebuttal_coder': {
-        return {
-          text: '完成逐条 Rebuttal 回复并同步修订第 3/4 章内容。',
-          output: { responses_count: 3, revised_sections: ['methodology', 'experiments'] },
-          output_summary: { text: '已完成 3 条审稿意见回应与修订' },
-        }
-      }
-      case 'paper_enhancer': {
-        return {
-          text: '完成符号一致性校对与学术表达打磨，准备重送同行评审。',
-          output: { enhanced: true, clarity_gain: '+1.1' },
-          output_summary: { text: '手稿表达与符号打磨完成' },
-        }
+        return { verdict: rawVerdict || (needRebuttal ? 'Rebuttal' : 'Accept'), branchQueueInsert }
       }
       case 'meta_reviewer': {
         loops.meta_review = (loops.meta_review ?? 0) + 1
-        run.state.meta_reviews.push({
-          decision: 'Accept',
-          score: 8.8,
-          rationale: '实验增益明确、消融闭环扎实，推荐 Accept。',
-        })
-        return {
-          verdict: 'Accept',
-          text: '元评审终审判决 Accept（8.8/10），进入引用核验与方法-代码一致性审计。',
-          output: { decision: 'Accept', score: 8.8, review_index: loops.meta_review },
-          output_summary: { decision: 'Accept', text: '元评审判决 Accept（8.8/10）' },
-        }
+        const decision = typeof parsed?.decision === 'string' ? parsed.decision : rawVerdict || 'Accept'
+        const score = Number.isFinite(Number(parsed?.score)) ? Number(parsed?.score) : 8.5
+        const rationale = typeof parsed?.rationale === 'string' ? parsed.rationale : ''
+        run.state.meta_reviews.push({ decision, score, rationale })
+        return { verdict: rawVerdict || decision }
       }
       case 'ref_verifier': {
-        return {
-          verdict: 'Passed',
-          text: '核验全部参考文献 DOI/arXiv 编号，无幻觉引用。',
-          output: { passed: true, checked: 28, suspicious: [] },
-          output_summary: { passed: true, text: '引用核验通过（28/28 有效）' },
-        }
+        return { verdict: rawVerdict || (parsed?.passed === false ? 'Failed' : 'Passed') }
       }
       case 'method_code_auditor': {
-        const report = buildCoeReport(run)
+        const report = this.buildLiveCoeReport(run, parsed)
         run.state.integrity = { passed: report.integrity_passed, issues: report.issues }
         run.state.coe_audit = report
-        return {
-          verdict: 'Passed',
-          text: '论文公式、超参数表与实验代码完全一致，CoE 完整性审计通过。',
-          output: { passed: true, issues: [], coe_audit: report },
-          output_summary: { passed: true, text: 'CoE 方法-代码一致性审计通过' },
-        }
+        return { verdict: rawVerdict || (report.integrity_passed ? 'Passed' : 'Failed') }
       }
       default:
-        return {
-          text: `角色 ${roleId} 执行完成。`,
-          output: { ok: true },
-          output_summary: { text: `${roleId} 已完成` },
-        }
+        break
+    }
+
+    return { verdict: rawVerdict, branchQueueInsert }
+  }
+
+  private buildLiveCoeReport(
+    run: PipelineRecord,
+    parsed: Record<string, unknown> | null,
+  ): CoeAuditReport {
+    const draftStep = [...run.steps]
+      .reverse()
+      .find((s) => ['paper_enhancer', 'rebuttal_coder', 'initial_drafter'].includes(s.role_id))
+    const refStep = [...run.steps].reverse().find((s) => s.role_id === 'ref_verifier')
+    const draftOut = (draftStep?.output ?? {}) as Record<string, unknown>
+
+    const sectionsRaw =
+      draftOut.sections && typeof draftOut.sections === 'object'
+        ? (draftOut.sections as Record<string, unknown>)
+        : {}
+    const draftSections: Record<string, string> = {}
+    for (const [k, v] of Object.entries(sectionsRaw)) {
+      draftSections[k] = typeof v === 'string' ? v : JSON.stringify(v)
+    }
+    if (Object.keys(draftSections).length === 0 && typeof draftOut.llm_response === 'string') {
+      draftSections.draft = draftOut.llm_response
+    }
+
+    const draftTitle =
+      (typeof parsed?.draft_title === 'string' && parsed.draft_title) ||
+      (typeof draftOut.draft_title === 'string' && draftOut.draft_title) ||
+      run.state.h_best?.title ||
+      run.title
+
+    const wordCount = Object.values(draftSections).reduce((acc, text) => acc + text.length, 0)
+
+    const rawAblation =
+      parsed?.ablation_metrics && typeof parsed.ablation_metrics === 'object'
+        ? (parsed.ablation_metrics as Record<string, unknown>)
+        : {}
+    const ablationMetrics: Record<string, number> = {}
+    for (const [k, v] of Object.entries(rawAblation)) {
+      if (Number.isFinite(Number(v))) ablationMetrics[k] = Number(v)
+    }
+    if (Object.keys(ablationMetrics).length === 0 && run.state.comparison) {
+      if (run.state.comparison.baseline_metric_value !== undefined) {
+        ablationMetrics.baseline = run.state.comparison.baseline_metric_value
+      }
+      if (run.state.comparison.candidate_metric_value !== undefined) {
+        ablationMetrics.candidate = run.state.comparison.candidate_metric_value
+      }
+    }
+
+    const rawRefs = Array.isArray(refStep?.output?.citation_checks)
+      ? refStep.output.citation_checks
+      : Array.isArray(parsed?.citation_checks)
+        ? parsed.citation_checks
+        : []
+    const citationChecks: CoeCitationCheck[] = rawRefs
+      .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+      .map((r, i) => ({
+        ref_id: String(r.ref_id ?? `ref_${i + 1}`),
+        title: String(r.title ?? ''),
+        venue: String(r.venue ?? ''),
+        verified: r.verified !== false,
+        note: String(r.note ?? ''),
+      }))
+
+    const rawAlignments = Array.isArray(parsed?.method_code_alignments)
+      ? parsed.method_code_alignments
+      : []
+    const alignments: CoeMethodCodeAlignment[] = rawAlignments
+      .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+      .map((a, i) => ({
+        component: String(a.component ?? `Component ${i + 1}`),
+        paper_claim: String(a.paper_claim ?? ''),
+        code_symbol: String(a.code_symbol ?? ''),
+        aligned: a.aligned !== false,
+        note: String(a.note ?? ''),
+      }))
+
+    const issues = Array.isArray(parsed?.issues) ? parsed.issues.map(String) : []
+    const integrityPassed =
+      typeof parsed?.integrity_passed === 'boolean' ? parsed.integrity_passed : issues.length === 0
+
+    return {
+      generated_at: nowIso(),
+      draft_title: draftTitle,
+      draft_word_count: wordCount,
+      draft_sections: draftSections,
+      ablation_metrics: ablationMetrics,
+      citation_checks: citationChecks,
+      method_code_alignments: alignments,
+      integrity_passed: integrityPassed,
+      issues,
     }
   }
 
-  private async runStepWithLiveOrSim(
+  private async runLiveStep(
     run: PipelineRecord,
     roleId: string,
     stage: number,
   ): Promise<{
-    executionKind: 'live' | 'simulation'
     binding: AgentRoleBindingView
-    result: SimStepResult
+    verdict: string
+    summaryText: string
+    reply: string
+    output: Record<string, unknown>
+    outputSummary: Record<string, unknown>
+    branchQueueInsert?: string[]
     durationMs: number
   }> {
     const start = Date.now()
@@ -1079,23 +954,11 @@ export class PipelineEngine {
       run.overrides,
       run.prompt_overrides,
     )
-    const simResult = this.executeSimulatedRole(run, roleId)
-    const forceSim = Boolean(run.stub_script?.force_simulation)
 
-    if (!llmConfig || !llmConfig.api_key || !llmConfig.base_url || forceSim) {
-      this.pushLog(
-        run,
-        stage,
-        roleId,
-        'info',
-        `[演练模式] 未检测到可用 API Key，使用确定性科研引擎执行 ${binding.display_name}`,
+    if (!llmConfig || !llmConfig.base_url.trim() || !llmConfig.model.trim()) {
+      throw new Error(
+        `角色「${binding.display_name} (${roleId})」未绑定有效的 LLM 端点，请检查配置中心 Base URL 与 Model ID。`,
       )
-      return {
-        executionKind: 'simulation',
-        binding,
-        result: simResult,
-        durationMs: Math.max(45, Date.now() - start),
-      }
     }
 
     this.pushLog(
@@ -1106,96 +969,164 @@ export class PipelineEngine {
       `[真实模型] 调用 ${llmConfig.model} (${llmConfig.base_url}) · temp=${binding.temperature} · max_tokens=${binding.max_tokens}`,
     )
 
-    try {
-      let tokenBuf = ''
-      const flushTokenBuf = (force = false) => {
-        if (!tokenBuf) return
-        if (force || tokenBuf.includes('\n') || tokenBuf.length >= 120) {
-          this.pushLog(run, stage, roleId, 'stream', tokenBuf.trimEnd())
-          tokenBuf = ''
+    let tokenBuf = ''
+    const flushTokenBuf = (force = false) => {
+      if (!tokenBuf) return
+      if (force || tokenBuf.includes('\n') || tokenBuf.length >= 120) {
+        this.pushLog(run, stage, roleId, 'stream', tokenBuf.trimEnd())
+        tokenBuf = ''
+      }
+    }
+
+    const prevStepsSummary = run.steps
+      .slice(-4)
+      .map((s) => {
+        const execTail = Array.isArray(s.output?.container_exec_results)
+          ? ` | 容器执行: ${JSON.stringify(s.output.container_exec_results).slice(0, 600)}`
+          : ''
+        return `- [${s.role_display_name}] ${JSON.stringify(s.output_summary)}${execTail}`
+      })
+      .join('\n')
+
+    const researchCtx = this.hooks.getResearchSummary?.(run.project_id) ?? ''
+    const workspaceFiles =
+      run.linked_session_id && this.hooks.getWorkspaceFiles
+        ? this.hooks.getWorkspaceFiles(run.linked_session_id)
+        : []
+
+    const isCodingRole = CODING_ROLES.has(roleId)
+    const userPrompt =
+      `研究课题：${run.title}\n` +
+      `问题描述：${run.problem_statement || '自动科研与实验验证'}\n` +
+      `当前阶段：Stage ${stage} (${STAGE_LABELS[stage]})\n` +
+      `当前角色：${binding.display_name} (${roleId})\n` +
+      (researchCtx ? `宿主机调研区摘要：\n${researchCtx}\n` : '') +
+      (run.linked_session_id
+        ? `绑定实验容器工作区文件列表：${workspaceFiles.join(', ') || '（空）'}\n`
+        : '未绑定实验容器。\n') +
+      `最近上游产出与实测结果：\n${prevStepsSummary || '（初始步骤）'}\n\n` +
+      (isCodingRole && run.linked_session_id
+        ? '注意：你当前处于真实实验容器环境，如需修改代码并运行真实实验，请在结构化 JSON 中提供 patches 与 commands 字段，系统会真实落盘并在容器内同步执行命令。\n'
+        : '') +
+      `请给出严谨分析，并在末尾提供 \`\`\`json\n${roleJsonSchemaHint(roleId)}\n\`\`\` 结构化结果。`
+
+    const reply = await callLlmChat(
+      llmConfig,
+      [
+        { role: 'system', content: binding.system_prompt },
+        { role: 'user', content: userPrompt },
+      ],
+      {
+        temperature: binding.temperature,
+        maxTokens: binding.max_tokens,
+        onToken: (piece) => {
+          tokenBuf += piece
+          flushTokenBuf(false)
+        },
+      },
+    )
+    flushTokenBuf(true)
+
+    if (!reply.trim()) {
+      throw new Error(`LLM (${llmConfig.model}) 返回了空内容，无法继续推进。`)
+    }
+
+    const parsedJson = extractJsonObject(reply)
+    const execResults: ContainerActionExecResult[] = []
+
+    // Apply patches & run real Docker commands synchronously when session is linked
+    if (run.linked_session_id && this.hooks.onContainerAction && parsedJson) {
+      const patches = Array.isArray(parsedJson.patches) ? parsedJson.patches : []
+      for (const rawPatch of patches) {
+        if (!rawPatch || typeof rawPatch !== 'object') continue
+        const p = rawPatch as Record<string, unknown>
+        const relPath = typeof p.path === 'string' ? p.path.trim() : typeof p.rel_path === 'string' ? p.rel_path.trim() : ''
+        const content = typeof p.content === 'string' ? p.content : null
+        if (!relPath || content === null) continue
+        const res = await this.hooks.onContainerAction(run.linked_session_id, {
+          type: 'patch',
+          role_id: roleId,
+          rel_path: relPath,
+          content,
+          create_if_missing: p.create_if_missing !== false,
+        })
+        execResults.push(res)
+        if (!res.ok) {
+          throw new Error(`容器工作区写入补丁失败 (${relPath})：${res.error ?? '未知错误'}`)
         }
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'tool',
+          `[真实文件写入] ${relPath}${res.commit_sha ? ` (git ${res.commit_sha.slice(0, 8)})` : ''}`,
+        )
       }
 
-      const prevStepsSummary = run.steps
-        .slice(-3)
-        .map((s) => `- [${s.role_display_name}] ${JSON.stringify(s.output_summary)}`)
-        .join('\n')
-
-      const userPrompt =
-        `研究课题：${run.title}\n` +
-        `问题描述：${run.problem_statement || '自动科研与实验验证'}\n` +
-        `当前阶段：Stage ${stage} (${STAGE_LABELS[stage]})\n` +
-        `当前角色：${binding.display_name} (${roleId})\n` +
-        `最近上游产出：\n${prevStepsSummary || '（初始步骤）'}\n\n` +
-        `请给出本步骤的专业分析与产出；若合适，请附带 \`\`\`json ... \`\`\` 结构化结果（包含 summary、verdict 等字段）。`
-
-      const reply = await callLlmChat(
-        llmConfig,
-        [
-          { role: 'system', content: binding.system_prompt },
-          { role: 'user', content: userPrompt },
-        ],
-        {
-          temperature: binding.temperature,
-          maxTokens: binding.max_tokens,
-          onToken: (piece) => {
-            tokenBuf += piece
-            flushTokenBuf(false)
-          },
-        },
-      )
-      flushTokenBuf(true)
-
-      const parsedJson = extractJsonObject(reply)
-      const mergedOutput: Record<string, unknown> = {
-        ...simResult.output,
-        ...(parsedJson ?? {}),
-        llm_response: reply,
+      const commands = Array.isArray(parsedJson.commands)
+        ? parsedJson.commands.map((c) => String(c ?? '').trim()).filter(Boolean)
+        : []
+      for (const cmd of commands) {
+        this.pushLog(run, stage, roleId, 'tool', `[真实容器执行] $ ${cmd}`)
+        const res = await this.hooks.onContainerAction(run.linked_session_id, {
+          type: 'exec',
+          role_id: roleId,
+          cmd,
+        })
+        execResults.push(res)
+        if (!res.ok || (res.exit_code !== null && res.exit_code !== 0)) {
+          const tailSnippet = (res.tail || res.error || '').trim().slice(-600)
+          throw new Error(
+            `容器命令执行失败（cmd="${cmd}", exit=${res.exit_code ?? 'n/a'}, status=${res.status ?? 'failed'}）${
+              tailSnippet ? `:\n${tailSnippet}` : ''
+            }`,
+          )
+        }
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'tool',
+          `[容器执行完成] $ ${cmd} (exit=${res.exit_code ?? 0}, task=${res.task_id ?? 'n/a'})`,
+        )
       }
-      const summaryText =
-        typeof parsedJson?.summary === 'string' && parsedJson.summary.trim()
-          ? parsedJson.summary.trim()
-          : reply.replace(/\s+/g, ' ').slice(0, 140) || String(simResult.output_summary.text ?? '')
-      const verdict =
-        typeof parsedJson?.verdict === 'string' && parsedJson.verdict.trim()
-          ? parsedJson.verdict.trim()
-          : simResult.verdict
+    }
 
-      // Refresh CoE report after live method_code_auditor if needed
-      if (roleId === 'method_code_auditor' && run.state.coe_audit) {
-        mergedOutput.coe_audit = run.state.coe_audit
-      }
+    const { verdict, branchQueueInsert } = this.applyLiveOutputToState(
+      run,
+      roleId,
+      parsedJson,
+      execResults,
+    )
 
-      return {
-        executionKind: 'live',
-        binding,
-        result: {
-          ...simResult,
-          verdict,
-          text: summaryText,
-          output: mergedOutput,
-          output_summary: {
-            ...simResult.output_summary,
-            text: summaryText,
-            ...(verdict ? { verdict } : {}),
-          },
-        },
-        durationMs: Math.max(10, Date.now() - start),
-      }
-    } catch (err) {
-      this.pushLog(
-        run,
-        stage,
-        roleId,
-        'warn',
-        `真实端点调用失败，已自动回退演练模式：${(err as Error).message}`,
-      )
-      return {
-        executionKind: 'simulation',
-        binding,
-        result: simResult,
-        durationMs: Math.max(10, Date.now() - start),
-      }
+    const summaryText =
+      typeof parsedJson?.summary === 'string' && parsedJson.summary.trim()
+        ? parsedJson.summary.trim()
+        : reply.replace(/\s+/g, ' ').slice(0, 160)
+
+    const output: Record<string, unknown> = {
+      ...(parsedJson ?? {}),
+      llm_response: reply,
+      ...(execResults.length > 0 ? { container_exec_results: execResults } : {}),
+    }
+
+    if (roleId === 'method_code_auditor' && run.state.coe_audit) {
+      output.coe_audit = run.state.coe_audit
+    }
+
+    return {
+      binding,
+      verdict,
+      summaryText,
+      reply,
+      output,
+      outputSummary: {
+        text: summaryText,
+        ...(verdict ? { verdict } : {}),
+        ...(execResults.length > 0 ? { exec_count: execResults.length } : {}),
+      },
+      branchQueueInsert,
+      durationMs: Math.max(10, Date.now() - start),
     }
   }
 
@@ -1208,10 +1139,14 @@ export class PipelineEngine {
     }
 
     run.isExecuting = true
+    let currentStage = run.current_stage
+    let currentRole = ''
     try {
       const roleId = run.pendingQueue.shift()!
+      currentRole = roleId
       const roleMeta = ROLE_MAP.get(roleId)
       const stage = roleMeta?.stage ?? run.current_stage
+      currentStage = stage
       const prevStage = run.steps.length === 0 ? 0 : run.steps[run.steps.length - 1].stage
 
       if (stage !== prevStage) {
@@ -1228,6 +1163,11 @@ export class PipelineEngine {
 
       run.current_role = roleId
       run.state.current_role = roleId
+      run.failed_role_id = null
+      run.state.failed_role_id = null
+      run.error_message = null
+      run.state.error_message = null
+
       this.pushLog(
         run,
         stage,
@@ -1236,39 +1176,10 @@ export class PipelineEngine {
         `启动子 Agent：${roleMeta?.display_name ?? roleId} (${roleId})`,
       )
 
-      const { executionKind, binding, result, durationMs } = await this.runStepWithLiveOrSim(
-        run,
-        roleId,
-        stage,
-      )
+      const stepRes = await this.runLiveStep(run, roleId, stage)
 
-      if (result.branchQueueInsert && result.branchQueueInsert.length > 0) {
-        run.pendingQueue = [...result.branchQueueInsert, ...run.pendingQueue]
-      }
-
-      if (run.linked_session_id && result.containerActions && this.hooks.onContainerAction) {
-        for (const action of result.containerActions) {
-          try {
-            this.hooks.onContainerAction(run.linked_session_id, action)
-            this.pushLog(
-              run,
-              stage,
-              roleId,
-              'tool',
-              action.type === 'patch'
-                ? `[容器文件更新] ${action.rel_path}`
-                : `[容器命令执行] ${action.cmd}`,
-            )
-          } catch (err) {
-            this.pushLog(
-              run,
-              stage,
-              roleId,
-              'warn',
-              `容器联动操作跳过：${(err as Error).message}`,
-            )
-          }
-        }
+      if (stepRes.branchQueueInsert && stepRes.branchQueueInsert.length > 0) {
+        run.pendingQueue = [...stepRes.branchQueueInsert, ...run.pendingQueue]
       }
 
       const stepId = newId('step')
@@ -1280,25 +1191,25 @@ export class PipelineEngine {
         stage,
         role_id: roleId,
         role_display_name: roleMeta?.display_name ?? roleId,
-        llm_profile_name: binding.llm_profile_name ?? '',
-        model: binding.model || 'simulation',
-        model_source: binding.source,
-        execution_kind: executionKind,
-        verdict: result.verdict ?? '',
+        llm_profile_name: stepRes.binding.llm_profile_name ?? '',
+        model: stepRes.binding.model,
+        model_source: stepRes.binding.source,
+        execution_kind: 'live',
+        verdict: stepRes.verdict,
         output_type: outputType,
-        output_summary: result.output_summary,
-        output: result.output,
-        duration_ms: Number(durationMs.toFixed(1)),
+        output_summary: stepRes.outputSummary,
+        output: stepRes.output,
+        duration_ms: Number(stepRes.durationMs.toFixed(1)),
         created_at: now,
         updated_at: now,
         conversation: [
           {
             id: newId('msg'),
             role: 'assistant',
-            content: result.text,
+            content: stepRes.reply,
             created_at: now,
-            model: binding.model || 'simulation',
-            execution_kind: executionKind,
+            model: stepRes.binding.model,
+            execution_kind: 'live',
           },
         ],
       }
@@ -1311,8 +1222,8 @@ export class PipelineEngine {
         run,
         stage,
         roleId,
-        result.verdict ? 'verdict' : 'info',
-        `${stepArtifact.role_display_name} 完成${result.verdict ? ` [判决: ${result.verdict}]` : ''} · ${result.text}`,
+        stepRes.verdict ? 'verdict' : 'info',
+        `${stepArtifact.role_display_name} 完成${stepRes.verdict ? ` [判决: ${stepRes.verdict}]` : ''} · ${stepRes.summaryText}`,
       )
 
       this.pushEvent(run, 'agent_completed', {
@@ -1323,12 +1234,12 @@ export class PipelineEngine {
         llm_profile_name: stepArtifact.llm_profile_name,
         model: stepArtifact.model,
         model_source: stepArtifact.model_source,
-        execution_kind: executionKind,
+        execution_kind: 'live',
         verdict: stepArtifact.verdict,
         duration_ms: stepArtifact.duration_ms,
         output_type: outputType,
-        output_summary: result.output_summary,
-        output: result.output,
+        output_summary: stepRes.outputSummary,
+        output: stepRes.output,
       })
 
       if (run.pendingQueue.length === 0) {
@@ -1377,6 +1288,12 @@ export class PipelineEngine {
 
       this.hooks.onDirty?.()
       return true
+    } catch (err) {
+      const msg = (err as Error).message || '步骤执行异常'
+      if (currentRole) {
+        this.pauseOnFailure(run, currentStage, currentRole, msg)
+      }
+      return false
     } finally {
       run.isExecuting = false
     }
@@ -1389,6 +1306,8 @@ export class PipelineEngine {
     run.awaiting_step_id = null
     run.current_role = null
     run.state.current_role = null
+    run.failed_role_id = null
+    run.state.failed_role_id = null
     run.state.finished_reason = reason
     if (status === 'failed') {
       run.error_message = reason
@@ -1424,7 +1343,7 @@ export class PipelineEngine {
 
   control(
     runId: string,
-    action: 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel',
+    action: 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel' | 'retry',
   ): PipelineRecord {
     const run = this.runs.get(runId)
     if (!run) {
@@ -1444,10 +1363,42 @@ export class PipelineEngine {
       })
     }
 
+    if (action === 'retry') {
+      if (run.status === 'running') {
+        throw Object.assign(new Error('流水线正在运行中，无需重试'), { status: 409 })
+      }
+      const targetRole = run.failed_role_id || run.pendingQueue[0] || null
+      if (targetRole && run.pendingQueue[0] !== targetRole) {
+        run.pendingQueue.unshift(targetRole)
+      }
+      run.error_message = null
+      run.state.error_message = null
+      run.failed_role_id = null
+      run.state.failed_role_id = null
+      run.awaiting_step_id = null
+      run.status = 'running'
+      run.state.status = 'running'
+      this.pushLog(
+        run,
+        run.current_stage,
+        targetRole,
+        'info',
+        `手动重试当前步骤：${targetRole ?? '队列首步'}`,
+      )
+      this.pushEvent(run, 'step_retried', { role_id: targetRole })
+      this.scheduleLoop(run)
+      this.hooks.onDirty?.()
+      return run
+    }
+
     if (action === 'start') {
       if (run.status === 'running') {
         throw Object.assign(new Error('流水线正在运行中'), { status: 409 })
       }
+      run.error_message = null
+      run.state.error_message = null
+      run.failed_role_id = null
+      run.state.failed_role_id = null
       run.status = 'running'
       run.state.status = 'running'
       run.awaiting_step_id = null
@@ -1482,6 +1433,10 @@ export class PipelineEngine {
       }
       const approvedStepId = run.awaiting_step_id
       run.awaiting_step_id = null
+      run.error_message = null
+      run.state.error_message = null
+      run.failed_role_id = null
+      run.state.failed_role_id = null
       run.status = 'running'
       run.state.status = 'running'
       this.pushEvent(run, 'step_approved', {
@@ -1499,6 +1454,10 @@ export class PipelineEngine {
       run.step_mode = false
       run.state.step_mode = false
       run.awaiting_step_id = null
+      run.error_message = null
+      run.state.error_message = null
+      run.failed_role_id = null
+      run.state.failed_role_id = null
       run.status = 'running'
       run.state.status = 'running'
       this.pushLog(run, run.current_stage, run.current_role, 'info', '恢复流水线推进')
@@ -1512,6 +1471,10 @@ export class PipelineEngine {
       run.step_mode = true
       run.state.step_mode = true
       run.awaiting_step_id = null
+      run.error_message = null
+      run.state.error_message = null
+      run.failed_role_id = null
+      run.state.failed_role_id = null
       if (run.status === 'pending') {
         this.pushEvent(run, 'pipeline_started', {
           execution_mode: run.execution_mode,
@@ -1582,6 +1545,18 @@ export class PipelineEngine {
       throw Object.assign(new Error('对话内容不能为空'), { status: 422 })
     }
 
+    const { binding, llmConfig } = this.hooks.resolveRoleExecution(
+      step.role_id,
+      run.overrides,
+      run.prompt_overrides,
+    )
+    if (!llmConfig || !llmConfig.base_url.trim() || !llmConfig.model.trim()) {
+      throw Object.assign(
+        new Error(`角色「${step.role_display_name}」未配置有效的 LLM Base URL 与 Model ID`),
+        { status: 422 },
+      )
+    }
+
     const userMsg: AgentChatMessage = {
       id: newId('msg'),
       role: 'user',
@@ -1597,68 +1572,37 @@ export class PipelineEngine {
       `[用户追问 · ${step.role_display_name}] ${cleanMsg.slice(0, 160)}`,
     )
 
-    const { binding, llmConfig } = this.hooks.resolveRoleExecution(
-      step.role_id,
-      run.overrides,
-      run.prompt_overrides,
+    let tokenBuf = ''
+    const historyMessages = step.conversation.slice(-10).map((m) => ({
+      role: m.role,
+      content: m.content,
+    }))
+    const systemContent =
+      `${binding.system_prompt}\n\n` +
+      `当前任务「${run.title}」的本步已有结构化产出如下：\n${JSON.stringify(step.output, null, 2).slice(0, 3500)}\n` +
+      (reviseOutput
+        ? '用户要求根据本次讨论同时修订本步产出，请在回答末尾附带更新后的 ```json { "summary": "...", ... } ```。'
+        : '请结合已有实验与推理成果直接、严谨地回应用户追问。')
+
+    const replyText = await callLlmChat(
+      llmConfig,
+      [{ role: 'system', content: systemContent }, ...historyMessages],
+      {
+        temperature: binding.temperature,
+        maxTokens: binding.max_tokens,
+        onToken: (piece) => {
+          tokenBuf += piece
+          if (tokenBuf.includes('\n') || tokenBuf.length >= 120) {
+            this.pushLog(run, step.stage, step.role_id, 'stream', tokenBuf.trimEnd())
+            tokenBuf = ''
+          }
+        },
+      },
     )
-
-    let replyText = ''
-    let executionKind: 'live' | 'simulation' = 'simulation'
-    let parsedJson: Record<string, unknown> | null = null
-
-    if (llmConfig && llmConfig.api_key && llmConfig.base_url && !run.stub_script?.force_simulation) {
-      try {
-        let tokenBuf = ''
-        const historyMessages = step.conversation.slice(-10).map((m) => ({
-          role: m.role,
-          content: m.content,
-        }))
-        const systemContent =
-          `${binding.system_prompt}\n\n` +
-          `当前任务「${run.title}」的本步已有结构化产出如下：\n${JSON.stringify(step.output, null, 2).slice(0, 3000)}\n` +
-          (reviseOutput
-            ? '用户要求根据本次讨论同时修订本步产出，请在回答末尾附带更新后的 ```json { "summary": "...", ... } ```。'
-            : '请结合已有实验与推理成果直接、严谨地回应用户追问。')
-
-        replyText = await callLlmChat(
-          llmConfig,
-          [{ role: 'system', content: systemContent }, ...historyMessages],
-          {
-            temperature: binding.temperature,
-            maxTokens: binding.max_tokens,
-            onToken: (piece) => {
-              tokenBuf += piece
-              if (tokenBuf.includes('\n') || tokenBuf.length >= 120) {
-                this.pushLog(run, step.stage, step.role_id, 'stream', tokenBuf.trimEnd())
-                tokenBuf = ''
-              }
-            },
-          },
-        )
-        if (tokenBuf) {
-          this.pushLog(run, step.stage, step.role_id, 'stream', tokenBuf.trimEnd())
-        }
-        executionKind = 'live'
-        parsedJson = extractJsonObject(replyText)
-      } catch (err) {
-        this.pushLog(
-          run,
-          step.stage,
-          step.role_id,
-          'warn',
-          `对话调用真实端点失败，已回退本地分析回应：${(err as Error).message}`,
-        )
-      }
+    if (tokenBuf) {
+      this.pushLog(run, step.stage, step.role_id, 'stream', tokenBuf.trimEnd())
     }
-
-    if (!replyText) {
-      const currentSummary = String(step.output_summary.text ?? '')
-      replyText =
-        `基于「${step.role_display_name}」在 Stage ${step.stage} 的当前成果（${currentSummary}），针对您的要求「${cleanMsg}」说明如下：\n` +
-        `1. 核心依据：本步产出严格对齐前置研究局限与实验指标约束，当前关键字段包括 ${Object.keys(step.output).slice(0, 5).join('、')}。\n` +
-        `2. 针对性补充：已将您的关注点纳入当前方法上下文；${reviseOutput ? '已同步修订本步产出摘要与备注字段，供下游 Agent 继承。' : '如确认无误，可直接点击「确认成果，放行下一 Agent」。'}`
-    }
+    const parsedJson = extractJsonObject(replyText)
 
     if (reviseOutput) {
       step.output = {
@@ -1679,10 +1623,7 @@ export class PipelineEngine {
       step.updated_at = nowIso()
 
       if (step.role_id === 'method_code_auditor' && run.state.coe_audit) {
-        run.state.coe_audit = {
-          ...run.state.coe_audit,
-          generated_at: nowIso(),
-        }
+        run.state.coe_audit = this.buildLiveCoeReport(run, step.output)
       }
       this.pushEvent(run, 'step_revised', {
         step_id: step.step_id,
@@ -1696,8 +1637,8 @@ export class PipelineEngine {
       role: 'assistant',
       content: replyText,
       created_at: nowIso(),
-      model: binding.model || 'simulation',
-      execution_kind: executionKind,
+      model: binding.model,
+      execution_kind: 'live',
       revised: reviseOutput,
     }
     step.conversation.push(assistantMsg)

@@ -107,12 +107,39 @@ export function AppHeader({
         </button>
 
         <span
-          className="flex items-center gap-1.5 rounded border border-line bg-surface px-2 py-1 font-mono text-ink-700 tabular-nums"
-          title="活跃 GPU 占卡数 / 总 GPU 数"
+          className={cx(
+            'flex items-center gap-1.5 rounded border px-2 py-1 font-mono tabular-nums',
+            health && (!health.docker_available || !health.nvidia_available)
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+              : 'border-line bg-surface text-ink-700',
+          )}
+          title={
+            health
+              ? `Docker: ${health.docker_available ? `v${health.docker_version}` : `不可用 (${health.docker_error ?? '未知'})`} | NVIDIA: ${health.nvidia_available ? `${gpuTotal} 卡就绪` : '未检测到驱动'} | 活跃/占用 GPU ${gpuBusy}/${gpuTotal}`
+              : '活跃/占用 GPU 数 / 总 GPU 数'
+          }
         >
-          <Cpu className="h-3 w-3 text-sky-400" />
-          GPU {gpuBusy}/{gpuTotal}
+          <Cpu
+            className={cx(
+              'h-3 w-3',
+              health && (!health.docker_available || !health.nvidia_available)
+                ? 'text-amber-400'
+                : 'text-sky-400',
+            )}
+          />
+          {health && !health.nvidia_available && gpuTotal === 0
+            ? 'GPU 不可用'
+            : `GPU ${gpuBusy}/${gpuTotal}`}
         </span>
+
+        {health && !health.docker_available && (
+          <span
+            className="hidden rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 font-mono text-[10px] text-rose-300 md:inline"
+            title={health.docker_error ?? 'Docker Engine 不可用'}
+          >
+            Docker 离线
+          </span>
+        )}
 
         {clientIp && (
           <span

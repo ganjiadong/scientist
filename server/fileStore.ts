@@ -1,4 +1,6 @@
-import crypto from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 import type {
   ApplyPatchResult,
   FindEntry,
@@ -17,11 +19,14 @@ export class WorkspaceFileError extends Error {
   }
 }
 
-interface Snapshot {
-  sha: string
-  files: Map<string, string>
-  createdAt: string
+export interface SerializedWorkspace {
+  rootLabel?: string
+  rootDir?: string
+  files?: Record<string, string>
+  headSha?: string | null
 }
+
+const IGNORED_DIRS = new Set(['.git', '.logs', '__pycache__', 'node_modules', '.pytest_cache'])
 
 function normalizeRelPath(raw: string): string {
   const cleaned = raw.replace(/\\/g, '/').trim()
@@ -37,6 +42,9 @@ function normalizeRelPath(raw: string): string {
     if (!segment || segment === '.') continue
     if (segment === '..') {
       throw new WorkspaceFileError(403, `路径穿越被拦截：${raw}`)
+    }
+    if (segment === '.git' || segment === '.logs') {
+      throw new WorkspaceFileError(403, `受保护的内部目录禁止直接访问：${raw}`)
     }
     parts.push(segment)
   }
@@ -90,90 +98,191 @@ function buildUnifiedDiff(relPath: string, before: string, after: string): strin
   return [...header, ...body].join('\n')
 }
 
-export interface SerializedWorkspace {
-  rootLabel: string
-  files: Record<string, string>
-  snapshots: Array<{ sha: string; files: Record<string, string>; createdAt: string }>
-  headSha: string | null
-}
-
-export class VirtualFileWorkspace {
+export class DiskFileWorkspace {
+  readonly rootDir: string
   readonly rootLabel: string
-  private files = new Map<string, string>()
-  private snapshots = new Map<string, Snapshot>()
-  private headSha: string | null = null
+  private realRootDir: string
+  private gitAvailable = true
 
-  constructor(rootLabel: string, initialFiles: Record<string, string> = {}, skipInitSnapshot = false) {
-    this.rootLabel = rootLabel
-    for (const [key, content] of Object.entries(initialFiles)) {
-      const normalized = normalizeRelPath(key)
-      if (normalized !== '.') {
-        this.files.set(normalized, content)
+  constructor(rootDir: string, initialFiles: Record<string, string> = {}) {
+    this.rootDir = path.resolve(rootDir)
+    this.rootLabel = this.rootDir
+    fs.mkdirSync(this.rootDir, { recursive: true })
+    this.realRootDir = fs.realpathSync(this.rootDir)
+
+    const hasExistingUserFiles = this.listRawFiles().length > 0
+    if (!hasExistingUserFiles) {
+      for (const [key, content] of Object.entries(initialFiles)) {
+        const normalized = normalizeRelPath(key)
+        if (normalized === '.') continue
+        const abs = this.resolveSafePath(normalized, true)
+        fs.mkdirSync(path.dirname(abs), { recursive: true })
+        fs.writeFileSync(abs, content, 'utf-8')
       }
     }
-    if (!skipInitSnapshot) {
-      this.commitSnapshot('init')
-    }
+    this.ensureGitRepo()
   }
 
-  static fromSerialized(data: SerializedWorkspace): VirtualFileWorkspace {
-    const ws = new VirtualFileWorkspace(data.rootLabel, data.files ?? {}, true)
-    ws.snapshots.clear()
-    for (const snap of data.snapshots ?? []) {
-      ws.snapshots.set(snap.sha, {
-        sha: snap.sha,
-        files: new Map(Object.entries(snap.files ?? {})),
-        createdAt: snap.createdAt,
-      })
-    }
-    ws.headSha = data.headSha ?? null
-    if (ws.snapshots.size === 0) {
-      ws.commitSnapshot('restored')
-    }
-    return ws
+  static fromDirOrLegacy(
+    rootDir: string,
+    legacy?: SerializedWorkspace,
+  ): DiskFileWorkspace {
+    return new DiskFileWorkspace(rootDir, legacy?.files ?? {})
   }
 
   serialize(): SerializedWorkspace {
-    const snaps = Array.from(this.snapshots.values())
-      .slice(-25)
-      .map((s) => ({
-        sha: s.sha,
-        files: Object.fromEntries(s.files.entries()),
-        createdAt: s.createdAt,
-      }))
     return {
-      rootLabel: this.rootLabel,
-      files: Object.fromEntries(this.files.entries()),
-      snapshots: snaps,
-      headSha: this.headSha,
+      rootDir: this.rootDir,
+      rootLabel: this.rootDir,
+      headSha: this.getHeadSha(),
     }
   }
 
-  private commitSnapshot(seed: string): string {
-    const hash = crypto
-      .createHash('sha1')
-      .update(`${seed}:${Date.now()}:${Math.random()}`)
-      .digest('hex')
-    const clone = new Map<string, string>(this.files)
-    this.snapshots.set(hash, { sha: hash, files: clone, createdAt: new Date().toISOString() })
-    if (this.snapshots.size > 40) {
-      const oldest = this.snapshots.keys().next().value
-      if (oldest) this.snapshots.delete(oldest)
+  private runGit(args: string[]): string {
+    return execFileSync('git', args, {
+      cwd: this.rootDir,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim()
+  }
+
+  private ensureGitRepo(): void {
+    try {
+      const gitDir = path.join(this.rootDir, '.git')
+      if (!fs.existsSync(gitDir)) {
+        this.runGit(['init'])
+        this.runGit(['config', 'user.name', 'ScientistTwo'])
+        this.runGit(['config', 'user.email', 'scientist@local'])
+        const gitignorePath = path.join(this.rootDir, '.gitignore')
+        if (!fs.existsSync(gitignorePath)) {
+          fs.writeFileSync(
+            gitignorePath,
+            '.logs/\n__pycache__/\n*.pyc\n*.tmp\n',
+            'utf-8',
+          )
+        }
+        this.runGit(['add', '-A'])
+        const status = this.runGit(['status', '--porcelain'])
+        if (status) {
+          this.runGit(['commit', '-m', 'init workspace'])
+        }
+      }
+    } catch {
+      this.gitAvailable = false
     }
-    this.headSha = hash
-    return hash
+  }
+
+  getHeadSha(): string | null {
+    if (!this.gitAvailable) return null
+    try {
+      const sha = this.runGit(['rev-parse', 'HEAD'])
+      return sha || null
+    } catch {
+      return null
+    }
+  }
+
+  private commitSnapshot(message: string): { sha: string | null; skippedReason: string | null } {
+    if (!this.gitAvailable) {
+      return { sha: null, skippedReason: '宿主机未安装 git 或仓库不可用' }
+    }
+    try {
+      this.ensureGitRepo()
+      this.runGit(['add', '-A'])
+      const status = this.runGit(['status', '--porcelain'])
+      if (!status) {
+        return { sha: this.getHeadSha(), skippedReason: null }
+      }
+      this.runGit(['commit', '-m', message])
+      return { sha: this.getHeadSha(), skippedReason: null }
+    } catch (err) {
+      return {
+        sha: this.getHeadSha(),
+        skippedReason: `git 快照失败: ${(err as Error).message}`,
+      }
+    }
+  }
+
+  private resolveSafePath(relPath: string, allowMissing = false): string {
+    const normalized = normalizeRelPath(relPath)
+    if (normalized === '.') return this.realRootDir
+    const candidate = path.resolve(this.realRootDir, normalized)
+    if (candidate !== this.realRootDir && !candidate.startsWith(`${this.realRootDir}${path.sep}`)) {
+      throw new WorkspaceFileError(403, `路径越界：${relPath}`)
+    }
+
+    // Check existing nearest ancestor via realpathSync to prevent symlink escape
+    let probe = candidate
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe)
+      if (parent === probe) break
+      probe = parent
+    }
+    if (fs.existsSync(probe)) {
+      const realProbe = fs.realpathSync(probe)
+      if (
+        realProbe !== this.realRootDir &&
+        !realProbe.startsWith(`${this.realRootDir}${path.sep}`)
+      ) {
+        throw new WorkspaceFileError(403, `软链逃逸被拦截：${relPath}`)
+      }
+    }
+
+    if (!allowMissing && !fs.existsSync(candidate)) {
+      throw new WorkspaceFileError(404, `文件不存在：${relPath}`)
+    }
+    return candidate
   }
 
   listRawFiles(): string[] {
-    return Array.from(this.files.keys()).sort()
+    const out: string[] = []
+    const walk = (absDir: string, relPrefix: string) => {
+      let entries: fs.Dirent[]
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (IGNORED_DIRS.has(entry.name)) continue
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+        const abs = path.join(absDir, entry.name)
+        if (entry.isSymbolicLink()) {
+          try {
+            const realTarget = fs.realpathSync(abs)
+            if (
+              realTarget !== this.realRootDir &&
+              !realTarget.startsWith(`${this.realRootDir}${path.sep}`)
+            ) {
+              continue
+            }
+          } catch {
+            continue
+          }
+        }
+        if (entry.isDirectory()) {
+          walk(abs, rel)
+        } else if (entry.isFile()) {
+          out.push(rel)
+        }
+      }
+    }
+    walk(this.realRootDir, '')
+    return out.sort()
   }
 
   viewFile(relPath: string, startLine = 1, endLine = 2000): ViewFileResult {
     const normalized = normalizeRelPath(relPath)
-    if (normalized === '.' || !this.files.has(normalized)) {
-      throw new WorkspaceFileError(404, `文件不存在：${relPath}`)
+    if (normalized === '.') {
+      throw new WorkspaceFileError(400, '请指定具体文件路径')
     }
-    const raw = this.files.get(normalized) ?? ''
+    const abs = this.resolveSafePath(normalized, false)
+    const stat = fs.statSync(abs)
+    if (stat.isDirectory()) {
+      throw new WorkspaceFileError(400, `目标是一个目录而非文件：${normalized}`)
+    }
+    const raw = fs.readFileSync(abs, 'utf-8')
     const allLines = raw.split('\n')
     const totalLines = allLines.length
     const start = Math.max(1, Math.floor(startLine))
@@ -190,7 +299,7 @@ export class VirtualFileWorkspace {
       end_line: end,
       total_lines: totalLines,
       truncated: end < totalLines,
-      size_bytes: Buffer.byteLength(raw, 'utf-8'),
+      size_bytes: stat.size,
       content: formatted,
     }
   }
@@ -206,13 +315,16 @@ export class VirtualFileWorkspace {
       throw new WorkspaceFileError(400, '文件路径不能为空')
     }
 
-    const exists = this.files.has(normalized)
+    const abs = this.resolveSafePath(normalized, true)
+    const exists = fs.existsSync(abs)
+
     if (!exists) {
       if (!createIfMissing) {
         throw new WorkspaceFileError(404, `文件不存在且 create_if_missing=false：${normalized}`)
       }
-      this.files.set(normalized, replaceBlock)
-      const sha = this.commitSnapshot(`create:${normalized}`)
+      fs.mkdirSync(path.dirname(abs), { recursive: true })
+      fs.writeFileSync(abs, replaceBlock, 'utf-8')
+      const snap = this.commitSnapshot(`create ${normalized}`)
       const afterLines = replaceBlock === '' ? 0 : replaceBlock.split('\n').length
       return {
         path: normalized,
@@ -220,12 +332,12 @@ export class VirtualFileWorkspace {
         diff: buildUnifiedDiff(normalized, '', replaceBlock),
         lines_before: 0,
         lines_after: afterLines,
-        commit_sha: sha,
-        snapshot_skipped_reason: null,
+        commit_sha: snap.sha,
+        snapshot_skipped_reason: snap.skippedReason,
       }
     }
 
-    const before = this.files.get(normalized) ?? ''
+    const before = fs.readFileSync(abs, 'utf-8')
     let after: string
     if (searchBlock === '') {
       after = replaceBlock
@@ -240,45 +352,86 @@ export class VirtualFileWorkspace {
       after = before.slice(0, idx) + replaceBlock + before.slice(idx + searchBlock.length)
     }
 
-    this.files.set(normalized, after)
-    const sha = this.commitSnapshot(`patch:${normalized}`)
+    fs.writeFileSync(abs, after, 'utf-8')
+    const snap = this.commitSnapshot(`patch ${normalized}`)
     return {
       path: normalized,
       created: false,
       diff: buildUnifiedDiff(normalized, before, after),
       lines_before: before === '' ? 0 : before.split('\n').length,
       lines_after: after === '' ? 0 : after.split('\n').length,
-      commit_sha: sha,
-      snapshot_skipped_reason: null,
+      commit_sha: snap.sha,
+      snapshot_skipped_reason: snap.skippedReason,
     }
   }
 
   findFiles(globPattern = '*', relDir = '.', maxResults = 400): FindResult {
     const baseDir = normalizeRelPath(relDir)
+    const startAbs = this.resolveSafePath(baseDir, false)
+    if (!fs.statSync(startAbs).isDirectory()) {
+      throw new WorkspaceFileError(400, `目标不是目录：${baseDir}`)
+    }
+
     const matcher = globToRegExp(globPattern)
     const dirSet = new Set<string>()
     const entries: FindEntry[] = []
 
-    for (const [filePath, content] of this.files.entries()) {
-      if (baseDir !== '.' && !filePath.startsWith(`${baseDir}/`)) {
-        continue
+    const walk = (absDir: string, relFromRoot: string) => {
+      let children: fs.Dirent[]
+      try {
+        children = fs.readdirSync(absDir, { withFileTypes: true })
+      } catch {
+        return
       }
-      const relative = baseDir === '.' ? filePath : filePath.slice(baseDir.length + 1)
-      const segments = relative.split('/')
-      let acc = baseDir === '.' ? '' : baseDir
-      for (let i = 0; i < segments.length - 1; i += 1) {
-        acc = acc ? `${acc}/${segments[i]}` : segments[i]
-        dirSet.add(acc)
-      }
-      const baseName = segments[segments.length - 1]
-      if (matcher.test(relative) || matcher.test(baseName) || globPattern.trim() === '*') {
-        entries.push({
-          path: filePath,
-          size_bytes: Buffer.byteLength(content, 'utf-8'),
-          is_dir: false,
-        })
+      for (const entry of children) {
+        if (IGNORED_DIRS.has(entry.name)) continue
+        const abs = path.join(absDir, entry.name)
+        const rel = relFromRoot ? `${relFromRoot}/${entry.name}` : entry.name
+        if (entry.isSymbolicLink()) {
+          try {
+            const realTarget = fs.realpathSync(abs)
+            if (
+              realTarget !== this.realRootDir &&
+              !realTarget.startsWith(`${this.realRootDir}${path.sep}`)
+            ) {
+              continue
+            }
+          } catch {
+            continue
+          }
+        }
+        if (entry.isDirectory()) {
+          dirSet.add(rel)
+          walk(abs, rel)
+        } else if (entry.isFile()) {
+          const relativeToBase =
+            baseDir === '.'
+              ? rel
+              : rel.startsWith(`${baseDir}/`)
+                ? rel.slice(baseDir.length + 1)
+                : rel
+          if (
+            matcher.test(relativeToBase) ||
+            matcher.test(entry.name) ||
+            globPattern.trim() === '*'
+          ) {
+            let sizeBytes = 0
+            try {
+              sizeBytes = fs.statSync(abs).size
+            } catch {
+              sizeBytes = 0
+            }
+            entries.push({
+              path: rel,
+              size_bytes: sizeBytes,
+              is_dir: false,
+            })
+          }
+        }
       }
     }
+
+    walk(startAbs, baseDir === '.' ? '' : baseDir)
 
     const dirEntries: FindEntry[] = Array.from(dirSet)
       .sort()
@@ -297,6 +450,7 @@ export class VirtualFileWorkspace {
 
   grepFiles(pattern: string, relDir = '.', maxResults = 200): GrepResult {
     const baseDir = normalizeRelPath(relDir)
+    this.resolveSafePath(baseDir, false)
     let regex: RegExp
     try {
       regex = new RegExp(pattern, 'i')
@@ -307,14 +461,35 @@ export class VirtualFileWorkspace {
 
     const matches: GrepMatch[] = []
     let truncated = false
-    const sorted = Array.from(this.files.entries()).sort(([a], [b]) => a.localeCompare(b))
-    for (const [filePath, content] of sorted) {
-      if (baseDir !== '.' && !filePath.startsWith(`${baseDir}/`)) continue
+    const allFiles = this.listRawFiles()
+
+    for (const relPath of allFiles) {
+      if (baseDir !== '.' && !relPath.startsWith(`${baseDir}/`) && relPath !== baseDir) {
+        continue
+      }
+      const abs = path.join(this.realRootDir, relPath)
+      let stat: fs.Stats
+      try {
+        stat = fs.statSync(abs)
+      } catch {
+        continue
+      }
+      if (stat.size > 2 * 1024 * 1024) continue
+
+      let content: string
+      try {
+        const buf = fs.readFileSync(abs)
+        if (buf.includes(0)) continue // skip binary files
+        content = buf.toString('utf-8')
+      } catch {
+        continue
+      }
+
       const lines = content.split('\n')
       for (let i = 0; i < lines.length; i += 1) {
         if (regex.test(lines[i])) {
           matches.push({
-            path: filePath,
+            path: relPath,
             line_number: i + 1,
             text: lines[i].slice(0, 300),
           })
@@ -330,32 +505,44 @@ export class VirtualFileWorkspace {
     return {
       pattern,
       root: baseDir,
-      engine: 'node-regex',
+      engine: 'disk-regex',
       matches,
       truncated,
     }
   }
 
   rollback(commitSha: string, removeUntracked = true): RollbackResult {
-    const target =
-      this.snapshots.get(commitSha) ??
-      Array.from(this.snapshots.values()).find((snap) => snap.sha.startsWith(commitSha))
-    if (!target) {
+    if (!this.gitAvailable) {
+      throw new WorkspaceFileError(500, '宿主机 Git 不可用，无法执行快照回滚')
+    }
+    const cleanSha = commitSha.trim()
+    if (!/^[0-9a-fA-F]{4,40}$/.test(cleanSha)) {
+      throw new WorkspaceFileError(400, `非法的 commit SHA：${commitSha}`)
+    }
+    let resolvedSha: string
+    try {
+      resolvedSha = this.runGit(['rev-parse', '--verify', `${cleanSha}^{commit}`])
+    } catch {
       throw new WorkspaceFileError(404, `未找到目标快照 commit：${commitSha}`)
     }
-    if (removeUntracked) {
-      this.files = new Map(target.files)
-    } else {
-      for (const [k, v] of target.files.entries()) {
-        this.files.set(k, v)
+
+    try {
+      if (removeUntracked) {
+        this.runGit(['reset', '--hard', resolvedSha])
+        this.runGit(['clean', '-fd', '-e', '.logs', '-e', '.gitignore'])
+      } else {
+        this.runGit(['checkout', resolvedSha, '--', '.'])
       }
+    } catch (err) {
+      throw new WorkspaceFileError(500, `Git 回滚失败：${(err as Error).message}`)
     }
-    this.headSha = target.sha
+
+    const headSha = this.getHeadSha()
     return {
-      commit_sha: target.sha,
-      head_sha: this.headSha,
+      commit_sha: resolvedSha,
+      head_sha: headSha,
       removed_untracked: removeUntracked,
-      output: `HEAD is now at ${target.sha.slice(0, 10)} (virtual workspace snapshot restored)`,
+      output: `HEAD is now at ${resolvedSha.slice(0, 10)} (git workspace restored)`,
     }
   }
 }

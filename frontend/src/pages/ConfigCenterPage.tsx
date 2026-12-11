@@ -8,8 +8,10 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  FolderOpen,
   KeyRound,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -27,6 +29,7 @@ import {
   deleteTemplate,
   fetchAgentRoles,
   fetchGpuLeases,
+  fetchMountPolicy,
   fetchSecurityPolicy,
   listLlmProfiles,
   listTemplates,
@@ -34,6 +37,7 @@ import {
   saveLlmProfile,
   saveTemplate,
   testLlmProfile,
+  updateMountPolicy,
   updateSecurityPolicy,
 } from '../api'
 import { ApiError, errorText } from '../api/client'
@@ -47,6 +51,7 @@ import type {
   LlmTestResponse,
   MountLayer,
   MountMode,
+  MountPolicyView,
   MountRule,
   MountViolationDetail,
   SecurityPolicyView,
@@ -160,18 +165,26 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
   const [templateDraft, setTemplateDraft] = useState<TemplateDraft>(EMPTY_TEMPLATE)
   const [templateIsNew, setTemplateIsNew] = useState(true)
 
+  const [mountPolicy, setMountPolicy] = useState<MountPolicyView | null>(null)
+  const [mountRootsDraft, setMountRootsDraft] = useState<string[]>([])
+  const [newMountRoot, setNewMountRoot] = useState('')
+  const [savingMounts, setSavingMounts] = useState(false)
+
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const [profileResponse, templateResponse, leaseResponse] = await Promise.all([
+      const [profileResponse, templateResponse, leaseResponse, mountResponse] = await Promise.all([
         listLlmProfiles(),
         listTemplates(),
         fetchGpuLeases(),
+        fetchMountPolicy(),
       ])
       setProfiles(profileResponse.items)
       setTemplates(templateResponse.items)
       setGpuLeases(leaseResponse)
+      setMountPolicy(mountResponse)
+      setMountRootsDraft(mountResponse.allowed_roots)
       if (profileResponse.items.length > 0 && llmIsNew && !llmDraft.name) {
         setLlmDraft(llmToDraft(profileResponse.items[0]))
         setLlmIsNew(false)
@@ -345,6 +358,37 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
     }))
   }
 
+  // ------------------------------------------------------------- 挂载目录白名单
+  const addMountRoot = () => {
+    const candidate = newMountRoot.trim()
+    if (!candidate) return
+    if (mountRootsDraft.includes(candidate)) {
+      toast.push('该宿主机路径已在白名单中', 'info')
+      return
+    }
+    setMountRootsDraft((prev) => [...prev, candidate])
+    setNewMountRoot('')
+  }
+
+  const removeMountRoot = (target: string) => {
+    setMountRootsDraft((prev) => prev.filter((item) => item !== target))
+  }
+
+  const saveMountPolicyDraft = async () => {
+    setSavingMounts(true)
+    try {
+      const updated = await updateMountPolicy({ allowed_roots: mountRootsDraft })
+      setMountPolicy(updated)
+      setMountRootsDraft(updated.allowed_roots)
+      toast.push(`已更新宿主机挂载白名单（共 ${updated.allowed_roots.length} 个根目录）`, 'success')
+      onConfigChanged()
+    } catch (caught) {
+      toast.push(errorText(caught), 'error')
+    } finally {
+      setSavingMounts(false)
+    }
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col p-3">
       <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -435,25 +479,182 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
         <SecurityTab toast={toast} onConfigChanged={onConfigChanged} />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-2">
-          {tab === 'templates' && gpuLeases && (
-            <div className="card flex flex-wrap items-center gap-3 px-3 py-2">
-              <Cpu className="h-3.5 w-3.5 text-sky-400" />
-              <span className="text-xs font-semibold text-ink-900">GPU 硬件卡池</span>
-              <div className="flex flex-wrap gap-2">
-                {gpuLeases.devices.map((d) => (
-                  <span
-                    key={d.id}
-                    className={cx(
-                      'rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums',
-                      d.busy
-                        ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
-                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300',
+          {tab === 'templates' && (
+            <div className="space-y-2">
+              {gpuLeases && (
+                <div className="card space-y-2 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Cpu className="h-3.5 w-3.5 text-sky-400" />
+                    <span className="text-xs font-semibold text-ink-900">GPU 硬件卡池</span>
+                    {gpuLeases.driver_version && (
+                      <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
+                        Driver {gpuLeases.driver_version}
+                      </span>
                     )}
-                  >
-                    GPU {d.id}: {d.busy ? `占用 (${d.owner_session_id?.slice(0, 8)})` : '空闲'}
-                  </span>
-                ))}
-              </div>
+                    {gpuLeases.cuda_version && (
+                      <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
+                        CUDA {gpuLeases.cuda_version}
+                      </span>
+                    )}
+                    {gpuLeases.nvidia_available ? (
+                      <span className="ml-auto font-mono text-[10px] text-ink-500">
+                        外部占卡阈值 ≥ {gpuLeases.external_busy_threshold_mb} MiB
+                      </span>
+                    ) : (
+                      <span className="ml-auto font-mono text-[10px] text-amber-300">
+                        未检测到可用 NVIDIA GPU
+                      </span>
+                    )}
+                  </div>
+
+                  {!gpuLeases.nvidia_available && gpuLeases.probe_error && (
+                    <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200">
+                      nvidia-smi 探测异常：{gpuLeases.probe_error}（可使用 CPU 模式调试容器 `cpu-debug`）
+                    </div>
+                  )}
+
+                  {gpuLeases.devices.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {gpuLeases.devices.map((d) => {
+                        const isExternal = d.busy_reason === 'external'
+                        const isPlatform = d.busy_reason === 'platform' || (d.busy && !isExternal)
+                        const topExt = d.external_processes?.[0]
+                        return (
+                          <div
+                            key={d.id}
+                            className={cx(
+                              'rounded border px-2 py-1 font-mono text-[11px] tabular-nums',
+                              isExternal
+                                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                                : isPlatform
+                                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                                  : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300',
+                            )}
+                          >
+                            <span>
+                              GPU {d.id} ({d.name}):{' '}
+                              {isExternal
+                                ? `外部占用${topExt ? ` PID ${topExt.pid}` : ''}`
+                                : isPlatform
+                                  ? `平台占用 (${d.owner_session_id?.slice(0, 8)})`
+                                  : '空闲'}
+                            </span>
+                            <span className="ml-2 text-[10px] opacity-80">
+                              {d.memory_used_mb}/{d.memory_total_mb} MiB
+                              {d.utilization_pct !== null ? ` · ${d.utilization_pct}%` : ''}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {mountPolicy && (
+                <div className="card space-y-2 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+                    <span className="text-xs font-semibold text-ink-900">宿主机挂载目录白名单</span>
+                    <span className="text-[11px] text-ink-500">
+                      容器绑定宿主机数据集或缓存目录前会校验是否在以下允许根路径内（同步持久化至{' '}
+                      <code className="font-mono text-sky-300">{mountPolicy.config_path}</code>）
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary ml-auto !px-2.5 !py-1 text-[11px]"
+                      disabled={savingMounts}
+                      onClick={() => void saveMountPolicyDraft()}
+                    >
+                      {savingMounts ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Save className="h-3 w-3" />
+                      )}
+                      保存白名单
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {mountRootsDraft.map((root) => {
+                      const status = mountPolicy.root_statuses.find((item) => item.path === root)
+                      const isLocked = status?.locked || root === mountPolicy.projects_root
+                      const fromEnv = status?.from_env || mountPolicy.env_roots.includes(root)
+                      return (
+                        <div
+                          key={root}
+                          className="flex items-center gap-1.5 rounded border border-line bg-canvas px-2 py-1 font-mono text-[11px]"
+                        >
+                          <span className="text-ink-900">{root}</span>
+                          {isLocked && (
+                            <span
+                              className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-sky-300"
+                              title="平台项目工作区根目录，不可移除"
+                            >
+                              <Lock className="h-2.5 w-2.5" />
+                              系统锁定
+                            </span>
+                          )}
+                          {fromEnv && (
+                            <span className="rounded bg-surface px-1 py-0.5 text-[9px] text-ink-500">
+                              .env
+                            </span>
+                          )}
+                          {status && (
+                            <span
+                              className={cx(
+                                'rounded px-1 py-0.5 text-[9px]',
+                                !status.exists
+                                  ? 'bg-rose-500/15 text-rose-300'
+                                  : status.writable
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-amber-500/15 text-amber-300',
+                              )}
+                            >
+                              {!status.exists ? '不存在' : status.writable ? '可读写' : '只读'}
+                            </span>
+                          )}
+                          {!isLocked && (
+                            <button
+                              type="button"
+                              className="text-ink-500 transition hover:text-rose-300"
+                              onClick={() => removeMountRoot(root)}
+                              title="从白名单移除"
+                              aria-label={`移除 ${root}`}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      className="input flex-1 !py-1 font-mono text-[11px]"
+                      placeholder="输入宿主机绝对路径或相对路径，例如 /mnt/datasets 或 /home/user/.cache/huggingface"
+                      value={newMountRoot}
+                      onChange={(event) => setNewMountRoot(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          event.preventDefault()
+                          addMountRoot()
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn !py-1 text-[11px]"
+                      onClick={addMountRoot}
+                      disabled={!newMountRoot.trim()}
+                    >
+                      <Plus className="h-3 w-3" />
+                      添加路径
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -502,7 +703,11 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                               'h-1.5 w-1.5 shrink-0 rounded-full',
                               profile.has_api_key ? 'bg-emerald-400' : 'bg-amber-400',
                             )}
-                            title={profile.has_api_key ? '已配置 API Key（真实调用）' : '未配置 Key（回退演练）'}
+                            title={
+                              profile.has_api_key
+                                ? '已配置 API Key'
+                                : '未配置 API Key（本地 Ollama/vLLM 端点可免密直连，云端端点需填写 Key）'
+                            }
                           />
                         </div>
                         <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
@@ -544,7 +749,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                         {llmIsNew ? '新建 LLM 端点 Profile' : `编辑端点：${llmDraft.name}`}
                       </div>
                       <div className="text-[11px] text-ink-500">
-                        未配置 API Key 时自动使用演练模式；填入有效 Key 并保存后即可对各 Agent 发起真实模型推理。
+                        实机严格模式：流水线与对话直接向配置端点发起真实模型推理；本地 Ollama / vLLM / SGLang 等端点可留空 API Key。
                       </div>
                     </div>
                   </div>
@@ -620,6 +825,15 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                         onChange={(event) =>
                           setLlmDraft({ ...llmDraft, timeout_sec: Number(event.target.value) || 60 })
                         }
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="label">HTTP Proxy（可选，支持 http:// 或 https:// 代理访问外网端点）</label>
+                      <input
+                        className="input font-mono text-[11px]"
+                        value={llmDraft.http_proxy}
+                        onChange={(event) => setLlmDraft({ ...llmDraft, http_proxy: event.target.value })}
+                        placeholder="http://127.0.0.1:7890（留空则直接连接或读取系统环境代理）"
                       />
                     </div>
                   </div>

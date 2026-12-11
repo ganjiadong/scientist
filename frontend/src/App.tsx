@@ -179,8 +179,8 @@ export default function App() {
     )
   }
 
-  const gpuBusy = Object.values(gpuLeases?.leases ?? {}).flat().length
-  const gpuTotal = gpuLeases?.device_count ?? 4
+  const gpuBusy = (gpuLeases?.devices ?? []).filter((device) => device.busy).length
+  const gpuTotal = gpuLeases?.device_count ?? 0
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-canvas text-ink-900">

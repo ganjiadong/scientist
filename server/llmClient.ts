@@ -1,4 +1,5 @@
 import net from 'node:net'
+import { ProxyAgent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici'
 import type { LlmTestResponse } from '../frontend/src/api/types'
 
 export interface LlmCallConfig {
@@ -6,6 +7,7 @@ export interface LlmCallConfig {
   base_url: string
   api_key: string
   model: string
+  http_proxy?: string
   timeout_sec: number
   extra_params?: Record<string, unknown>
 }
@@ -48,11 +50,53 @@ function joinUrl(base: string, suffix: string): string {
   return `${cleanBase}${cleanSuffix}`
 }
 
+function buildAnthropicMessagesUrl(parsed: URL): string {
+  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  if (cleanPath.endsWith('/v1')) {
+    return joinUrl(parsed.toString(), '/messages')
+  }
+  return joinUrl(parsed.toString(), '/v1/messages')
+}
+
+function resolveProxyDispatcher(httpProxy?: string): ProxyAgent | undefined {
+  const raw = (
+    httpProxy?.trim() ||
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    ''
+  ).trim()
+  if (!raw) return undefined
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Proxy 仅支持 http/https 协议: ${raw}`)
+    }
+    return new ProxyAgent(raw)
+  } catch (err) {
+    throw new Error(`http_proxy 格式非法 (${raw}): ${(err as Error).message}`)
+  }
+}
+
+async function fetchWithOptionalProxy(
+  url: string,
+  init: UndiciRequestInit,
+  dispatcher?: ProxyAgent,
+) {
+  if (dispatcher) {
+    return undiciFetch(url, { ...init, dispatcher })
+  }
+  return undiciFetch(url, init)
+}
+
 export async function testLlmConnectivity(cfg: LlmCallConfig): Promise<LlmTestResponse> {
   const start = Date.now()
   let parsed: URL
+  let dispatcher: ProxyAgent | undefined
   try {
     parsed = validateEndpointUrl(cfg.base_url)
+    dispatcher = resolveProxyDispatcher(cfg.http_proxy)
   } catch (err) {
     return {
       ok: false,
@@ -66,25 +110,32 @@ export async function testLlmConnectivity(cfg: LlmCallConfig): Promise<LlmTestRe
   const controller = new AbortController()
   const timeoutMs = Math.min(Math.max((cfg.timeout_sec || 15) * 1000, 3000), 30000)
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const apiKey = (cfg.api_key ?? '').trim()
 
   try {
     const provider = cfg.provider.toLowerCase()
     if (provider === 'anthropic') {
-      const target = joinUrl(parsed.toString(), '/v1/messages')
-      const resp = await fetch(target, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': cfg.api_key,
-          'anthropic-version': '2023-06-01',
+      const target = buildAnthropicMessagesUrl(parsed)
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+      }
+      if (apiKey) headers['x-api-key'] = apiKey
+
+      const resp = await fetchWithOptionalProxy(
+        target,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers,
+          body: JSON.stringify({
+            model: cfg.model,
+            max_tokens: 8,
+            messages: [{ role: 'user', content: 'ping' }],
+          }),
         },
-        body: JSON.stringify({
-          model: cfg.model,
-          max_tokens: 8,
-          messages: [{ role: 'user', content: 'ping' }],
-        }),
-      })
+        dispatcher,
+      )
       const latency = Date.now() - start
       const text = await resp.text()
       if (!resp.ok) {
@@ -105,27 +156,30 @@ export async function testLlmConnectivity(cfg: LlmCallConfig): Promise<LlmTestRe
       }
     }
 
-    // OpenAI-compatible (default): try lightweight chat completion first, fall back to /models
     const chatUrl = joinUrl(parsed.toString(), '/chat/completions')
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     }
-    if (cfg.api_key) {
-      headers.Authorization = `Bearer ${cfg.api_key}`
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`
     }
 
-    const resp = await fetch(chatUrl, {
-      method: 'POST',
-      signal: controller.signal,
-      headers,
-      body: JSON.stringify({
-        model: cfg.model,
-        messages: [{ role: 'user', content: 'Reply OK' }],
-        max_tokens: 8,
-        temperature: 0,
-        stream: false,
-      }),
-    })
+    const resp = await fetchWithOptionalProxy(
+      chatUrl,
+      {
+        method: 'POST',
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify({
+          model: cfg.model,
+          messages: [{ role: 'user', content: 'Reply OK' }],
+          max_tokens: 8,
+          temperature: 0,
+          stream: false,
+        }),
+      },
+      dispatcher,
+    )
     const latency = Date.now() - start
     const raw = await resp.text()
     if (resp.ok) {
@@ -167,6 +221,7 @@ export async function testLlmConnectivity(cfg: LlmCallConfig): Promise<LlmTestRe
     }
   } finally {
     clearTimeout(timer)
+    await dispatcher?.close().catch(() => undefined)
   }
 }
 
@@ -180,9 +235,11 @@ export async function callLlmChat(
   } = {},
 ): Promise<string> {
   const parsed = validateEndpointUrl(cfg.base_url)
+  const dispatcher = resolveProxyDispatcher(cfg.http_proxy)
   const controller = new AbortController()
   const timeoutMs = Math.min(Math.max((cfg.timeout_sec || 120) * 1000, 5000), 600000)
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const apiKey = (cfg.api_key ?? '').trim()
 
   try {
     const provider = cfg.provider.toLowerCase()
@@ -192,22 +249,28 @@ export async function callLlmChat(
         .map((m) => m.content)
         .join('\n\n')
       const nonSystem = messages.filter((m) => m.role !== 'system')
-      const resp = await fetch(joinUrl(parsed.toString(), '/v1/messages'), {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': cfg.api_key,
-          'anthropic-version': '2023-06-01',
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+      }
+      if (apiKey) headers['x-api-key'] = apiKey
+
+      const resp = await fetchWithOptionalProxy(
+        buildAnthropicMessagesUrl(parsed),
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers,
+          body: JSON.stringify({
+            model: cfg.model,
+            system: systemMsg || undefined,
+            max_tokens: options.maxTokens ?? 2048,
+            temperature: options.temperature ?? 0.2,
+            messages: nonSystem,
+          }),
         },
-        body: JSON.stringify({
-          model: cfg.model,
-          system: systemMsg || undefined,
-          max_tokens: options.maxTokens ?? 2048,
-          temperature: options.temperature ?? 0.2,
-          messages: nonSystem,
-        }),
-      })
+        dispatcher,
+      )
       const raw = await resp.text()
       if (!resp.ok) {
         throw new Error(`Anthropic HTTP ${resp.status}: ${raw.slice(0, 300)}`)
@@ -218,7 +281,6 @@ export async function callLlmChat(
       return text
     }
 
-    // OpenAI-compatible with SSE streaming support
     const stream = Boolean(options.onToken)
     const bodyPayload: Record<string, unknown> = {
       ...(cfg.extra_params ?? {}),
@@ -228,15 +290,23 @@ export async function callLlmChat(
       max_tokens: options.maxTokens ?? 2048,
       stream,
     }
-    const resp = await fetch(joinUrl(parsed.toString(), '/chat/completions'), {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${cfg.api_key}`,
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    }
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`
+    }
+
+    const resp = await fetchWithOptionalProxy(
+      joinUrl(parsed.toString(), '/chat/completions'),
+      {
+        method: 'POST',
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify(bodyPayload),
       },
-      body: JSON.stringify(bodyPayload),
-    })
+      dispatcher,
+    )
 
     if (!resp.ok) {
       const errText = await resp.text()
@@ -287,6 +357,7 @@ export async function callLlmChat(
     return fullText
   } finally {
     clearTimeout(timer)
+    await dispatcher?.close().catch(() => undefined)
   }
 }
 

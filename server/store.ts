@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import type {
   AgentGroupKey,
@@ -8,7 +9,6 @@ import type {
   ContainerTemplateView,
   EffectiveConfigView,
   ExecTaskView,
-  GpuDeviceView,
   GpuLeaseView,
   LLMProfilePayload,
   LLMProfileView,
@@ -27,20 +27,23 @@ import type {
   TaskSnapshot,
   TimelineEventView,
 } from '../frontend/src/api/types'
-import { VirtualFileWorkspace, type SerializedWorkspace } from './fileStore'
+import { DockerRuntime, type ContainerExecHandle } from './dockerRuntime'
+import { DiskFileWorkspace, type SerializedWorkspace } from './fileStore'
+import { GpuMonitor } from './gpuMonitor'
 import { type LlmCallConfig } from './llmClient'
-import { atomicWriteJson, getDataDir, readJsonSafe } from './persistence'
+import { DynamicMountPolicy } from './mountPolicy'
+import { atomicWriteJson, atomicWriteJsonAsync, getDataDir, readJsonSafe } from './persistence'
 import {
   PipelineEngine,
+  type ContainerActionExecResult,
   type ContainerHookAction,
-  type PipelineRecord,
   type ResolvedRoleExecution,
   type SerializedPipelineRecord,
 } from './pipelineEngine'
 import { AGENT_GROUP_VIEWS, AGENT_ROLES, DEFAULT_BINDING_KEY, ROLE_MAP } from './roles'
 
 export const REDACTED_MARKER = '***REDACTED***'
-export const ALLOWED_MOUNT_ROOTS = ['/data', './data/projects', '/workspace']
+const MAX_MEM_LOG_BYTES = 2 * 1024 * 1024
 
 function nowIso(): string {
   return new Date().toISOString()
@@ -59,22 +62,24 @@ export interface StoredTemplate extends ContainerTemplateView {
 }
 
 export interface StoredProject extends ProjectView {
-  researchWorkspace: VirtualFileWorkspace
+  researchWorkspace: DiskFileWorkspace
 }
 
 export interface StoredSession extends SessionView {
   effective_config: EffectiveConfigView
   gpu_ids: string[]
   allow_shell: boolean
-  workspace: VirtualFileWorkspace
+  workspace: DiskFileWorkspace
 }
 
 export interface StoredTask extends ExecTaskView {
   project_id: string
+  log_file_path: string
   logChunks: Buffer[]
   logSize: number
   listeners: Set<() => void>
-  timer: ReturnType<typeof setTimeout> | null
+  doneWaiters: Set<() => void>
+  execHandle: ContainerExecHandle | null
 }
 
 export class HttpError extends Error {
@@ -103,7 +108,7 @@ interface DiskState {
       workspace: SerializedWorkspace
     }
   >
-  tasks: Array<ExecTaskView & { project_id: string; logText: string }>
+  tasks: Array<ExecTaskView & { project_id: string; log_file_path?: string; logText?: string }>
   timeline: TimelineEventView[]
   pipelines: SerializedPipelineRecord[]
 }
@@ -111,6 +116,9 @@ interface DiskState {
 export class ScientistStore {
   readonly dataDir: string
   readonly stateFilePath: string
+  readonly dockerRuntime = new DockerRuntime()
+  readonly gpuMonitor = new GpuMonitor(2000)
+  readonly mountPolicy: DynamicMountPolicy
   readonly profiles = new Map<string, StoredProfile>()
   readonly templates = new Map<string, StoredTemplate>()
   readonly agentBindings = new Map<string, string>()
@@ -126,6 +134,7 @@ export class ScientistStore {
   constructor(dataDir = getDataDir()) {
     this.dataDir = dataDir
     this.stateFilePath = path.join(dataDir, 'state.json')
+    this.mountPolicy = new DynamicMountPolicy(dataDir)
     this.pipelines = new PipelineEngine({
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
         this.resolveRoleExecution(roleId, overrides, promptOverrides),
@@ -133,6 +142,11 @@ export class ScientistStore {
       getSessionDetail: (sessionId) => {
         const found = this.sessions.get(sessionId)
         return found ? this.toSessionDetail(found) : null
+      },
+      getResearchSummary: (projectId) => this.getResearchSummary(projectId),
+      getWorkspaceFiles: (sessionId) => {
+        const found = this.sessions.get(sessionId)
+        return found ? found.workspace.listRawFiles() : []
       },
       onDirty: () => this.schedulePersist(),
     })
@@ -148,17 +162,16 @@ export class ScientistStore {
     if (this.persistTimer) return
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null
-      this.persistNow()
-    }, 250)
+      const payload = this.buildDiskState()
+      void atomicWriteJsonAsync(this.stateFilePath, payload).catch((err) => {
+        console.error('[ScientistTwo] Async persist failed:', err)
+      })
+    }, 300)
   }
 
-  persistNow(): void {
-    if (this.persistTimer) {
-      clearTimeout(this.persistTimer)
-      this.persistTimer = null
-    }
-    const payload: DiskState = {
-      version: 2,
+  private buildDiskState(): DiskState {
+    return {
+      version: 3,
       profiles: Array.from(this.profiles.values()),
       templates: Array.from(this.templates.values()),
       agentBindings: Object.fromEntries(this.agentBindings.entries()),
@@ -181,12 +194,19 @@ export class ScientistStore {
           ...this.toTaskView(t),
           project_id: t.project_id,
           status: t.status === 'running' ? 'killed' : t.status,
-          logText: this.getTaskLogBuffer(t).toString('utf-8').slice(-65536),
+          log_file_path: t.log_file_path,
         })),
       timeline: this.timeline.slice(0, 500),
       pipelines: this.pipelines.serializeAll(),
     }
-    atomicWriteJson(this.stateFilePath, payload)
+  }
+
+  persistNow(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+    }
+    atomicWriteJson(this.stateFilePath, this.buildDiskState())
   }
 
   private loadFromDisk(): boolean {
@@ -197,11 +217,11 @@ export class ScientistStore {
     for (const p of disk.profiles) {
       this.profiles.set(p.name, {
         ...p,
+        http_proxy: p.http_proxy ?? '',
         has_api_key: Boolean(p.raw_api_key),
         api_key: p.raw_api_key ? REDACTED_MARKER : '',
       })
     }
-    // Ensure pre-seeded Mobius endpoints exist even if loading an older state snapshot
     this.ensureMobiusProfiles()
 
     this.templates.clear()
@@ -221,9 +241,14 @@ export class ScientistStore {
 
     this.projects.clear()
     for (const p of disk.projects ?? []) {
+      const resolvedRoot = p.root_path
+        ? path.resolve(process.cwd(), p.root_path)
+        : path.resolve(this.dataDir, 'projects', p.id)
+      const researchDir = path.join(resolvedRoot, 'research')
       this.projects.set(p.id, {
         ...p,
-        researchWorkspace: VirtualFileWorkspace.fromSerialized(p.researchWorkspace),
+        root_path: resolvedRoot,
+        researchWorkspace: DiskFileWorkspace.fromDirOrLegacy(researchDir, p.researchWorkspace),
       })
     }
 
@@ -234,22 +259,57 @@ export class ScientistStore {
 
     this.sessions.clear()
     for (const s of disk.sessions ?? []) {
+      const wsPath = s.workspace_path
+        ? path.resolve(process.cwd(), s.workspace_path)
+        : path.resolve(this.dataDir, 'projects', s.project_id, 'experiments', s.id)
       this.sessions.set(s.id, {
         ...s,
+        workspace_path: wsPath,
         pipeline_run_id: s.pipeline_run_id ?? null,
-        workspace: VirtualFileWorkspace.fromSerialized(s.workspace),
+        workspace: DiskFileWorkspace.fromDirOrLegacy(wsPath, s.workspace),
       })
     }
 
     this.tasks.clear()
     for (const t of disk.tasks ?? []) {
-      const buf = Buffer.from(t.logText ?? '', 'utf-8')
+      const sess = this.sessions.get(t.session_id)
+      const fallbackDir = sess?.workspace_path
+        ? path.join(sess.workspace_path, '.logs')
+        : path.join(this.dataDir, 'logs')
+      const logFilePath = t.log_file_path
+        ? path.resolve(process.cwd(), t.log_file_path)
+        : path.join(fallbackDir, `${t.id}.log`)
+
+      if (!fs.existsSync(logFilePath) && t.logText) {
+        try {
+          fs.mkdirSync(path.dirname(logFilePath), { recursive: true })
+          fs.writeFileSync(logFilePath, t.logText, 'utf-8')
+        } catch {
+          /* ignore */
+        }
+      }
+
+      let diskSize = 0
+      try {
+        if (fs.existsSync(logFilePath)) {
+          diskSize = fs.statSync(logFilePath).size
+        }
+      } catch {
+        diskSize = 0
+      }
+
+      const wasRunning = t.status === 'running'
       this.tasks.set(t.id, {
         ...t,
-        logChunks: buf.length ? [buf] : [],
-        logSize: buf.length,
+        status: wasRunning ? 'killed' : t.status,
+        exit_code: wasRunning ? -15 : t.exit_code,
+        finished_at: wasRunning ? (t.finished_at ?? nowIso()) : t.finished_at,
+        log_file_path: logFilePath,
+        logChunks: [],
+        logSize: diskSize,
         listeners: new Set(),
-        timer: null,
+        doneWaiters: new Set(),
+        execHandle: null,
       })
     }
 
@@ -260,6 +320,66 @@ export class ScientistStore {
 
     this.pipelines.loadSerialized(disk.pipelines ?? [])
     return true
+  }
+
+  /**
+   * 服务端启动时将持久化状态中的 running 会话与宿主机真实 Docker 容器对齐。
+   */
+  async reconcileContainers(): Promise<void> {
+    const health = await this.dockerRuntime.checkHealth(true)
+    const managed = health.docker_available ? await this.dockerRuntime.listManagedContainers() : []
+    const bySessionId = new Map<string, (typeof managed)[number]>()
+    const byContainerId = new Map<string, (typeof managed)[number]>()
+    for (const row of managed) {
+      if (row.session_id) bySessionId.set(row.session_id, row)
+      if (row.id) byContainerId.set(row.id, row)
+    }
+
+    let changed = false
+    for (const s of this.sessions.values()) {
+      if (s.status !== 'running') continue
+      if (!health.docker_available) {
+        s.status = 'stopped'
+        s.gpu_ids = []
+        s.updated_at = nowIso()
+        this.addTimeline(s.project_id, s.id, 'session_reconciled', {
+          reason: 'docker_unavailable_on_startup',
+        })
+        changed = true
+        continue
+      }
+
+      let match = bySessionId.get(s.id)
+      if (!match && s.container_id) {
+        match =
+          byContainerId.get(s.container_id) ??
+          managed.find(
+            (row) =>
+              row.id.startsWith(s.container_id!) || s.container_id!.startsWith(row.id),
+          )
+      }
+
+      if (match && match.state === 'running') {
+        if (s.container_id !== match.id) {
+          s.container_id = match.id
+          changed = true
+        }
+      } else {
+        const released = [...s.gpu_ids]
+        s.status = 'stopped'
+        s.gpu_ids = []
+        s.updated_at = nowIso()
+        this.addTimeline(s.project_id, s.id, 'session_reconciled', {
+          reason: match ? `container_state_${match.state}` : 'container_missing',
+          released_gpus: released,
+        })
+        changed = true
+      }
+    }
+
+    if (changed) {
+      this.schedulePersist()
+    }
   }
 
   private ensureMobiusProfiles(): void {
@@ -298,7 +418,7 @@ export class ScientistStore {
     // 1. Pre-seeded Mobius Qwen endpoints (no hardcoded secrets; reads optional MOBIUS_API_KEY env)
     this.ensureMobiusProfiles()
 
-    // 2. Container Templates
+    // 2. Container Templates (do NOT allocate GPU or start fake container on boot)
     this.templates.set('pytorch-cu121', {
       name: 'pytorch-cu121',
       image: 'pytorch/pytorch:2.3.0-cuda12.1-cudnn8-devel',
@@ -334,7 +454,7 @@ export class ScientistStore {
     // 3. Default agent model binding -> qwen4-35b-a3b
     this.agentBindings.set(DEFAULT_BINDING_KEY, 'qwen4-35b-a3b')
 
-    // 4. Sample Project + Proposal + Linked Container Session + Pipeline
+    // 4. Sample Project + Proposal + Ready Pending Pipeline (NO fake container session / NO GPU lease)
     const project = this.createProject({
       name: 'Adaptive-Sparse-Attention',
       description: '面向长上下文 Transformer 的动态路由块稀疏注意力研究与自动化消融验证。',
@@ -342,60 +462,111 @@ export class ScientistStore {
       default_llm_profile: 'qwen4-35b-a3b',
     })
 
-    const proposal = this.createProposal(project.id, {
+    this.createProposal(project.id, {
       title: 'DR-BSA：动态路由块稀疏注意力方案 v1',
       doc_path: 'research/proposals/dr_bsa_v1.md',
       status: 'approved',
     })
 
-    const session = this.createSession(project.id, {
-      template: 'pytorch-cu121',
-      source_proposal_id: proposal.id,
-      gpu_ids: ['0'],
-    })
-
-    const storedSession = this.requireSession(session.id)
-    const task = this.createTaskRecord(storedSession, 'python train.py --mode baseline --epochs 3', '/workspace')
-    this.appendTaskLog(
-      task,
-      '\x1b[36m[ScientistTwo Container Runtime]\x1b[0m container=' +
-        (session.container_id ?? 'sim') +
-        ' cwd=/workspace\r\n' +
-        'PyTorch 2.3.0+cu121 | CUDA Device 0: Simulated A100-80GB\r\n' +
-        'Epoch 1/3 | loss=1.4821 | val_score=0.714 | mem=11.4GB\r\n' +
-        'Epoch 2/3 | loss=1.1054 | val_score=0.758 | mem=11.4GB\r\n' +
-        'Epoch 3/3 | loss=0.9240 | val_score=0.782 | mem=11.4GB\r\n' +
-        '\x1b[32m[Done] Baseline checkpoint saved to checkpoints/baseline.pt (exit=0)\x1b[0m\r\n',
-    )
-    task.status = 'succeeded'
-    task.exit_code = 0
-    task.finished_at = nowIso()
-
-    const pipe = this.pipelines.create({
+    this.pipelines.create({
       project_id: project.id,
       title: 'DR-BSA 六阶段自动科研流水线',
       problem_statement:
         '设计一种低显存开销、可泛化的动态路由块稀疏注意力算子，并在 32k 长上下文基准上严格超越 Dense Baseline。',
       execution_mode: 'manual',
-      linked_session_id: storedSession.id,
+      linked_session_id: null,
       step_mode: false,
     })
-    storedSession.pipeline_run_id = pipe.id
   }
 
-  private handlePipelineContainerAction(sessionId: string, action: ContainerHookAction): void {
+  private getResearchSummary(projectId: string): string {
+    const project = this.projects.get(projectId)
+    if (!project) return ''
+    const files = project.researchWorkspace.listRawFiles().slice(0, 4)
+    const snippets: string[] = []
+    for (const rel of files) {
+      try {
+        const view = project.researchWorkspace.viewFile(rel, 1, 25)
+        snippets.push(`### ${rel}\n${view.content}`)
+      } catch {
+        /* ignore unreadable file */
+      }
+    }
+    return snippets.join('\n\n').slice(0, 2400)
+  }
+
+  private async handlePipelineContainerAction(
+    sessionId: string,
+    action: ContainerHookAction,
+  ): Promise<ContainerActionExecResult> {
     const session = this.sessions.get(sessionId)
-    if (!session || session.status !== 'running') return
+    if (!session || session.status !== 'running') {
+      return {
+        type: action.type,
+        ok: false,
+        error: `绑定的实验容器会话 ${sessionId} 未处于运行状态`,
+      }
+    }
+
     if (action.type === 'patch' && action.rel_path && action.content !== undefined) {
-      const res = session.workspace.applyPatch(action.rel_path, '', action.content, true)
-      this.addTimeline(session.project_id, session.id, 'file_patched', {
-        path: res.path,
-        commit_sha: res.commit_sha,
-        by_role: action.role_id,
-      })
-      this.schedulePersist()
-    } else if (action.type === 'exec' && action.cmd) {
-      this.execInSession(session.id, { cmd: action.cmd })
+      try {
+        const res = session.workspace.applyPatch(
+          action.rel_path,
+          '',
+          action.content,
+          action.create_if_missing ?? true,
+        )
+        this.addTimeline(session.project_id, session.id, 'file_patched', {
+          path: res.path,
+          commit_sha: res.commit_sha,
+          by_role: action.role_id,
+        })
+        this.schedulePersist()
+        return {
+          type: 'patch',
+          ok: true,
+          path: res.path,
+          commit_sha: res.commit_sha,
+        }
+      } catch (err) {
+        return {
+          type: 'patch',
+          ok: false,
+          path: action.rel_path,
+          error: (err as Error).message,
+        }
+      }
+    }
+
+    if (action.type === 'exec' && action.cmd) {
+      try {
+        const snap = await this.execInSessionAndWait(session.id, {
+          cmd: action.cmd,
+          cwd: action.cwd,
+        })
+        return {
+          type: 'exec',
+          ok: snap.status === 'succeeded' && snap.exit_code === 0,
+          cmd: action.cmd,
+          task_id: snap.task_id,
+          exit_code: snap.exit_code,
+          status: snap.status,
+          tail: snap.tail,
+        }
+      } catch (err) {
+        return {
+          type: 'exec',
+          ok: false,
+          cmd: action.cmd,
+          error: (err as Error).message,
+        }
+      }
+    }
+
+    return {
+      type: action.type,
+      ok: false,
+      error: '无效的容器操作指令',
     }
   }
 
@@ -512,32 +683,11 @@ export class ScientistStore {
   }
 
   private validateMounts(templateName: string, mounts: MountRule[]): void {
-    const violations: Array<{
-      template: string
-      host_path: string
-      container_path: string
-      reason: string
-    }> = []
-    for (const m of mounts) {
-      const normalized = m.host_path.trim()
-      const allowed = ALLOWED_MOUNT_ROOTS.some(
-        (root) => normalized === root || normalized.startsWith(`${root}/`),
-      )
-      if (!allowed) {
-        violations.push({
-          template: templateName,
-          host_path: m.host_path,
-          container_path: m.container_path,
-          reason: '宿主机路径不在 mount_whitelist 允许范围内',
-        })
-      }
-    }
-    if (violations.length > 0) {
-      throw new HttpError(422, {
-        message: '挂载路径越界：存在不在白名单内的宿主机路径',
-        allowed_roots: ALLOWED_MOUNT_ROOTS,
-        violations,
-      })
+    try {
+      this.mountPolicy.validateMounts(templateName, mounts)
+    } catch (err) {
+      const typed = err as Error & { status?: number; detail?: unknown }
+      throw new HttpError(typed.status ?? 422, typed.detail ?? typed.message)
     }
   }
 
@@ -687,6 +837,7 @@ export class ScientistStore {
           base_url: profile.base_url,
           api_key: profile.raw_api_key,
           model: profile.model,
+          http_proxy: profile.http_proxy,
           timeout_sec: profile.timeout_sec,
           extra_params: profile.extra_params,
         }
@@ -774,8 +925,8 @@ export class ScientistStore {
     if (!cleanName) throw new HttpError(422, '项目名称不能为空')
     const id = newId('proj')
     const now = nowIso()
-    const rootPath = `./data/projects/${id}`
-    const researchWorkspace = new VirtualFileWorkspace(`${rootPath}/research`, {
+    const rootPath = path.resolve(this.dataDir, 'projects', id)
+    const researchWorkspace = new DiskFileWorkspace(path.join(rootPath, 'research'), {
       'README.md':
         `# ${cleanName}\n\n` +
         `${payload.description || '科研自动化实验调研工作区。'}\n\n` +
@@ -824,8 +975,8 @@ export class ScientistStore {
     return {
       ...this.toProjectView(p),
       workspace: {
-        research_root: `${p.root_path}/research`,
-        experiments_root: `${p.root_path}/experiments`,
+        research_root: path.join(p.root_path, 'research'),
+        experiments_root: path.join(p.root_path, 'experiments'),
         directories: ['research', 'research/proposals', 'research/notes', 'experiments'],
       },
     }
@@ -881,27 +1032,78 @@ export class ScientistStore {
   }
 
   // -------------------------------------------------------------------------
-  // Sessions & GPU Leases
+  // Sessions & Real GPU Leases
   // -------------------------------------------------------------------------
-  private assertGpusAvailable(gpuIds: string[]): void {
+  private async assertGpusAvailable(gpuIds: string[]): Promise<void> {
     if (gpuIds.length === 0) return
-    const leases = this.getGpuLeases()
-    const conflicts = gpuIds.filter((gid) => Boolean(leases.owners[gid]))
-    if (conflicts.length > 0) {
-      const owners = conflicts.map((gid) => `GPU ${gid} (已被 ${leases.owners[gid]} 占用)`).join('，')
-      throw new HttpError(409, `GPU 占卡冲突：${owners}。请改选空闲显卡或先停止占用容器。`)
+    const leases = await this.getGpuLeases(true)
+    if (!leases.nvidia_available) {
+      throw new HttpError(
+        503,
+        `NVIDIA 显卡环境不可用，无法分配 GPU (${gpuIds.join(', ')})：${leases.probe_error ?? '未检测到 nvidia-smi'}`,
+      )
+    }
+
+    const byId = new Map(leases.devices.map((d) => [d.id, d]))
+    const missing = gpuIds.filter((gid) => !byId.has(gid))
+    if (missing.length > 0) {
+      const avail = leases.devices.map((d) => d.id).join(', ') || '无'
+      throw new HttpError(422, `请求的 GPU ID 不存在：${missing.join(', ')}（本机可用 GPU: ${avail}）`)
+    }
+
+    const conflictMsgs: string[] = []
+    for (const gid of gpuIds) {
+      const dev = byId.get(gid)!
+      if (dev.owner_session_id) {
+        conflictMsgs.push(`GPU ${gid} (已被平台会话 ${dev.owner_session_id} 占用)`)
+      } else if (dev.external_busy) {
+        const procDesc =
+          dev.external_processes.length > 0
+            ? dev.external_processes
+                .map((p) => `PID ${p.pid} ${p.process_name} ${p.used_memory_mb}MiB`)
+                .join('; ')
+            : `未归属显存占用 ${dev.memory_used_mb}/${dev.memory_total_mb}MiB`
+        conflictMsgs.push(`GPU ${gid} (宿主机外部进程占用: ${procDesc})`)
+      }
+    }
+
+    if (conflictMsgs.length > 0) {
+      throw new HttpError(
+        409,
+        `GPU 占卡冲突：${conflictMsgs.join('，')}。请改选空闲显卡、切换 CPU 模式，或先释放占用进程。`,
+      )
     }
   }
 
-  createSession(projectId: string, payload: SessionCreateRequest): SessionDetailResponse {
+  async createSession(
+    projectId: string,
+    payload: SessionCreateRequest,
+  ): Promise<SessionDetailResponse> {
     const project = this.requireProject(projectId)
+    const dockerHealth = await this.dockerRuntime.checkHealth(true)
+    if (!dockerHealth.docker_available) {
+      throw new HttpError(
+        503,
+        `Docker 引擎不可用，无法启动真实实验容器：${dockerHealth.docker_error ?? '请检查 Docker Daemon'}`,
+      )
+    }
+
     const tplName = payload.template || project.default_template || 'pytorch-cu121'
     const tpl = this.templates.get(tplName) ?? this.templates.values().next().value
-    const gpuIds = payload.gpu_ids ?? tpl?.gpu_ids ?? []
-    this.assertGpusAvailable(gpuIds)
+    const gpuIds = (payload.gpu_ids ?? tpl?.gpu_ids ?? []).map((g) => String(g).trim()).filter(Boolean)
+
+    if (gpuIds.length > 0 && !dockerHealth.nvidia_runtime_ready) {
+      // Allow attempting docker run --gpus if nvidia-smi is ok, or check GPUs first
+      await this.assertGpusAvailable(gpuIds)
+    } else {
+      await this.assertGpusAvailable(gpuIds)
+    }
 
     const id = newId('exp')
     const now = nowIso()
+    const mounts = tpl?.mounts ?? []
+    this.validateMounts(tplName, mounts)
+
     const effectiveConfig: EffectiveConfigView = {
       image: payload.image || tpl?.image || 'python:3.11-slim',
       gpu_ids: [...gpuIds],
@@ -910,37 +1112,32 @@ export class ScientistStore {
       timeout_sec: tpl?.timeout_sec ?? 3600,
       shell_prefix: payload.shell_prefix ?? tpl?.shell_prefix ?? '',
       default_cwd: tpl?.default_cwd ?? '/workspace',
-      mounts: tpl?.mounts ?? [],
+      mounts: mounts.map((m) => ({ ...m })),
       env: { ...(tpl?.env ?? {}), ...(payload.env ?? {}) },
     }
 
-    const workspacePath = `${project.root_path}/experiments/${id}`
-    const workspace = new VirtualFileWorkspace(workspacePath, {
-      'train.py':
-        'import argparse\n\n' +
-        'def main():\n' +
-        '    parser = argparse.ArgumentParser()\n' +
-        '    parser.add_argument("--mode", default="dr_bsa")\n' +
-        '    parser.add_argument("--epochs", type=int, default=3)\n' +
-        '    args = parser.parse_args()\n' +
-        '    print(f"Running {args.mode} for {args.epochs} epochs...")\n' +
-        '    for ep in range(1, args.epochs + 1):\n' +
-        '        score = 0.78 + ep * 0.028\n' +
-        '        print(f"Epoch {ep}/{args.epochs} | val_score={score:.4f}")\n\n' +
-        'if __name__ == "__main__":\n' +
-        '    main()\n',
-      'model/sparse_router.py':
-        'class DynamicBlockRouter:\n' +
-        '    """动态路由块稀疏注意力路由器（实验原型）"""\n\n' +
-        '    def __init__(self, block_size: int = 64, top_k: int = 8, temperature: float = 1.0):\n' +
-        '        self.block_size = block_size\n' +
-        '        self.top_k = top_k\n' +
-        '        self.temperature = temperature\n\n' +
-        '    def select_blocks(self, scores):\n' +
-        '        return sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[: self.top_k]\n',
-      'configs/exp.yaml':
-        'model: dr_bsa_v1\nblock_size: 64\ntop_k: 8\nlr: 3.0e-4\nbatch_size: 16\n',
-    })
+    const workspacePath = path.resolve(project.root_path, 'experiments', id)
+    const workspace = new DiskFileWorkspace(workspacePath, {})
+
+    let containerId: string
+    try {
+      containerId = await this.dockerRuntime.createAndStartContainer({
+        sessionId: id,
+        projectId,
+        image: String(effectiveConfig.image),
+        gpuIds,
+        shmSize: effectiveConfig.shm_size ?? '16g',
+        memLimit: effectiveConfig.mem_limit ?? null,
+        defaultCwd: effectiveConfig.default_cwd ?? '/workspace',
+        workspaceHostPath: workspacePath,
+        mounts,
+        env: effectiveConfig.env ?? {},
+        secretEnv: tpl?.raw_secret_env ?? {},
+      })
+    } catch (err) {
+      fs.rmSync(workspacePath, { recursive: true, force: true })
+      throw new HttpError(500, (err as Error).message)
+    }
 
     const stored: StoredSession = {
       id,
@@ -948,7 +1145,7 @@ export class ScientistStore {
       source_proposal_id: payload.source_proposal_id ?? null,
       parent_exp_id: payload.parent_exp_id ?? null,
       pipeline_run_id: payload.pipeline_run_id ?? null,
-      container_id: `scs_${id.slice(-8)}_${crypto.randomBytes(3).toString('hex')}`,
+      container_id: containerId,
       status: 'running',
       workspace_path: workspacePath,
       created_at: now,
@@ -961,6 +1158,7 @@ export class ScientistStore {
     this.sessions.set(id, stored)
     this.addTimeline(projectId, id, 'session_started', {
       session_id: id,
+      container_id: containerId,
       image: effectiveConfig.image,
       gpu_ids: gpuIds,
     })
@@ -968,10 +1166,10 @@ export class ScientistStore {
     return this.toSessionDetail(stored)
   }
 
-  createPipelineWithContainerBinding(
+  async createPipelineWithContainerBinding(
     projectId: string,
     body: PipelineCreateRequest,
-  ): PipelineDetailResponse {
+  ): Promise<PipelineDetailResponse> {
     this.requireProject(projectId)
     const title = String(body.title ?? '').trim()
     if (!title) {
@@ -989,7 +1187,7 @@ export class ScientistStore {
       }
       linkedSessionId = existing.id
     } else if (binding?.mode === 'auto_create') {
-      const detail = this.createSession(projectId, {
+      const detail = await this.createSession(projectId, {
         template: binding.template ?? undefined,
         image: binding.image ?? undefined,
         gpu_ids: binding.gpu_ids ?? undefined,
@@ -1055,8 +1253,22 @@ export class ScientistStore {
     }
   }
 
-  stopSession(sessionId: string, removeContainer = false, keepWorkspace = true): SessionStopResponse {
+  async stopSession(
+    sessionId: string,
+    removeContainer = false,
+    keepWorkspace = true,
+  ): Promise<SessionStopResponse> {
     const session = this.requireSession(sessionId)
+
+    // Kill any active tasks inside this session
+    for (const task of this.tasks.values()) {
+      if (task.session_id === sessionId && task.status === 'running') {
+        await this.killTask(task.id).catch(() => undefined)
+      }
+    }
+
+    await this.dockerRuntime.stopContainer(session.container_id, removeContainer)
+
     const released = [...session.gpu_ids]
     session.gpu_ids = []
     session.status = 'stopped'
@@ -1078,62 +1290,68 @@ export class ScientistStore {
     }
   }
 
-  deleteSession(sessionId: string): SessionStopResponse {
-    const result = this.stopSession(sessionId, true, false)
+  async deleteSession(sessionId: string): Promise<SessionStopResponse> {
+    const session = this.requireSession(sessionId)
+    const wsPath = session.workspace_path
+    const result = await this.stopSession(sessionId, true, false)
     this.sessions.delete(sessionId)
     for (const run of this.pipelines.listAll()) {
       if (run.linked_session_id === sessionId) {
         run.linked_session_id = null
       }
     }
+    if (wsPath) {
+      try {
+        fs.rmSync(wsPath, { recursive: true, force: true })
+      } catch {
+        /* ignore cleanup errors */
+      }
+    }
     this.schedulePersist()
     return result
   }
 
-  getGpuLeases(): GpuLeaseView {
+  async getGpuLeases(forceRefresh = false): Promise<GpuLeaseView> {
     const owners: Record<string, string> = {}
     const ownerPipelines: Record<string, string | null> = {}
     const leases: Record<string, string[]> = {}
+    const runningContainerIds: string[] = []
+
     for (const s of this.sessions.values()) {
-      if (s.status === 'running' && s.gpu_ids.length > 0) {
-        leases[s.id] = [...s.gpu_ids]
-        for (const gpu of s.gpu_ids) {
-          owners[gpu] = s.id
-          ownerPipelines[gpu] = s.pipeline_run_id ?? null
+      if (s.status === 'running') {
+        if (s.container_id) runningContainerIds.push(s.container_id)
+        if (s.gpu_ids.length > 0) {
+          leases[s.id] = [...s.gpu_ids]
+          for (const gpu of s.gpu_ids) {
+            owners[gpu] = s.id
+            ownerPipelines[gpu] = s.pipeline_run_id ?? null
+          }
         }
       }
     }
 
-    const baseDevices = [
-      { id: '0', name: 'NVIDIA A100-SXM4-80GB', memory_gb: 80 },
-      { id: '1', name: 'NVIDIA A100-SXM4-80GB', memory_gb: 80 },
-      { id: '2', name: 'NVIDIA A100-SXM4-80GB', memory_gb: 80 },
-      { id: '3', name: 'NVIDIA A100-SXM4-80GB', memory_gb: 80 },
-    ]
-    const devices: GpuDeviceView[] = baseDevices.map((d) => ({
-      id: d.id,
-      name: d.name,
-      memory_gb: d.memory_gb,
-      busy: Boolean(owners[d.id]),
-      owner_session_id: owners[d.id] ?? null,
-      owner_pipeline_id: ownerPipelines[d.id] ?? null,
-    }))
-
-    return {
-      enabled: true,
+    const managedContainerPids = await this.dockerRuntime.collectManagedPids(runningContainerIds)
+    return this.gpuMonitor.buildLeaseView({
       owners,
+      ownerPipelines,
       leases,
-      devices,
-      device_count: devices.length,
-    }
+      managedContainerPids,
+      forceRefresh,
+    })
   }
 
   // -------------------------------------------------------------------------
-  // Command Execution & Streaming Logs
+  // Command Execution & Streaming Disk Logs
   // -------------------------------------------------------------------------
-  createTaskRecord(session: StoredSession, command: string, cwd: string): StoredTask {
+  private createTaskRecord(session: StoredSession, command: string, cwd: string): StoredTask {
     const id = newId('task')
     const now = nowIso()
+    const baseDir = session.workspace_path || path.join(this.dataDir, 'logs')
+    const logDir = path.join(baseDir, '.logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    const logFilePath = path.join(logDir, `${id}.log`)
+    fs.writeFileSync(logFilePath, '', 'utf-8')
+
     const task: StoredTask = {
       id,
       session_id: session.id,
@@ -1142,15 +1360,17 @@ export class ScientistStore {
       cwd,
       status: 'running',
       exit_code: null,
-      log_path: `${session.workspace_path ?? '/workspace'}/.logs/${id}.log`,
-      pgid: 10000 + Math.floor(Math.random() * 40000),
+      log_path: `/workspace/.logs/${id}.log`,
+      log_file_path: logFilePath,
+      pgid: null,
       started_at: now,
       finished_at: null,
       created_at: now,
       logChunks: [],
       logSize: 0,
       listeners: new Set(),
-      timer: null,
+      doneWaiters: new Set(),
+      execHandle: null,
     }
     this.tasks.set(id, task)
     return task
@@ -1158,107 +1378,169 @@ export class ScientistStore {
 
   appendTaskLog(task: StoredTask, text: string): void {
     const buf = Buffer.from(text, 'utf-8')
-    task.logChunks.push(buf)
+    if (buf.length === 0) return
+    try {
+      fs.appendFileSync(task.log_file_path, buf)
+    } catch {
+      /* ignore disk write failure */
+    }
     task.logSize += buf.length
+    if (task.logSize <= MAX_MEM_LOG_BYTES) {
+      task.logChunks.push(buf)
+    } else if (task.logChunks.length > 0) {
+      // Drop in-memory chunk cache for huge logs; disk remains canonical source
+      task.logChunks = []
+    }
     task.listeners.forEach((fn) => fn())
   }
 
   getTaskLogBuffer(task: StoredTask): Buffer {
+    if (task.logChunks.length > 0 && task.logSize <= MAX_MEM_LOG_BYTES) {
+      return Buffer.concat(task.logChunks)
+    }
+    try {
+      if (fs.existsSync(task.log_file_path)) {
+        return fs.readFileSync(task.log_file_path)
+      }
+    } catch {
+      /* ignore */
+    }
     return Buffer.concat(task.logChunks)
   }
 
-  private buildSimulatedLines(session: StoredSession, cmd: string, cwd: string): string[] {
-    const trimmed = cmd.trim()
-    const lines: string[] = [`\x1b[38;5;244m[${cwd}] $ ${trimmed}\x1b[0m\r\n`]
-    if (trimmed === 'pwd') {
-      lines.push(`${cwd}\r\n`)
-    } else if (trimmed.startsWith('ls')) {
-      const files = session.workspace.listRawFiles()
-      lines.push((files.length ? files.join('\r\n') : '(empty workspace)') + '\r\n')
-    } else if (trimmed.startsWith('echo ')) {
-      lines.push(trimmed.slice(5).replace(/^['"]|['"]$/g, '') + '\r\n')
-    } else if (trimmed === 'env') {
-      const env = session.effective_config.env ?? {}
-      for (const [k, v] of Object.entries(env)) {
-        lines.push(`${k}=${v}\r\n`)
+  private readTaskLogRange(task: StoredTask, offset: number, limit: number): {
+    totalSize: number
+    slice: Buffer
+    start: number
+    end: number
+  } {
+    if (fs.existsSync(task.log_file_path)) {
+      const stat = fs.statSync(task.log_file_path)
+      const totalSize = stat.size
+      const start = Math.max(0, Math.min(offset, totalSize))
+      const count = Math.max(0, Math.min(limit, totalSize - start))
+      if (count === 0) {
+        return { totalSize, slice: Buffer.alloc(0), start, end: start }
       }
-      lines.push(`CUDA_VISIBLE_DEVICES=${session.gpu_ids.join(',') || 'none'}\r\n`)
-    } else if (trimmed.startsWith('nvidia-smi')) {
-      lines.push('+-----------------------------------------------------------------------------+\r\n')
-      lines.push('| NVIDIA-SMI 550.54 (Container GPU View)        CUDA Version: 12.1            |\r\n')
-      const gpus = session.gpu_ids.length ? session.gpu_ids : ['none']
-      for (const gid of gpus) {
-        lines.push(`| GPU ${gid}: NVIDIA A100-SXM4-80GB | Mem: 11420MiB / 81920MiB | Util: 42%      |\r\n`)
-      }
-      lines.push('+-----------------------------------------------------------------------------+\r\n')
-    } else if (trimmed.startsWith('cat ')) {
-      const target = trimmed.slice(4).trim()
+      const fd = fs.openSync(task.log_file_path, 'r')
       try {
-        const view = session.workspace.viewFile(target, 1, 200)
-        lines.push(view.content.replace(/\n/g, '\r\n') + '\r\n')
-      } catch {
-        lines.push(`cat: ${target}: No such file or directory\r\n`)
+        const out = Buffer.allocUnsafe(count)
+        const bytesRead = fs.readSync(fd, out, 0, count, start)
+        return { totalSize, slice: out.subarray(0, bytesRead), start, end: start + bytesRead }
+      } finally {
+        fs.closeSync(fd)
       }
-    } else if (trimmed.includes('python') || trimmed.includes('pytest')) {
-      lines.push('Initializing container Python 3.11 environment...\r\n')
-      lines.push('Loaded workspace config: configs/exp.yaml\r\n')
-      lines.push('Step 1/3 | loss=1.204 | val_score=0.812\r\n')
-      lines.push('Step 2/3 | loss=0.985 | val_score=0.847\r\n')
-      lines.push('Step 3/3 | loss=0.842 | val_score=0.871\r\n')
-      lines.push('\x1b[32mCompleted successfully (exit_code=0)\x1b[0m\r\n')
-    } else {
-      lines.push(`[container:${session.container_id ?? 'sim'}] Executed command in container sandbox.\r\n`)
-      lines.push('\x1b[32mDone (exit_code=0)\x1b[0m\r\n')
     }
-    return lines
+    const full = Buffer.concat(task.logChunks)
+    const start = Math.max(0, Math.min(offset, full.length))
+    const end = Math.min(full.length, start + Math.max(0, limit))
+    return { totalSize: full.length, slice: full.subarray(start, end), start, end }
   }
 
-  execInSession(
-    sessionId: string,
-    payload: { cmd: string; cwd?: string; wait_ms?: number },
-  ): TaskSnapshot {
-    const session = this.requireSession(sessionId)
-    if (session.status !== 'running') {
+  private waitForTask(task: StoredTask, waitMs: number): Promise<void> {
+    if (task.status !== 'running' && task.status !== 'pending') {
+      return Promise.resolve()
+    }
+    if (waitMs <= 0) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const onDone = () => {
+        if (timer) clearTimeout(timer)
+        task.doneWaiters.delete(onDone)
+        resolve()
+      }
+      task.doneWaiters.add(onDone)
+      timer = setTimeout(onDone, waitMs)
+    })
+  }
+
+  private async startContainerExecTask(
+    session: StoredSession,
+    cmd: string,
+    cwd: string,
+    timeoutSec?: number,
+  ): Promise<StoredTask> {
+    if (session.status !== 'running' || !session.container_id) {
       throw new HttpError(409, `会话当前状态为 ${session.status}，无法执行命令`)
     }
-    const cwd = payload.cwd || session.effective_config.default_cwd || '/workspace'
-    const task = this.createTaskRecord(session, payload.cmd, cwd)
+    const alive = await this.dockerRuntime.isContainerRunning(session.container_id)
+    if (!alive) {
+      session.status = 'stopped'
+      session.gpu_ids = []
+      session.updated_at = nowIso()
+      this.schedulePersist()
+      throw new HttpError(409, `底层 Docker 容器已退出 (${session.container_id})，请重新启动实验容器`)
+    }
+
+    const task = this.createTaskRecord(session, cmd, cwd)
     this.addTimeline(session.project_id, session.id, 'exec_started', {
       task_id: task.id,
-      command: payload.cmd,
+      command: cmd,
       cwd,
     })
 
-    const lines = this.buildSimulatedLines(session, payload.cmd, cwd)
-    let index = 0
-    const emitNext = () => {
-      if (task.status !== 'running') return
-      if (index < lines.length) {
-        this.appendTaskLog(task, lines[index])
-        index += 1
-        task.timer = setTimeout(emitNext, 140)
-      } else {
-        task.timer = null
-        task.status = 'succeeded'
-        task.exit_code = 0
-        task.finished_at = nowIso()
+    this.appendTaskLog(task, `\x1b[38;5;244m[${cwd}] $ ${cmd.trim()}\x1b[0m\n`)
+
+    const handle = this.dockerRuntime.execInContainer({
+      containerId: session.container_id,
+      taskId: task.id,
+      cmd,
+      cwd,
+      env: session.effective_config.env ?? {},
+      shellPrefix: session.effective_config.shell_prefix,
+      timeoutSec: timeoutSec ?? session.effective_config.timeout_sec ?? 3600,
+      onChunk: (chunk) => {
+        this.appendTaskLog(task, chunk)
+      },
+      onExit: ({ exitCode, timedOut }) => {
+        task.execHandle = null
+        if (task.status === 'running') {
+          task.status = !timedOut && exitCode === 0 ? 'succeeded' : 'failed'
+          task.exit_code = exitCode ?? (timedOut ? -14 : 1)
+          task.finished_at = nowIso()
+          this.addTimeline(session.project_id, session.id, 'exec_finished', {
+            task_id: task.id,
+            command: task.command,
+            status: task.status,
+            exit_code: task.exit_code,
+          })
+          this.schedulePersist()
+        }
         task.listeners.forEach((fn) => fn())
-        this.addTimeline(session.project_id, session.id, 'exec_finished', {
-          task_id: task.id,
-          command: task.command,
-          status: task.status,
-          exit_code: task.exit_code,
-        })
-        this.schedulePersist()
-      }
-    }
+        task.doneWaiters.forEach((fn) => fn())
+      },
+    })
 
-    if (lines.length > 0) {
-      this.appendTaskLog(task, lines[0])
-      index = 1
-    }
-    task.timer = setTimeout(emitNext, 160)
+    task.pgid = handle.child.pid ?? null
+    task.execHandle = handle
+    this.schedulePersist()
+    return task
+  }
 
+  async execInSession(
+    sessionId: string,
+    payload: { cmd: string; cwd?: string; wait_ms?: number },
+  ): Promise<TaskSnapshot> {
+    const session = this.requireSession(sessionId)
+    const cwd = payload.cwd || session.effective_config.default_cwd || '/workspace'
+    const task = await this.startContainerExecTask(session, payload.cmd, cwd)
+    const waitMs =
+      typeof payload.wait_ms === 'number' && payload.wait_ms > 0
+        ? Math.min(payload.wait_ms, 15000)
+        : 350
+    await this.waitForTask(task, waitMs)
+    return this.toTaskSnapshot(task)
+  }
+
+  async execInSessionAndWait(
+    sessionId: string,
+    payload: { cmd: string; cwd?: string; timeoutSec?: number },
+  ): Promise<TaskSnapshot> {
+    const session = this.requireSession(sessionId)
+    const cwd = payload.cwd || session.effective_config.default_cwd || '/workspace'
+    const maxSec = payload.timeoutSec ?? session.effective_config.timeout_sec ?? 3600
+    const task = await this.startContainerExecTask(session, payload.cmd, cwd, maxSec)
+    await this.waitForTask(task, Math.max(maxSec * 1000, 1000))
     return this.toTaskSnapshot(task)
   }
 
@@ -1279,8 +1561,8 @@ export class ScientistStore {
   }
 
   toTaskSnapshot(task: StoredTask): TaskSnapshot {
-    const full = this.getTaskLogBuffer(task)
-    const tail = full.subarray(Math.max(0, full.length - 4096)).toString('utf-8')
+    const tailRange = this.readTaskLogRange(task, Math.max(0, task.logSize - 4096), 4096)
+    const tail = tailRange.slice.toString('utf-8')
     return {
       task_id: task.id,
       session_id: task.session_id,
@@ -1291,26 +1573,27 @@ export class ScientistStore {
       exit_code: task.exit_code,
       pgid: task.pgid,
       log_path: task.log_path,
-      next_offset: full.length,
+      next_offset: tailRange.totalSize,
       tail,
       started_at: task.started_at,
       finished_at: task.finished_at,
     }
   }
 
-  killTask(taskId: string): TaskKillResult {
+  async killTask(taskId: string): Promise<TaskKillResult> {
     const task = this.tasks.get(taskId)
     if (!task) throw new HttpError(404, `任务不存在: ${taskId}`)
-    if (task.timer) {
-      clearTimeout(task.timer)
-      task.timer = null
-    }
     const wasRunning = task.status === 'running'
     if (wasRunning) {
+      if (task.execHandle) {
+        await task.execHandle.kill()
+        task.execHandle = null
+      }
       task.status = 'killed'
       task.exit_code = -15
       task.finished_at = nowIso()
-      this.appendTaskLog(task, '\r\n\x1b[31m[SIGTERM] Task terminated by user.\x1b[0m\r\n')
+      this.appendTaskLog(task, '\n\x1b[31m[SIGTERM] Task terminated by user.\x1b[0m\n')
+      task.doneWaiters.forEach((fn) => fn())
       this.schedulePersist()
     }
     return {
@@ -1320,28 +1603,25 @@ export class ScientistStore {
       pgid: task.pgid,
       terminated: wasRunning,
       signal: wasRunning ? 'SIGTERM' : null,
-      reason: wasRunning ? '已向进程组发送 SIGTERM' : '任务已处于终态',
+      reason: wasRunning ? '已向容器进程组发送 SIGTERM' : '任务已处于终态',
     }
   }
 
   readTaskLogs(taskId: string, offset = 0, limit = 1024 * 1024): TaskLogsResponse {
     const task = this.tasks.get(taskId)
     if (!task) throw new HttpError(404, `任务不存在: ${taskId}`)
-    const full = this.getTaskLogBuffer(task)
-    const safeOffset = Math.max(0, Math.min(offset, full.length))
-    const end = Math.min(full.length, safeOffset + Math.max(1, limit))
-    const slice = full.subarray(safeOffset, end).toString('utf-8')
+    const { totalSize, slice, start, end } = this.readTaskLogRange(task, offset, Math.max(1, limit))
     const isTerminal = task.status !== 'running' && task.status !== 'pending'
     return {
       task_id: task.id,
       status: task.status,
       exit_code: task.exit_code,
       log_path: task.log_path,
-      data: slice,
-      offset: safeOffset,
+      data: slice.toString('utf-8'),
+      offset: start,
       next_offset: end,
-      eof: isTerminal && end >= full.length,
-      size: full.length,
+      eof: isTerminal && end >= totalSize,
+      size: totalSize,
     }
   }
 

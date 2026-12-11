@@ -52,20 +52,34 @@ const ipFilter = new DynamicIpFilter(store.dataDir)
 function createApiRouter(): express.Router {
   const router = express.Router()
 
-  router.get('/health', (req, res) => {
-    const clientIp = ipFilter.resolveClientIp(req)
-    const sec = ipFilter.getView(clientIp)
-    res.json({
-      status: 'ok',
-      sqlite_wal_enabled: true,
-      allowed_cidrs_count: sec.allowed_cidrs.length,
-      ip_whitelist_enabled: sec.enabled,
-      config_loaded: true,
-      journal_mode: 'atomic-json',
-      database: 'local-data-dir',
-      version: '0.4.0',
-      client_ip: clientIp,
-    })
+  router.get('/health', async (req, res, next) => {
+    try {
+      const clientIp = ipFilter.resolveClientIp(req)
+      const sec = ipFilter.getView(clientIp)
+      const [dockerHealth, gpuSnap] = await Promise.all([
+        store.dockerRuntime.checkHealth(),
+        store.gpuMonitor.probe(),
+      ])
+      res.json({
+        status: 'ok',
+        sqlite_wal_enabled: false,
+        storage_mode: 'atomic-json',
+        allowed_cidrs_count: sec.allowed_cidrs.length,
+        ip_whitelist_enabled: sec.enabled,
+        config_loaded: true,
+        journal_mode: 'atomic-json',
+        database: 'local-data-dir',
+        version: '0.4.0',
+        client_ip: clientIp,
+        docker_available: dockerHealth.docker_available,
+        docker_version: dockerHealth.docker_version,
+        docker_error: dockerHealth.docker_error,
+        nvidia_available: gpuSnap.nvidia_available,
+        gpu_count: gpuSnap.devices.length,
+      })
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.get('/auth/me', (req, res) => {
@@ -79,8 +93,13 @@ function createApiRouter(): express.Router {
     })
   })
 
-  router.get('/gpu-leases', (_req, res) => {
-    res.json(store.getGpuLeases())
+  router.get('/gpu-leases', async (req, res, next) => {
+    try {
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true'
+      res.json(await store.getGpuLeases(refresh))
+    } catch (err) {
+      next(err)
+    }
   })
 
   // -------------------------------------------------------------------------
@@ -119,6 +138,8 @@ function createApiRouter(): express.Router {
         base_url: String(body.base_url || stored?.base_url || ''),
         api_key: apiKey,
         model: String(body.model || stored?.model || ''),
+        http_proxy:
+          body.http_proxy !== undefined ? String(body.http_proxy) : (stored?.http_proxy ?? ''),
         timeout_sec: Number(body.timeout_sec ?? stored?.timeout_sec ?? 20),
       })
       res.json(result)
@@ -152,6 +173,15 @@ function createApiRouter(): express.Router {
     const name = String(req.query.name ?? '')
     store.deleteTemplate(name)
     res.json({ detail: `已删除容器模板: ${name}` })
+  })
+
+  router.get('/config/mount-policy', (_req, res) => {
+    res.json(store.mountPolicy.getView())
+  })
+
+  router.put('/config/mount-policy', (req, res) => {
+    const updated = store.mountPolicy.update(req.body?.allowed_roots)
+    res.json(updated)
   })
 
   // -------------------------------------------------------------------------
@@ -309,9 +339,13 @@ function createApiRouter(): express.Router {
     res.json({ items: all.slice(offset, offset + limit), total: all.length, limit, offset })
   })
 
-  router.post('/projects/:projectId/sessions', (req, res) => {
-    const created = store.createSession(req.params.projectId, req.body ?? {})
-    res.status(201).json(created)
+  router.post('/projects/:projectId/sessions', async (req, res, next) => {
+    try {
+      const created = await store.createSession(req.params.projectId, req.body ?? {})
+      res.status(201).json(created)
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.get('/sessions/:sessionId', (req, res) => {
@@ -319,13 +353,26 @@ function createApiRouter(): express.Router {
     res.json(store.toSessionDetail(session))
   })
 
-  router.post('/sessions/:sessionId/stop', (req, res) => {
-    const { remove_container = false, keep_workspace = true } = req.body ?? {}
-    res.json(store.stopSession(req.params.sessionId, Boolean(remove_container), Boolean(keep_workspace)))
+  router.post('/sessions/:sessionId/stop', async (req, res, next) => {
+    try {
+      const { remove_container = false, keep_workspace = true } = req.body ?? {}
+      const result = await store.stopSession(
+        req.params.sessionId,
+        Boolean(remove_container),
+        Boolean(keep_workspace),
+      )
+      res.json(result)
+    } catch (err) {
+      next(err)
+    }
   })
 
-  router.delete('/sessions/:sessionId', (req, res) => {
-    res.json(store.deleteSession(req.params.sessionId))
+  router.delete('/sessions/:sessionId', async (req, res, next) => {
+    try {
+      res.json(await store.deleteSession(req.params.sessionId))
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.get('/sessions/:sessionId/tasks', (req, res) => {
@@ -339,22 +386,30 @@ function createApiRouter(): express.Router {
     res.json({ items: all.slice(offset, offset + limit), total: all.length, limit, offset })
   })
 
-  router.post('/sessions/:sessionId/exec', (req, res) => {
-    const { cmd, cwd, wait_ms } = req.body ?? {}
-    if (!cmd || !String(cmd).trim()) {
-      res.status(422).json({ detail: '执行命令不能为空' })
-      return
+  router.post('/sessions/:sessionId/exec', async (req, res, next) => {
+    try {
+      const { cmd, cwd, wait_ms } = req.body ?? {}
+      if (!cmd || !String(cmd).trim()) {
+        res.status(422).json({ detail: '执行命令不能为空' })
+        return
+      }
+      const snapshot = await store.execInSession(req.params.sessionId, {
+        cmd: String(cmd),
+        cwd: cwd ? String(cwd) : undefined,
+        wait_ms: typeof wait_ms === 'number' ? wait_ms : undefined,
+      })
+      res.json(snapshot)
+    } catch (err) {
+      next(err)
     }
-    const snapshot = store.execInSession(req.params.sessionId, {
-      cmd: String(cmd),
-      cwd: cwd ? String(cwd) : undefined,
-      wait_ms: typeof wait_ms === 'number' ? wait_ms : undefined,
-    })
-    res.json(snapshot)
   })
 
-  router.post('/tasks/:taskId/kill', (req, res) => {
-    res.json(store.killTask(req.params.taskId))
+  router.post('/tasks/:taskId/kill', async (req, res, next) => {
+    try {
+      res.json(await store.killTask(req.params.taskId))
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.get('/tasks/:taskId/logs', (req, res) => {
@@ -420,9 +475,16 @@ function createApiRouter(): express.Router {
     res.json({ items: result.items, total: result.total, limit, offset })
   })
 
-  router.post('/projects/:projectId/pipelines', (req, res) => {
-    const detail = store.createPipelineWithContainerBinding(req.params.projectId, req.body ?? {})
-    res.status(201).json(detail)
+  router.post('/projects/:projectId/pipelines', async (req, res, next) => {
+    try {
+      const detail = await store.createPipelineWithContainerBinding(
+        req.params.projectId,
+        req.body ?? {},
+      )
+      res.status(201).json(detail)
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.get('/pipelines/:runId', (req, res) => {
@@ -474,13 +536,13 @@ function createApiRouter(): express.Router {
 
   router.post('/pipelines/:runId/:action', (req, res) => {
     const action = req.params.action
-    if (!['start', 'pause', 'resume', 'step', 'advance', 'cancel'].includes(action)) {
+    if (!['start', 'pause', 'resume', 'step', 'advance', 'cancel', 'retry'].includes(action)) {
       res.status(404).json({ detail: `未知控制动作: ${action}` })
       return
     }
     const updated = store.pipelines.control(
       req.params.runId,
-      action as 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel',
+      action as 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel' | 'retry',
     )
     res.json(store.pipelines.toView(updated))
   })
@@ -574,6 +636,9 @@ function createApiRouter(): express.Router {
 }
 
 async function startServer(): Promise<void> {
+  await store.reconcileContainers().catch((err) => {
+    console.warn('[ScientistTwo] Container reconciliation warning:', err)
+  })
   const app = express()
   app.set('trust proxy', true)
 

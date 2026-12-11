@@ -361,14 +361,9 @@ function AgentChatTab({
               </span>
               <span className="font-mono text-[10px] text-ink-500">{activeStep.role_id}</span>
               <span
-                className={cx(
-                  'chip text-[10px]',
-                  activeStep.execution_kind === 'live'
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                    : 'border-line bg-panel text-ink-500',
-                )}
+                className="chip border-emerald-500/40 bg-emerald-500/15 text-[10px] text-emerald-300"
               >
-                {activeStep.execution_kind === 'live' ? '真实端点' : '演练模式'}
+                真实端点
               </span>
               <span className="chip border-indigo-500/35 bg-indigo-500/15 font-mono text-[10px] text-indigo-300">
                 {activeStep.llm_profile_name || 'default'} / {activeStep.model}
@@ -1346,7 +1341,6 @@ function CreatePipelineModal({
   const [gpuLeases, setGpuLeases] = useState<GpuLeaseView | null>(null)
   const [budget, setBudget] = useState<PipelineBudgetConfig>(DEFAULT_BUDGET)
   const [groupProfiles, setGroupProfiles] = useState<Record<string, string>>({})
-  const [stubScriptText, setStubScriptText] = useState('')
 
   const profileNames = useMemo(
     () => (profiles.length > 0 ? profiles.map((item) => item.name) : (roles?.profiles ?? [])),
@@ -1362,7 +1356,6 @@ function CreatePipelineModal({
     setSelectedTemplate(templates[0]?.name ?? '')
     setImageOverride('')
     setBudget(DEFAULT_BUDGET)
-    setStubScriptText('')
     const seeded: Record<string, string> = {}
     ;(roles?.groups ?? []).forEach((group) => {
       seeded[group.key] = ''
@@ -1394,14 +1387,6 @@ function CreatePipelineModal({
   const submit = () => {
     const trimmed = title.trim()
     if (!trimmed) return
-    let stubScript: Record<string, unknown> | null = null
-    if (stubScriptText.trim()) {
-      try {
-        stubScript = JSON.parse(stubScriptText) as Record<string, unknown>
-      } catch {
-        stubScript = { __invalid__: true }
-      }
-    }
     const overrides: Record<string, string | null> = {}
     Object.entries(groupProfiles).forEach(([group, profile]) => {
       if (!profile) return
@@ -1431,7 +1416,6 @@ function CreatePipelineModal({
                 existing_session_id: existingSessionId || null,
               }
             : { mode: 'none' },
-      stub_script: stubScript,
     })
   }
 
@@ -1580,38 +1564,77 @@ function CreatePipelineModal({
 
               {gpuLeases && (
                 <div>
-                  <div className="mb-1 text-[10px] text-ink-500">
-                    分配 GPU（仅空闲卡可选，已占卡显示所属容器）
+                  <div className="mb-1 flex items-center justify-between text-[10px] text-ink-500">
+                    <span>分配 GPU（仅空闲卡可选，外部进程或平台占卡将自动禁选）</span>
+                    {selectedGpus.length > 0 && (
+                      <button
+                        type="button"
+                        className="text-sky-400 hover:underline"
+                        onClick={() => setSelectedGpus([])}
+                      >
+                        清空（使用 CPU）
+                      </button>
+                    )}
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-                    {(gpuLeases.devices ?? []).map((dev) => {
-                      const chosen = selectedGpus.includes(dev.id)
-                      return (
-                        <button
-                          key={dev.id}
-                          type="button"
-                          disabled={dev.busy}
-                          onClick={() => toggleGpu(dev.id)}
-                          className={cx(
-                            'rounded border px-2 py-1 text-left text-[10px] transition disabled:cursor-not-allowed disabled:opacity-45',
-                            chosen
-                              ? 'border-sky-400 bg-sky-500/20 text-sky-200'
-                              : 'border-line bg-panel text-ink-700 hover:border-slate-600',
-                          )}
-                        >
-                          <div className="flex items-center justify-between font-mono font-semibold">
-                            <span>GPU {dev.id}</span>
-                            <span className={dev.busy ? 'text-amber-400' : 'text-emerald-400'}>
-                              {dev.busy ? '占用中' : chosen ? '已选' : '空闲'}
-                            </span>
-                          </div>
-                          <div className="truncate text-[9px] text-ink-500">
-                            {dev.name} · {dev.memory_gb}G
-                          </div>
-                        </button>
-                      )
-                    })}
-                  </div>
+                  {!gpuLeases.nvidia_available ? (
+                    <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-200">
+                      NVIDIA 驱动未就绪：{gpuLeases.probe_error ?? 'nvidia-smi 不可用'}。请选择 CPU 模板（不选 GPU）或「纯研究无容器」。
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                      {(gpuLeases.devices ?? []).map((dev) => {
+                        const chosen = selectedGpus.includes(dev.id)
+                        const extHint =
+                          dev.external_busy && dev.external_processes.length > 0
+                            ? `PID ${dev.external_processes[0].pid} (${dev.external_processes[0].used_memory_mb}M)`
+                            : ''
+                        return (
+                          <button
+                            key={dev.id}
+                            type="button"
+                            disabled={dev.busy}
+                            onClick={() => toggleGpu(dev.id)}
+                            title={extHint || dev.name}
+                            className={cx(
+                              'rounded border px-2 py-1 text-left text-[10px] transition disabled:cursor-not-allowed disabled:opacity-45',
+                              chosen
+                                ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                                : 'border-line bg-panel text-ink-700 hover:border-slate-600',
+                            )}
+                          >
+                            <div className="flex items-center justify-between font-mono font-semibold">
+                              <span>GPU {dev.id}</span>
+                              <span
+                                className={
+                                  dev.busy_reason === 'external'
+                                    ? 'text-amber-300'
+                                    : dev.busy
+                                      ? 'text-sky-300'
+                                      : 'text-emerald-400'
+                                }
+                              >
+                                {dev.busy_reason === 'platform'
+                                  ? '平台占用'
+                                  : dev.busy_reason === 'external'
+                                    ? '外部占用'
+                                    : chosen
+                                      ? '已选'
+                                      : '空闲'}
+                              </span>
+                            </div>
+                            <div className="truncate text-[9px] text-ink-500">
+                              {dev.memory_used_mb}/{dev.memory_total_mb}M · {dev.name}
+                            </div>
+                            {extHint && (
+                              <div className="truncate font-mono text-[9px] text-amber-300">
+                                {extHint}
+                              </div>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1690,18 +1713,6 @@ function CreatePipelineModal({
               </label>
             ))}
           </div>
-        </details>
-
-        <details>
-          <summary className="cursor-pointer text-[11px] font-medium text-ink-700">
-            高级：Stub 演练脚本（JSON，可选 force_simulation / branch 参数）
-          </summary>
-          <textarea
-            className="input mt-1 h-20 resize-y font-mono text-[10px]"
-            value={stubScriptText}
-            onChange={(event) => setStubScriptText(event.target.value)}
-            placeholder={'{\n  "subset_verdict": "Engineer",\n  "peer_review_scores": [7.5, 8.6]\n}'}
-          />
         </details>
       </div>
     </Modal>
@@ -1897,10 +1908,6 @@ export function PipelinePage({
   const handleCreate = useCallback(
     async (payload: PipelineCreateRequest) => {
       if (!projectId) return
-      if (payload.stub_script && (payload.stub_script as Record<string, unknown>).__invalid__) {
-        toast.push('Stub 判决脚本不是合法 JSON', 'error')
-        return
-      }
       setCreating(true)
       try {
         const created = await createPipeline(projectId, payload)
@@ -1998,15 +2005,26 @@ export function PipelinePage({
           <Play className="h-3 w-3" /> 启动
         </button>
 
-        {(detail?.status === 'awaiting_review' || detail?.status === 'paused') && (
+        {detail?.status === 'paused' && detail?.error_message ? (
           <button
             type="button"
-            className="btn border-emerald-400/40 bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400 !py-1"
+            className="btn border-amber-400/50 bg-amber-500 font-semibold text-slate-950 hover:bg-amber-400 !py-1"
             disabled={!runId || busy}
-            onClick={() => void runAction('advance')}
+            onClick={() => void runAction('retry')}
           >
-            <Check className="h-3 w-3" /> 确认成果，放行下一 Agent
+            <RotateCcw className="h-3 w-3" /> 重试当前步骤
           </button>
+        ) : (
+          (detail?.status === 'awaiting_review' || detail?.status === 'paused') && (
+            <button
+              type="button"
+              className="btn border-emerald-400/40 bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400 !py-1"
+              disabled={!runId || busy}
+              onClick={() => void runAction('advance')}
+            >
+              <Check className="h-3 w-3" /> 确认成果，放行下一 Agent
+            </button>
+          )
         )}
 
         <button
@@ -2091,11 +2109,41 @@ export function PipelinePage({
       </div>
 
       {detail?.error_message && (
-        <div className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-200">
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-          <div>
-            <div className="font-semibold">执行失败</div>
-            <div className="break-all">{detail.error_message}</div>
+        <div className="flex flex-wrap items-start gap-2.5 rounded-md border border-rose-500/45 bg-rose-500/15 px-3 py-2.5 text-[11px] text-rose-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 font-semibold text-rose-100">
+              <span>实机执行异常 · 流水线已暂停</span>
+              {detail.failed_role_id && (
+                <span className="chip border-rose-400/40 bg-rose-500/20 font-mono text-[10px] text-rose-200">
+                  失败角色：{detail.failed_role_id}
+                </span>
+              )}
+            </div>
+            <div className="whitespace-pre-wrap break-all font-mono text-[11px] text-rose-200/95">
+              {detail.error_message}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {detail.status === 'paused' && (
+              <button
+                type="button"
+                className="btn border-amber-400/50 bg-amber-500 font-semibold text-slate-950 hover:bg-amber-400 !py-1"
+                disabled={busy}
+                onClick={() => void runAction('retry')}
+              >
+                <RotateCcw className="h-3 w-3" /> 重试当前步骤
+              </button>
+            )}
+            {detail.linked_session_id && (
+              <button
+                type="button"
+                className="btn !py-1"
+                onClick={() => setCenterTab('terminal')}
+              >
+                <TerminalIcon className="h-3 w-3" /> 查看容器终端
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -18,6 +18,8 @@ import type {
   LlmTestRequest,
   LlmTestResponse,
   MeResponse,
+  MountPolicyUpdate,
+  MountPolicyView,
   MountRule,
   PagedResponse,
   PipelineAgentModelsPatch,
@@ -60,6 +62,14 @@ export const fetchSecurityPolicy = () => request<SecurityPolicyView>('/api/v1/co
 
 export const updateSecurityPolicy = (payload: SecurityPolicyUpdate) =>
   request<SecurityPolicyView>('/api/v1/config/security', {
+    method: 'PUT',
+    json: payload,
+  })
+
+export const fetchMountPolicy = () => request<MountPolicyView>('/api/v1/config/mount-policy')
+
+export const updateMountPolicy = (payload: MountPolicyUpdate) =>
+  request<MountPolicyView>('/api/v1/config/mount-policy', {
     method: 'PUT',
     json: payload,
   })
@@ -349,7 +359,7 @@ export const getPipeline = (runId: string, eventsLimit = 400) =>
     query: { events_limit: eventsLimit },
   })
 
-export type PipelineAction = 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel'
+export type PipelineAction = 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel' | 'retry'
 
 export const controlPipeline = (runId: string, action: PipelineAction) =>
   request<PipelineView>(`/api/v1/pipelines/${runId}/${action}`, { method: 'POST' })

@@ -88,7 +88,7 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
     let rafId: number | null = null
 
     const term = new Terminal({
-      convertEol: false,
+      convertEol: true,
       disableStdin: true,
       cursorBlink: false,
       fontSize: 12,

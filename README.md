@@ -21,7 +21,8 @@
 
 ## 运行环境要求
 
-- **操作系统**：Linux（推荐 Ubuntu 20.04 / 22.04+）或 macOS
+- **操作系统**：Linux（推荐 Ubuntu 20.04 / 22.04+，需真实调度容器与 GPU 时建议 Linux + NVIDIA Driver + NVIDIA Container Toolkit）
+- **容器与 GPU 运行时**：Docker Engine（用户需具备访问 `/var/run/docker.sock` 权限）与 `nvidia-smi`
 - **Node.js**：`>= 18.0.0`（推荐 `v20 LTS` 或 `v22 LTS`）
 - **包管理器**：`npm`（随 Node.js 自带）
 
@@ -49,6 +50,8 @@ cp .env.example .env
 ```ini
 MOBIUS_API_KEY=sk-your-token-here
 SCIENTIST_DATA_DIR=./data
+ALLOWED_MOUNT_ROOTS=/data,./data/projects,/workspace
+GPU_EXTERNAL_BUSY_MIB=512
 PORT=3000
 HOST=0.0.0.0
 ```
@@ -122,8 +125,10 @@ npm start
 
 | 变量名 | 是否必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `MOBIUS_API_KEY` | 推荐填写 | 空 | 预置 `https://mobius.sea-group.org/v1` 下 `qwen4-35b-a3b` 与 `qwen3.8-27b` 端点的访问密钥。未配置时可直接在配置中心 UI 填写，未填写时流水线自动回退至确定性演练模式 |
-| `SCIENTIST_DATA_DIR` | 可选 | `./data` | 持久化根目录，存放 `state.json`、`security.json` 与日志 |
+| `MOBIUS_API_KEY` | 推荐填写 | 空 | 预置 `https://mobius.sea-group.org/v1` 下 `qwen4-35b-a3b` 与 `qwen3.8-27b` 端点的访问密钥。可在配置中心 UI 填写或切换为本地 Ollama/vLLM 端点；云端端点未配置有效密钥或调用失败时将严格暂停并展示报错 |
+| `SCIENTIST_DATA_DIR` | 可选 | `./data` | 持久化根目录，存放 `state.json`、`security.json`、`mount-policy.json`、`projects/` 与日志 |
+| `ALLOWED_MOUNT_ROOTS` | 可选 | `/data,./data/projects,/workspace` | 宿主机挂载目录白名单种子配置（逗号分隔），可在 **配置中心 -> 容器模板与 GPU** 中实时增删 |
+| `GPU_EXTERNAL_BUSY_MIB` | 可选 | `512` | 外部宿主机进程显存占用达到该阈值（MiB）时，实时标记对应 GPU 为外部占用并禁止冲突调度 |
 | `PORT` | 可选 | `3000` | HTTP 与 WebSocket 共用监听端口 |
 | `HOST` | 可选 | `0.0.0.0` | 监听网卡地址（设为 `0.0.0.0` 允许局域网/远端访问） |
 
@@ -196,8 +201,12 @@ server {
 ├── .env.example              # 环境变量模板
 ├── server.ts                 # Express + WebSocket + SPA 服务入口
 ├── server/
-│   ├── llmClient.ts          # OpenAI / Anthropic 流式调用与连通性检测
-│   ├── pipelineEngine.ts     # ScientistTwo 六阶段引擎、手动对话与 CoE 报告
+│   ├── dockerRuntime.ts      # 真实 Docker 容器与 setsid 进程组控制封装
+│   ├── gpuMonitor.ts         # nvidia-smi 真实 GPU 与外部进程显存探测
+│   ├── mountPolicy.ts        # 动态宿主机挂载目录白名单校验与持久化
+│   ├── fileStore.ts          # 宿主机项目工作区文件树与真实 Git 快照
+│   ├── llmClient.ts          # OpenAI / Anthropic 流式调用、代理与连通性检测
+│   ├── pipelineEngine.ts     # ScientistTwo 六阶段引擎、重试恢复与 CoE 报告
 │   ├── roles.ts              # 26 个子 Agent 定义与默认 System Prompt
 │   ├── security.ts           # 动态热加载 IP 白名单引擎
 │   ├── persistence.ts        # 原子文件落盘工具
@@ -206,6 +215,8 @@ server {
 └── data/                     # 运行时持久化目录 (SCIENTIST_DATA_DIR)
     ├── state.json            # 项目、任务、会话与配置快照
     ├── security.json         # 动态 IP 白名单策略
+    ├── mount-policy.json     # 动态宿主机挂载目录白名单
+    ├── projects/             # 真实宿主机工作区与 Git 仓库
     ├── server.pid            # 后台进程 PID (由 deploy.sh 管理)
     └── server.log            # 服务运行日志
 ```
