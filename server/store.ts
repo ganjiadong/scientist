@@ -20,6 +20,7 @@ import type {
   LLMProfileView,
   PipelineCreateRequest,
   PipelineDetailResponse,
+  PipelineInputResponse,
   PipelineStepArtifact,
   PipelineUpdateRequest,
   ProjectContainerSpec,
@@ -224,6 +225,13 @@ export class ScientistStore {
       getTaskSharedFiles: (run) => this.getTaskWorkspace(run.id).listRawFiles(),
       onTaskStepSaved: (run, step) => this.saveTaskStepArtifact(run, step),
       onTaskCoeSaved: (run, report) => this.saveTaskCoeArtifact(run, report),
+      onGoalSaved: (_run, goal) => {
+        try {
+          this.db.upsertPipelineGoal(goal)
+        } catch (err) {
+          console.error('[Paper Factory] Failed to persist pipeline goal:', err)
+        }
+      },
       onTaskResetWorkspace: (run, cleanCodeWorkspace) =>
         this.resetTaskWorkspaceDir(run, Boolean(cleanCodeWorkspace)),
       onLogAppended: (runId, entry) => {
@@ -640,6 +648,9 @@ export class ScientistStore {
 
     const loadedPipes = this.db.loadPipelines()
     this.pipelines.loadSerialized(loadedPipes)
+    // R2B：goal 表回填（以 state.goal 为准；表用于审计/独立查询）
+    const storedGoals = this.db.loadPipelineGoals()
+    const goalByPipe = new Map(storedGoals.map((goal) => [goal.pipeline_id, goal]))
     for (const run of this.pipelines.listAll()) {
       const proj = this.projects.get(run.project_id)
       if (proj) {
@@ -647,6 +658,10 @@ export class ScientistStore {
         if (!run.linked_session_id && proj.container_session_id) {
           run.linked_session_id = proj.container_session_id
         }
+      }
+      if (!run.state.goal) {
+        const stored = goalByPipe.get(run.id)
+        if (stored) run.state.goal = stored
       }
     }
   }
@@ -2610,9 +2625,42 @@ export class ScientistStore {
 
     const serialized = this.pipelines.serializeOne(pipe.id)
     if (serialized) this.db.upsertPipelineRecord(serialized)
+    // R2B：goal 落 pipeline_goals（objective 超限的拒绝已在 engine.create 抛 422）
+    if (pipe.state.goal) {
+      try {
+        this.db.upsertPipelineGoal(pipe.state.goal)
+      } catch (err) {
+        console.error('[Paper Factory] Failed to persist pipeline goal:', err)
+      }
+    }
     this.db.upsertSession(this.toDbSessionRow(sess))
 
     return this.pipelines.toDetail(pipe, this.getGlobalBindingsRecord())
+  }
+
+  /** R2B · steer 入口（POST /api/v1/pipelines/:id/input） */
+  submitPipelineInput(
+    runId: string,
+    payload: { text: string; kind?: 'user_message' | 'system_note' | 'goal_update' },
+  ): PipelineInputResponse {
+    const run = this.pipelines.get(runId)
+    if (!run) throw new HttpError(404, `流水线任务不存在: ${runId}`)
+    const res = this.pipelines.submitPipelineInput(runId, payload)
+    try {
+      if (res.run.state.goal) this.db.upsertPipelineGoal(res.run.state.goal)
+      const serialized = this.pipelines.serializeOne(runId)
+      if (serialized) this.db.upsertPipelineRecord(serialized)
+    } catch (err) {
+      console.error('[Paper Factory] Failed to persist pipeline input:', err)
+    }
+    return {
+      run_id: runId,
+      input_id: res.input.input_id,
+      kind: res.input.kind,
+      reopened: res.reopened,
+      queue_length: res.queue_length,
+      status: res.run.status,
+    }
   }
 
   updatePipeline(runId: string, payload: PipelineUpdateRequest): PipelineDetailResponse {

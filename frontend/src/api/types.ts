@@ -608,6 +608,10 @@ export type PipelineStatus =
   | 'failed'
   | 'cancelled'
   | 'no_improvement'
+  /** R2B：goal=blocked 的 run 级投影（需要用户干预才能继续） */
+  | 'blocked'
+  /** R2B：goal=usage_limited / budget_limited 的 run 级投影 */
+  | 'budget_exhausted'
 
 export interface AgentChatMessage {
   id: string
@@ -761,6 +765,75 @@ export interface CoeAuditReport {
   issues: string[]
 }
 
+// ---------------------------------------------------------------------------
+// R2B · goal / plan / steer 视图（只增字段）
+// ---------------------------------------------------------------------------
+
+export type GoalStatusView =
+  | 'active'
+  | 'paused'
+  | 'blocked'
+  | 'usage_limited'
+  | 'budget_limited'
+  | 'complete'
+
+export type AcceptanceKindView =
+  | 'node_succeeded'
+  | 'metric_at_least'
+  | 'integrity_passed'
+  | 'user_approved'
+
+export interface PipelineAcceptanceCriterionView {
+  id: string
+  kind: AcceptanceKindView
+  spec: Record<string, unknown>
+  satisfied: boolean
+  satisfied_by?: string
+}
+
+/** 线程级 goal（宿主维护；模型只能声明完成/阻塞） */
+export interface PipelineGoalView {
+  goal_id: string
+  pipeline_id: string
+  objective: string
+  status: GoalStatusView
+  acceptance: PipelineAcceptanceCriterionView[]
+  token_budget: number | null
+  tokens_used: number
+  time_budget_sec: number | null
+  time_used_seconds: number
+  created_at: string
+  updated_at: string
+}
+
+export interface PipelinePlanItemView {
+  step: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+export interface PipelineTurnInputView {
+  input_id: string
+  kind: 'user_message' | 'system_note' | 'goal_update'
+  text: string
+  consumed: boolean
+  created_at?: string
+}
+
+export interface PipelineInputRequest {
+  text: string
+  kind?: 'user_message' | 'system_note' | 'goal_update'
+}
+
+export interface PipelineInputResponse {
+  run_id: string
+  input_id: string
+  kind: 'user_message' | 'system_note' | 'goal_update'
+  /** 是否重开了同一 attempt（手动模式 awaiting_review） */
+  reopened: boolean
+  queue_length: number
+  status: PipelineStatus
+}
+
 export interface PipelineStateSnapshot {
   status: PipelineStatus
   execution_mode: PipelineExecutionMode
@@ -790,6 +863,14 @@ export interface PipelineStateSnapshot {
   finished_reason: string | null
   failed_role_id: string | null
   error_message: string | null
+  /** R2B：goal 镜像（宿主维护的状态机与预算用量） */
+  goal?: PipelineGoalView | null
+  /** R2B：最近一次 update_plan 的镜像（前端展示 plan 进度） */
+  plan?: PipelinePlanItemView[]
+  /** R2B：goal 注入差量签名（只在 status/acceptance/budget 变化时重新注入） */
+  goal_context_signature?: string | null
+  /** R2B：宿主记录的显式用户批准（acceptance: user_approved 用） */
+  goal_approvals?: string[]
 }
 
 export interface PipelineDetailResponse extends PipelineView {
@@ -805,6 +886,14 @@ export interface PipelineDetailResponse extends PipelineView {
   state: PipelineStateSnapshot
   progress: PipelineProgressView
   events: PipelineEventView[]
+  /** R2B：goal 视图（只增字段） */
+  goal?: PipelineGoalView | null
+  /** R2B：plan 进度镜像（只增字段） */
+  plan?: PipelinePlanItemView[]
+  /** R2B：steer 队列里未消费的输入条数（只增字段） */
+  pending_input_count?: number
+  /** R2B：运行档位（approval_policy / sandbox_mode，只增字段） */
+  runtime_profile?: { approval_policy: string; sandbox_mode: string; name?: string }
 }
 
 export interface PipelineListResponse {

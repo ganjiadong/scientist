@@ -51,6 +51,7 @@ import {
   pipelinePatchFile,
   pipelineViewFile,
   restartPipeline,
+  submitPipelineInput,
   updatePipeline,
   type PipelineAction,
 } from '../api'
@@ -142,6 +143,10 @@ const STATUS_STYLE: Record<string, string> = {
   failed: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
   cancelled: 'border-line bg-surface text-ink-500',
   no_improvement: 'border-orange-500/40 bg-orange-500/15 text-orange-300',
+  /** R2B：goal=blocked 的 run 级投影 */
+  blocked: 'border-rose-500/45 bg-rose-500/20 text-rose-200',
+  /** R2B：goal=usage_limited / budget_limited 的 run 级投影 */
+  budget_exhausted: 'border-orange-500/45 bg-orange-500/15 text-orange-200',
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -153,6 +158,8 @@ const STATUS_LABEL: Record<string, string> = {
   failed: '已失败',
   cancelled: '已取消',
   no_improvement: '无改进终止',
+  blocked: '目标阻塞（待用户干预）',
+  budget_exhausted: '预算耗尽（优雅停止）',
 }
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -216,6 +223,142 @@ function previewToolArgs(args: Record<string, unknown> | undefined, maxChars = 3
   } catch {
     return '{...}'
   }
+}
+
+// ---------------------------------------------------------------------------
+// R2B · 目标（goal）卡片：objective / status / acceptance 勾选 / budget 用量 / plan 进度
+// ---------------------------------------------------------------------------
+function GoalCard({
+  detail,
+  busy,
+  onSubmitInput,
+}: {
+  detail: PipelineDetailResponse
+  busy: boolean
+  onSubmitInput: (text: string) => void
+}) {
+  const [draft, setDraft] = useState('')
+  const goal = detail.goal ?? detail.state.goal ?? null
+  const plan = detail.plan ?? detail.state.plan ?? []
+  const planDone = plan.filter((item) => item.status === 'completed').length
+  const awaiting = detail.status === 'awaiting_review'
+
+  if (!goal) return null
+
+  const submit = (): void => {
+    const text = draft.trim()
+    if (!text) return
+    onSubmitInput(text)
+    setDraft('')
+  }
+
+  return (
+    <div className="rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-[11px] text-ink-100">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-semibold text-violet-200">目标（goal）</span>
+        <span className={cx('chip font-mono text-[10px]', goal.status === 'complete'
+          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+          : goal.status === 'active'
+            ? 'border-sky-500/35 bg-sky-500/15 text-sky-300'
+            : 'border-rose-500/40 bg-rose-500/15 text-rose-200')}>
+          {goal.status}
+        </span>
+        <span className="chip border-line bg-surface font-mono text-[10px] tabular-nums">
+          tokens {goal.tokens_used}
+          {goal.token_budget === null ? ' / ∞' : ` / ${goal.token_budget}`}
+        </span>
+        <span className="chip border-line bg-surface font-mono text-[10px] tabular-nums">
+          time {goal.time_used_seconds}s
+          {goal.time_budget_sec === null ? ' / ∞' : ` / ${goal.time_budget_sec}s`}
+        </span>
+        {plan.length > 0 && (
+          <span className="chip border-sky-500/35 bg-sky-500/15 font-mono text-[10px] text-sky-300 tabular-nums">
+            plan {planDone}/{plan.length}
+          </span>
+        )}
+        {detail.pending_input_count ? (
+          <span className="chip border-amber-500/40 bg-amber-500/15 font-mono text-[10px] text-amber-200">
+            steer 队列 {detail.pending_input_count}
+          </span>
+        ) : null}
+        {detail.runtime_profile && (
+          <span className="ml-auto font-mono text-[10px] text-ink-500">
+            档位 approval={detail.runtime_profile.approval_policy} · sandbox={detail.runtime_profile.sandbox_mode}
+          </span>
+        )}
+      </div>
+
+      <div className="mt-1.5 break-all font-mono text-[11px] text-ink-700" title={goal.objective}>
+        {goal.objective.length > 400 ? `${goal.objective.slice(0, 400)}…` : goal.objective}
+      </div>
+
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="text-ink-500">验收条件（宿主判定）：</span>
+        {goal.acceptance.map((criterion) => (
+          <span
+            key={criterion.id}
+            className={cx(
+              'chip font-mono text-[10px]',
+              criterion.satisfied
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                : 'border-line bg-surface text-ink-500',
+            )}
+            title={criterion.satisfied_by ? `证据：${criterion.satisfied_by}` : '尚未满足'}
+          >
+            {criterion.satisfied ? '☑' : '☐'} {criterion.kind}
+            {typeof criterion.spec.node === 'string' ? `: ${criterion.spec.node}` : ''}
+            {typeof criterion.spec.metric === 'string'
+              ? `: ${criterion.spec.metric} >= ${String(criterion.spec.min ?? '?')}`
+              : ''}
+          </span>
+        ))}
+      </div>
+
+      {plan.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-ink-500">
+          {plan.map((item, index) => (
+            <span
+              key={`${item.step}_${index}`}
+              className={cx(
+                'chip font-mono',
+                item.status === 'completed'
+                  ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                  : item.status === 'in_progress'
+                    ? 'border-sky-500/35 bg-sky-500/15 text-sky-300'
+                    : 'border-line bg-surface text-ink-500',
+              )}
+            >
+              {item.status === 'completed' ? '☑' : item.status === 'in_progress' ? '◐' : '☐'} {item.step}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {awaiting && (
+        <div className="mt-2 flex items-end gap-1.5">
+          <textarea
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) submit()
+            }}
+            rows={2}
+            placeholder="在此继续追问 / 追加指令：会在同一 attempt 内重开执行（保留工具历史与 plan），点「放行」才提交本节点"
+            className="min-h-[46px] flex-1 resize-y rounded-md border border-line bg-panel px-2 py-1.5 font-mono text-[11px] text-ink-100 outline-none placeholder:text-ink-500"
+          />
+          <button
+            type="button"
+            className="btn border-violet-400/50 bg-violet-500 !py-1 font-semibold text-slate-950 hover:bg-violet-400"
+            disabled={busy || !draft.trim()}
+            onClick={submit}
+            title="发送给当前节点（Ctrl/Cmd+Enter）"
+          >
+            继续追问
+          </button>
+        </div>
+      )}
+    </div>
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1913,6 +2056,29 @@ export function PipelinePage({
     [runId, toast, loadDetail],
   )
 
+  /** R2B · steer：把手动模式下用户的追问作为 TurnInput 投递给当前节点（重开同一 attempt） */
+  const handleSubmitInput = useCallback(
+    async (text: string) => {
+      if (!runId) return
+      setChatBusy(true)
+      try {
+        const res = await submitPipelineInput(runId, { text, kind: 'user_message' })
+        toast.push(
+          res.reopened
+            ? '已重开当前节点继续执行（保留工具历史与 plan）'
+            : `已入队（队列 ${res.queue_length}），Agent 会在下一个工具批次边界处理`,
+          'success',
+        )
+        await loadDetail(runId)
+      } catch (error) {
+        toast.push(errorText(error), 'error')
+      } finally {
+        setChatBusy(false)
+      }
+    },
+    [runId, toast, loadDetail],
+  )
+
   const switchModels = useCallback(
     async (
       payload:
@@ -2330,6 +2496,8 @@ export function PipelinePage({
               </span>
             )}
           </div>
+
+          <GoalCard detail={detail} busy={chatBusy || busy} onSubmitInput={(text) => void handleSubmitInput(text)} />
 
           <div className="flex min-h-0 flex-1 gap-2.5">
             {/* 左中工作区：4 页签切换 */}

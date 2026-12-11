@@ -623,6 +623,25 @@ function createApiRouter(): express.Router {
     }
   })
 
+  // R2B · steer：向正在运行 / 等待审阅的节点投递输入（user_message / system_note / goal_update）
+  router.post('/pipelines/:runId/input', (req, res, next) => {
+    try {
+      const text = String(req.body?.text ?? '')
+      const rawKind = req.body?.kind
+      const kind =
+        rawKind === 'system_note' || rawKind === 'goal_update' || rawKind === 'user_message'
+          ? (rawKind as 'user_message' | 'system_note' | 'goal_update')
+          : undefined
+      const result = store.submitPipelineInput(req.params.runId, {
+        text,
+        ...(kind ? { kind } : {}),
+      })
+      res.status(202).json(result)
+    } catch (err) {
+      next(err)
+    }
+  })
+
   router.post('/pipelines/:runId/:action', (req, res) => {
     const action = req.params.action
     if (!['start', 'pause', 'resume', 'step', 'advance', 'cancel', 'retry'].includes(action)) {

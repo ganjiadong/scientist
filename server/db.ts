@@ -16,6 +16,7 @@ import type {
   TimelineEventView,
 } from '../frontend/src/api/types'
 import type { SerializedPipelineRecord } from './pipelineEngine'
+import type { PipelineGoal } from './pipeline/goal'
 
 export interface DbProfileRow extends LLMProfileView {
   raw_api_key: string
@@ -300,6 +301,21 @@ export class PaperFactoryDb {
         FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS pipeline_goals (
+        goal_id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        status TEXT NOT NULL,
+        acceptance_json TEXT NOT NULL,
+        token_budget INTEGER,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        time_budget_sec INTEGER,
+        time_used_seconds INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
+      );
+
       CREATE INDEX IF NOT EXISTS idx_proposals_project ON proposals(project_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
       CREATE INDEX IF NOT EXISTS idx_exec_tasks_session ON exec_tasks(session_id, created_at);
@@ -307,6 +323,7 @@ export class PaperFactoryDb {
       CREATE INDEX IF NOT EXISTS idx_pipelines_project ON pipelines(project_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_pipeline_steps_pipe ON pipeline_steps(pipeline_id, step_index);
       CREATE INDEX IF NOT EXISTS idx_pipeline_events_pipe ON pipeline_events(pipeline_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_pipeline_goals_pipe ON pipeline_goals(pipeline_id);
     `)
   }
 
@@ -885,6 +902,79 @@ export class PaperFactoryDb {
   // -------------------------------------------------------------------------
   // Pipelines, Steps, Logs, Events
   // -------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // R2B · pipeline_goals（线程级 goal；不删不改旧表）
+  // ---------------------------------------------------------------------------
+
+  upsertPipelineGoal(goal: PipelineGoal): void {
+    this.db
+      .prepare(
+        `INSERT INTO pipeline_goals (goal_id, pipeline_id, objective, status, acceptance_json, token_budget, tokens_used, time_budget_sec, time_used_seconds, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(goal_id) DO UPDATE SET
+           objective = excluded.objective,
+           status = excluded.status,
+           acceptance_json = excluded.acceptance_json,
+           token_budget = excluded.token_budget,
+           tokens_used = excluded.tokens_used,
+           time_budget_sec = excluded.time_budget_sec,
+           time_used_seconds = excluded.time_used_seconds,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        sqlStr(goal.goal_id),
+        sqlStr(goal.pipeline_id),
+        sqlStr(goal.objective),
+        sqlStr(goal.status, 'active'),
+        JSON.stringify(goal.acceptance ?? []),
+        sqlOptNum(goal.token_budget),
+        sqlNum(goal.tokens_used, 0),
+        sqlOptNum(goal.time_budget_sec),
+        sqlNum(goal.time_used_seconds, 0),
+        sqlStr(goal.created_at),
+        sqlStr(goal.updated_at),
+      )
+  }
+
+  loadPipelineGoals(): PipelineGoal[] {
+    const rows = this.db
+      .prepare('SELECT * FROM pipeline_goals ORDER BY created_at ASC')
+      .all() as Array<Record<string, unknown>>
+    return rows.map((r) => ({
+      goal_id: String(r.goal_id),
+      pipeline_id: String(r.pipeline_id),
+      objective: String(r.objective ?? ''),
+      status: String(r.status ?? 'active') as PipelineGoal['status'],
+      acceptance: safeJsonParse(String(r.acceptance_json ?? '[]'), []),
+      token_budget: sqlOptNum(r.token_budget),
+      tokens_used: sqlNum(r.tokens_used, 0),
+      time_budget_sec: sqlOptNum(r.time_budget_sec),
+      time_used_seconds: sqlNum(r.time_used_seconds, 0),
+      created_at: String(r.created_at ?? ''),
+      updated_at: String(r.updated_at ?? ''),
+    }))
+  }
+
+  getPipelineGoal(pipelineId: string): PipelineGoal | null {
+    const row = this.db
+      .prepare('SELECT * FROM pipeline_goals WHERE pipeline_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(sqlStr(pipelineId)) as Record<string, unknown> | undefined
+    if (!row) return null
+    return {
+      goal_id: String(row.goal_id),
+      pipeline_id: String(row.pipeline_id),
+      objective: String(row.objective ?? ''),
+      status: String(row.status ?? 'active') as PipelineGoal['status'],
+      acceptance: safeJsonParse(String(row.acceptance_json ?? '[]'), []),
+      token_budget: sqlOptNum(row.token_budget),
+      tokens_used: sqlNum(row.tokens_used, 0),
+      time_budget_sec: sqlOptNum(row.time_budget_sec),
+      time_used_seconds: sqlNum(row.time_used_seconds, 0),
+      created_at: String(row.created_at ?? ''),
+      updated_at: String(row.updated_at ?? ''),
+    }
+  }
+
   loadPipelines(): SerializedPipelineRecord[] {
     const pipeRows = this.db.prepare('SELECT * FROM pipelines ORDER BY created_at DESC').all() as Array<
       Record<string, unknown>

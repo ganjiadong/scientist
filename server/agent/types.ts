@@ -59,6 +59,10 @@ export interface AgentBudget {
   maxToolOutputBytes: number
   /** 同一工具连续失败 5 次 → 中断 */
   maxConsecutiveFailures: number
+  /** R2B：plan 未完成时注入 continuation 的上限（触顶 → 等价 report_blocked） */
+  continuationMax: number
+  /** R2B：goal acceptance 未满足时注入 continuation 的上限 */
+  goalContinuationMax: number
 }
 
 /** 规格 §3.7 默认值（表驱动，便于 R5 覆盖） */
@@ -69,13 +73,17 @@ export const DEFAULT_AGENT_BUDGETS: Record<ToolRoleGroup, AgentBudget> = {
     maxWallClockMs: 10 * 60 * 1000,
     maxToolOutputBytes: 400 * 1024,
     maxConsecutiveFailures: 5,
+    continuationMax: 3,
+    goalContinuationMax: 5,
   },
   coding: {
-    maxTurns: 24,
+    maxTurns: 40,
     maxToolCalls: 60,
     maxWallClockMs: 20 * 60 * 1000,
     maxToolOutputBytes: 400 * 1024,
     maxConsecutiveFailures: 5,
+    continuationMax: 3,
+    goalContinuationMax: 5,
   },
   review: {
     maxTurns: 12,
@@ -83,6 +91,8 @@ export const DEFAULT_AGENT_BUDGETS: Record<ToolRoleGroup, AgentBudget> = {
     maxWallClockMs: 6 * 60 * 1000,
     maxToolOutputBytes: 400 * 1024,
     maxConsecutiveFailures: 5,
+    continuationMax: 3,
+    goalContinuationMax: 5,
   },
   writing: {
     maxTurns: 12,
@@ -90,6 +100,8 @@ export const DEFAULT_AGENT_BUDGETS: Record<ToolRoleGroup, AgentBudget> = {
     maxWallClockMs: 10 * 60 * 1000,
     maxToolOutputBytes: 400 * 1024,
     maxConsecutiveFailures: 5,
+    continuationMax: 3,
+    goalContinuationMax: 5,
   },
 }
 
@@ -296,6 +308,8 @@ export interface AgentToolState {
   plan_explanation?: string
   /** B 波 exec_command 记录后台任务 id，步骤结束时清理 */
   background_task_ids: string[]
+  /** R2B：`report_blocked` 写入的阻塞声明（宿主校验后才置 goal=blocked） */
+  blocked_request?: { reason: string; needs: string }
 }
 
 export interface ToolContext {
@@ -352,12 +366,14 @@ export interface PipelineRunRef {
   stage?: number | null
 }
 
-/** R2B steer 队列条目（README §4.4 命名；R2 只留空实现） */
+/** R2B steer 队列条目（README §4.4 命名；只在工具 batch 之间 drain） */
 export interface TurnInput {
   input_id: string
   kind: 'user_message' | 'system_note' | 'goal_update'
   text: string
   consumed: boolean
+  /** 只增字段：入队时间（§4.4） */
+  created_at?: string
 }
 
 /** R2 由调用方用现 getTaskSummary 等拼出；R5 换成真装配 */
@@ -376,6 +392,44 @@ export type AgentLlmCall = (
   options: LlmCallOptions,
 ) => Promise<LlmResult>
 
+/**
+ * R2B：goal 的只读视图（由 server/pipeline/goal.ts 生成）。
+ * agentLoop 只读它做收敛判定，不修改 goal 状态（状态只由宿主迁移）。
+ */
+export interface AgentGoalView {
+  goal_id: string
+  objective: string
+  status: string
+  acceptance: Array<{
+    id: string
+    kind: string
+    spec: Record<string, unknown>
+    satisfied: boolean
+    satisfied_by?: string
+  }>
+  token_budget?: number | null
+  tokens_used?: number
+  time_budget_sec?: number | null
+  time_used_seconds?: number
+}
+
+/** R2B：自停时的审阅快照（手动模式重开 attempt 用） */
+export interface AgentReviewSnapshot {
+  payload: Record<string, unknown> | null
+  plan: PlanItem[]
+  tool_calls: ToolCallRecord[]
+  usage: LlmUsage
+  turns: number
+  last_text: string
+}
+
+/**
+ * R2B：节点边界审阅闸门（只在 manual 模式注入）。
+ * - 'continue'：用户在同一 attempt 内追加了输入 → 继续采样（tool 历史与 plan 保留）
+ * - 'finish'：用户放行（advance）或无输入可等 → 正常结束本 attempt
+ */
+export type AgentReviewGate = (snapshot: AgentReviewSnapshot) => Promise<'continue' | 'finish'>
+
 export interface AgentStepInput {
   run: PipelineRunRef
   role: RoleManifest
@@ -392,13 +446,21 @@ export interface AgentStepInput {
   cfg: LlmCallConfig
   /** 工作区实例（B 波传 DiskFileWorkspace） */
   workspace: AgentWorkspaceLike
-  /** 注入底层 LLM 调用（测试用假 LLM；缺省 R1 `callLlm`） */
+  /** 注入底层 LLM 调用（测试用假 LLM；缺省 R1 callLlm） */
   llmCall?: AgentLlmCall
   cwd?: string
   /** 宿主注入的容器执行能力（B 波由 store 提供；缺省时 exec 类工具返回 tool_error） */
   exec?: AgentExecCapability
-  /** R2B steer 队列接缝；R2 传空/不传 */
+  /** R2B steer 队列接缝（宿主持有同一数组，drain 后就地删除） */
   pendingInput?: TurnInput[]
+  /** R2B goal 视图：自停前检查 acceptance（缺省不检查） */
+  goal?: AgentGoalView
+  /** R2B 手动审阅闸门（缺省=全自动，自停即结束） */
+  reviewGate?: AgentReviewGate
+  /** R2B 阻塞声明的宿主校验（缺省=接受，便于独立测试） */
+  onBlockedRequest?: (
+    request: { reason: string; needs: string },
+  ) => { accepted: boolean; detail?: string } | Promise<{ accepted: boolean; detail?: string }>
   temperature?: number
   maxTokens?: number
   onToken?: (chunk: string) => void
@@ -406,10 +468,10 @@ export interface AgentStepInput {
   onFinish?: (payload: Record<string, unknown> | null) => void | Promise<void>
 }
 
-export type AgentFinishReason = 'self_stop' | 'submit_result' | 'finish'
+export type AgentFinishReason = 'self_stop' | 'submit_result' | 'finish' | 'report_blocked'
 
 export interface AgentStepError {
-  kind: 'budget' | 'no_progress' | 'aborted' | 'llm' | 'invalid_payload'
+  kind: 'budget' | 'no_progress' | 'aborted' | 'llm' | 'invalid_payload' | 'blocked'
   message: string
 }
 
@@ -426,6 +488,10 @@ export interface AgentStepResult {
   plan?: PlanItem[]
   /** 最后一条 assistant 文本，便于诊断 */
   last_text?: string
+  /** R2B：宿主已接受（或 continuation 触顶等价）的阻塞声明 */
+  blocked_request?: { reason: string; needs: string }
+  /** R2B：手动模式下同一 attempt 被重开的次数 */
+  review_reopens?: number
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +526,18 @@ export type AgentEvent =
   | { type: 'policy_pending'; call_id: string; name: string; justification: string }
   | { type: 'policy_forbidden'; call_id: string; name: string; justification: string }
   | { type: 'plan_updated'; explanation?: string; plan: PlanItem[] }
+  | { type: 'blocked_requested'; reason: string; needs: string }
+  | { type: 'user_input_consumed'; input_id: string; kind: TurnInput['kind'] }
+  | {
+      /** plan / acceptance 未满足而注入 continuation（触顶 → 等价 report_blocked） */
+      type: 'goal_continuation'
+      kind: 'plan' | 'goal'
+      attempt: number
+      limit: number
+    }
+  | { type: 'review_requested'; turns: number; tool_calls: number; payload_ready: boolean }
+  | { type: 'review_reopened'; reopens: number }
+  | { type: 'prompt_injection_suspected'; where: string }
   | {
       type: 'agent_step_finished'
       finish_reason: AgentFinishReason | 'error'

@@ -12,6 +12,9 @@ import { addUsage, callLlm, emptyUsage, extractJsonObject, isAbortError } from '
 import type { LlmResult } from '../llm/types'
 import type {
   AgentEvent,
+  AgentFinishReason,
+  AgentGoalView,
+  AgentReviewSnapshot,
   AgentStepInput,
   AgentStepResult,
   AgentToolState,
@@ -33,7 +36,9 @@ import {
   writeScopeForRole,
 } from './tools/registry'
 import { FINISH_NAME } from './tools/finish'
+import { REPORT_BLOCKED_NAME } from './tools/reportBlocked'
 import { SUBMIT_RESULT_NAME, validateRolePayload } from './tools/submitResult'
+import { stripGoalMarkers } from '../pipeline/goalContext'
 import type { PolicyDecision, RegisteredTool, ToolResult } from './types'
 
 /** 自停时结构化解析失败的最多纠正次数（§3.1） */
@@ -48,6 +53,11 @@ export const WALL_CLOCK_WARNING =
 
 export const CORRECTION_PROMPT =
   '请使用 submit_result 提交结构化结果，或继续调用工具。若已经完成，请调用 submit_result 并按角色 schema 填写字段。'
+
+/** R2B：手动模式重开 attempt 时注入的过渡提示 */
+export const REVIEW_REOPEN_NOTE =
+  '[review] 用户审阅了本节点，并在同一 attempt 内补充了输入（见后续消息）。' +
+  '请据此继续：可以继续调用工具修改工作区、更新 plan，直到再次自停。'
 
 /** 按键排序的稳定 JSON（no-progress 判定用，对齐 Codex 的 command_canonicalization） */
 export function canonicalJson(value: unknown): string {
@@ -77,6 +87,12 @@ export function buildSystemPrompt(role: RoleManifest, tools: ToolSpec[]): string
     '- 完成或确认无法推进时结束本步：优先调用 submit_result 提交结构化结果；也可以用 finish 显式声明自停。',
   )
   lines.push('- 也可以直接给出最终结果文本（不再请求工具），宿主会按 schema 校验。')
+  lines.push(
+    '- 有多步计划时用 update_plan 记录进度：plan 里还有 pending / in_progress 时宿主会拦下自停并让你继续。',
+  )
+  lines.push(
+    '- 真被外部条件卡死（GPU / 数据 / 网络 / 凭据 / 磁盘）时用 report_blocked 声明原因与所需资源，宿主核验后才算阻塞。',
+  )
   if (role.output_schema_hint) {
     lines.push('')
     lines.push('## 结构化结果示例（submit_result 的形态）')
@@ -103,25 +119,92 @@ export function buildInstructionMessage(input: AgentStepInput): string {
   return sections.join('\n\n')
 }
 
-/**
- * R2B 接缝（§3.1 / 任务 4.15）：steer 队列。
- * R2 为空实现——真的 steer 语义（goal_update / interrupt / 去重）由 R2B 接管。
- */
-function drainPendingInput(
+/** steer 注入前缀（对齐 Codex 的 host annotation：只认宿主，不认模型自述） */
+export const TURN_INPUT_PREFIX: Record<TurnInput['kind'], string> = {
+  user_message: '[user_message] 用户在你执行过程中插入的指令（最高优先级，请据此调整做法）：',
+  system_note: '[system_note] 宿主提示：',
+  goal_update: '[goal_update] 目标已更新（宿主标注，权威快照）：',
+}
+
+/** 从队列里取出未消费条目，渲染成 history 消息（工具 batch 之间是唯一 drain 点） */
+export function drainPendingInput(
   history: ChatMessageInput[],
   pendingInput: TurnInput[] | undefined,
   emit: (event: AgentEvent) => void,
-): void {
-  void history
-  void pendingInput
-  void emit
-  // TODO(R2B): 从 run 级 steer 队列拉取未消费条目，转成 user/system 消息追加到 history。
+): number {
+  if (!pendingInput || pendingInput.length === 0) return 0
+  let drained = 0
+  let index = 0
+  while (index < pendingInput.length) {
+    const item = pendingInput[index]
+    if (!item || item.consumed || !item.text?.trim()) {
+      pendingInput.splice(index, 1)
+      continue
+    }
+    history.push({
+      role: 'user',
+      content: `${TURN_INPUT_PREFIX[item.kind] ?? TURN_INPUT_PREFIX.system_note}\n${item.text.trim()}`,
+    })
+    emit({ type: 'user_input_consumed', input_id: item.input_id, kind: item.kind })
+    pendingInput.splice(index, 1)
+    drained += 1
+  }
+  return drained
 }
 
-/** R2B 接缝：自停前的 plan / acceptance 检查（R2 只占位，永远放行） */
-export function checkPlanBeforeStop(state: AgentToolState): { allow: boolean; reason?: string } {
-  void state
-  // TODO(R2B): 要求 plan 全部 completed / goal acceptance 通过才允许自停。
+export interface PlanStopCheck {
+  /** true = 允许自停 */
+  allow: boolean
+  /** false 时给模型的 continuation 提示 */
+  reason?: string
+  /** 谁拦下的：plan 未完成 / goal acceptance 未满足 */
+  kind?: 'plan' | 'goal'
+  /** goal 未满足项（人读） */
+  unmet?: string[]
+}
+
+/** plan 未完成 / acceptance 未满足时的 continuation 文案 */
+export function planContinuationReason(open: AgentToolState['plan']): string {
+  const lines = open.map((item) => `- [${item.status === 'completed' ? 'x' : ' '}] ${item.step}`)
+  return (
+    '你的 plan 还没做完，不能现在就结束（宿主会拦下自停）：\n' +
+    lines.join('\n') +
+    '\n请继续执行剩余步骤并用 update_plan 更新状态；确实卡住时用 report_blocked 说明原因。'
+  )
+}
+
+export function goalContinuationReason(unmet: AgentGoalView['acceptance']): string {
+  const lines = unmet.map((item) => `- [ ] ${item.kind}: ${JSON.stringify(item.spec)}`)
+  return (
+    '目标（goal）的验收条件还没有全部满足，宿主不会把本节点判为完成：\n' +
+    lines.join('\n') +
+    '\n请继续推进直到这些条件由宿主核验通过；确实做不到时用 report_blocked 说明缺什么。'
+  )
+}
+
+/**
+ * 自停前的收敛判定（规格 §4.3 ①②③）：
+ * - plan 里还有 pending / in_progress → 先要求继续（§4.3 ②）
+ * - goal.acceptance 未全满足 → 注入未满足清单（§4.3 ③）
+ *
+ * 纯函数：不改变 goal 状态（状态迁移只在宿主侧）。
+ */
+export function checkPlanBeforeStop(state: AgentToolState, goal?: AgentGoalView): PlanStopCheck {
+  const open = (state.plan ?? []).filter((item) => item.status !== 'completed')
+  if ((state.plan ?? []).length > 0 && open.length > 0) {
+    return { allow: false, kind: 'plan', reason: planContinuationReason(open) }
+  }
+  if (goal && goal.status === 'active') {
+    const unmet = (goal.acceptance ?? []).filter((item) => !item.satisfied)
+    if (unmet.length > 0) {
+      return {
+        allow: false,
+        kind: 'goal',
+        reason: goalContinuationReason(unmet),
+        unmet: unmet.map((item) => `${item.kind}: ${JSON.stringify(item.spec)}`),
+      }
+    }
+  }
   return { allow: true }
 }
 
@@ -345,10 +428,17 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
   let failureToolName: string | null = null
   let failureStreak = 0
   let toolOutputBytes = 0
+  /** R2B：plan / goal continuation 计数（§4.3 上限，触顶 → 等价 report_blocked） */
+  let planContinuations = 0
+  let goalContinuations = 0
+  /** R2B：手动模式下同一 attempt 被重开的次数（tool 历史与 plan 不丢） */
+  let reviewReopens = 0
+  /** R2B：宿主已接受的阻塞声明 */
+  let blockedRequest: { reason: string; needs: string } | null = null
 
   const finish = async (
     payload: Record<string, unknown> | null,
-    finishReason: 'self_stop' | 'submit_result' | 'finish',
+    finishReason: AgentFinishReason,
   ): Promise<AgentStepResult> => {
     try {
       await input.onFinish?.(payload)
@@ -370,11 +460,13 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       finish_reason: finishReason,
       plan: state.plan,
       last_text: lastText,
+      review_reopens: reviewReopens,
+      ...(blockedRequest ? { blocked_request: blockedRequest } : {}),
     }
   }
 
   const fail = (
-    kind: 'budget' | 'no_progress' | 'aborted' | 'llm' | 'invalid_payload',
+    kind: 'budget' | 'no_progress' | 'aborted' | 'llm' | 'invalid_payload' | 'blocked',
     message: string,
   ): AgentStepResult => {
     emit({ type: 'agent_step_finished', finish_reason: 'error', turns, tool_calls: totalToolCalls })
@@ -387,6 +479,8 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       error: { kind, message },
       plan: state.plan,
       last_text: lastText,
+      review_reopens: reviewReopens,
+      ...(blockedRequest ? { blocked_request: blockedRequest } : {}),
     }
   }
 
@@ -456,14 +550,83 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
 
     const calls = res.tool_calls ?? []
 
-    // ---- 模型自停：第一等结束路径
+    // ---- 模型自停：第一等结束路径（§4.3 ①②③④⑤）
     if (calls.length === 0) {
-      const parsed = parsePayloadText(res.text, role)
+      // 防伪造：模型输出里若出现宿主标注，剔除并记事件（§7）
+      const stripped = stripGoalMarkers(res.text ?? '')
+      if (stripped.found) emit({ type: 'prompt_injection_suspected', where: 'self_stop_text' })
+      const parsed = parsePayloadText(stripped.text, role)
       if (parsed.ok) {
-        const planCheck = checkPlanBeforeStop(state)
-        if (planCheck.allow) return finish(parsed.payload, 'self_stop')
-        history.push({ role: 'user', content: planCheck.reason ?? '计划尚未完成，请继续。' })
-        continue
+        const gate = checkPlanBeforeStop(state, input.goal)
+        if (gate.allow) {
+          // ---- ④/⑤：允许结束；手动模式下先过「节点边界审阅闸门」
+          if (input.reviewGate) {
+            emit({
+              type: 'review_requested',
+              turns,
+              tool_calls: totalToolCalls,
+              payload_ready: true,
+            })
+            const snapshot: AgentReviewSnapshot = {
+              payload: parsed.payload,
+              plan: state.plan,
+              tool_calls: records,
+              usage,
+              turns,
+              last_text: lastText,
+            }
+            const decision = await input.reviewGate(snapshot)
+            if (decision === 'continue') {
+              reviewReopens += 1
+              emit({ type: 'review_reopened', reopens: reviewReopens })
+              history.push({ role: 'assistant', content: stripped.text || '(等待审阅)' })
+              history.push({ role: 'user', content: REVIEW_REOPEN_NOTE })
+              continue
+            }
+          }
+          return finish(parsed.payload, 'self_stop')
+        }
+        // ---- ②/③：注入 continuation（有上限；触顶 → 等价 report_blocked）
+        history.push({ role: 'assistant', content: stripped.text || '(空响应)' })
+        if (gate.kind === 'plan') {
+          if (planContinuations < budget.continuationMax) {
+            planContinuations += 1
+            history.push({
+              role: 'user',
+              content: gate.reason ?? planContinuationReason(state.plan),
+            })
+            emit({
+              type: 'goal_continuation',
+              kind: 'plan',
+              attempt: planContinuations,
+              limit: budget.continuationMax,
+            })
+            continue
+          }
+        } else if (goalContinuations < budget.goalContinuationMax) {
+          goalContinuations += 1
+          history.push({
+            role: 'user',
+            content: gate.reason ?? '目标（goal）的验收条件尚未满足，请继续推进。',
+          })
+          emit({
+            type: 'goal_continuation',
+            kind: 'goal',
+            attempt: goalContinuations,
+            limit: budget.goalContinuationMax,
+          })
+          continue
+        }
+        blockedRequest = {
+          reason:
+            gate.kind === 'plan'
+              ? `continuation 触顶：plan 仍有未完成项（${planContinuations}/${budget.continuationMax}）`
+              : `continuation 触顶：goal 验收条件仍未满足（${goalContinuations}/${budget.goalContinuationMax}）`,
+          needs:
+            (gate.unmet && gate.unmet.length > 0 ? gate.unmet.join('; ') : '') ||
+            '需要人工介入重新界定目标或拆分节点',
+        }
+        return fail('blocked', `${blockedRequest.reason}${gate.reason ? `：${gate.reason}` : ''}`)
       }
       if (corrections < MAX_SELF_STOP_CORRECTIONS) {
         corrections += 1
@@ -539,6 +702,25 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       role: 'user',
       content: renderToolResultMessage(executed.results, namesOfCalls(calls)),
     })
+
+    // ---- R2B：report_blocked 的宿主校验（模型不能单方面宣布阻塞，§4.2 状态迁移表）
+    if (state.blocked_request) {
+      const request = state.blocked_request
+      state.blocked_request = undefined
+      const validation = input.onBlockedRequest
+        ? await input.onBlockedRequest(request)
+        : { accepted: true, detail: '宿主未提供校验器，按接受处理' }
+      if (validation.accepted) {
+        blockedRequest = request
+        return finish(null, 'report_blocked')
+      }
+      history.push({
+        role: 'user',
+        content:
+          `[宿主] ${REPORT_BLOCKED_NAME} 未通过校验：${validation.detail ?? '需要继续尝试'}。` +
+          '请继续完成本步（换做法 / 缩小范围 / 先收集证据），不要立刻再次报告阻塞。',
+      })
+    }
 
     // ---- 守卫 5：no-progress（连续 3 次相同 name + canonical args）
     for (const call of calls) {

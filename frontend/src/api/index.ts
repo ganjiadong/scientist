@@ -31,6 +31,8 @@ import type {
   PipelineLogEntry,
   PipelineRestartRequest,
   PipelineUpdateRequest,
+  PipelineInputRequest,
+  PipelineInputResponse,
   PipelineView,
   ProjectCreatePayload,
   ProjectDetailResponse,
@@ -450,6 +452,13 @@ export const patchPipelineAgentModels = (runId: string, payload: PipelineAgentMo
 
 export const chatPipelineStep = (runId: string, stepId: string, payload: StepChatRequest) =>
   request<StepChatResponse>(`/api/v1/pipelines/${runId}/steps/${encodeURIComponent(stepId)}/chat`, {
+    method: 'POST',
+    json: payload,
+  })
+
+/** R2B · steer：投递用户输入（手动模式 awaiting_review 时会重开同一 attempt） */
+export const submitPipelineInput = (runId: string, payload: PipelineInputRequest) =>
+  request<PipelineInputResponse>(`/api/v1/pipelines/${runId}/input`, {
     method: 'POST',
     json: payload,
   })

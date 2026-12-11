@@ -19,7 +19,7 @@ import type {
   PipelineView,
   SessionDetailResponse,
 } from '../frontend/src/api/types'
-import { callLlmChat, extractJsonObject, type LlmCallConfig } from './llmClient'
+import { type LlmCallConfig } from './llmClient'
 import {
   getRoleOutputHint,
   getRoleOutputSchema,
@@ -29,19 +29,47 @@ import {
 import { AGENT_ROLES, ALL_STAGES, ROLE_MAP, STAGE_LABELS } from './roles'
 import { runAgentStep } from './agent/agentLoop'
 import { allowAllPolicy } from './agent/policy'
+import {
+  createRuntimeToolPolicy,
+  describeRuntimeProfile,
+  isLegacyRuntime,
+  resolveRuntimeProfile,
+  runtimeProfileForRole,
+  type PolicyAuditEvent,
+  type RuntimeProfile,
+} from './agent/runtime/policy'
 import { budgetForRole } from './agent/types'
 import type {
   AgentEvent,
   AgentExecCapability,
+  AgentGoalView,
   AgentLlmCall,
+  AgentReviewGate,
   AgentStepInput,
   AgentStepResult,
   AgentWorkspaceLike,
   LlmUsage,
+  PlanItem,
   RoleManifest,
   ToolCallRecord,
   ToolPolicy,
+  TurnInput,
 } from './agent/types'
+import {
+  consecutiveFailures,
+  createGoalFromRun,
+  goalRunStatus,
+  settleGoal,
+  transitionGoal,
+  validateBlockRequest,
+  type GoalStatus,
+  type PipelineGoal,
+} from './pipeline/goal'
+import {
+  goalContextSignature,
+  renderGoalContext,
+  GOAL_UPDATE_PREFIX,
+} from './pipeline/goalContext'
 import { DiskFileWorkspace } from './fileStore'
 
 export const DEFAULT_BUDGET: PipelineBudgetConfig = {
@@ -127,6 +155,13 @@ export interface PipelineEngineHooks {
   ) => Promise<{ status: string; exit_code: number | null; terminated: boolean }>
   /** 扩展/测试接缝：覆盖 agent 循环底层的 LLM 调用（缺省 R1 `callLlm`） */
   agentLlmCall?: AgentLlmCall
+  /** R2B：goal 持久化钩子（store 落 pipeline_goals 表） */
+  onGoalSaved?: (run: PipelineRecord, goal: PipelineGoal) => void
+}
+
+/** R2B：手动模式审阅闸门的运行时句柄（不参与序列化） */
+export interface ReviewWaiterHandle {
+  resolve: (decision: 'continue' | 'finish') => void
 }
 
 export interface PipelineRecord {
@@ -156,6 +191,10 @@ export interface PipelineRecord {
   steps: PipelineStepArtifact[]
   logEntries: PipelineLogEntry[]
   pendingQueue: string[]
+  /** R2B：steer 队列（attempt 级；工具 batch 之间 drain，不参与序列化） */
+  pendingInput: TurnInput[]
+  /** R2B：手动模式审阅闸门运行时句柄（不参与序列化） */
+  reviewWaiter: ReviewWaiterHandle | null
   generation: number
   isExecuting: boolean
   timer: ReturnType<typeof setTimeout> | null
@@ -166,7 +205,7 @@ export interface PipelineRecord {
 
 export type SerializedPipelineRecord = Omit<
   PipelineRecord,
-  'isExecuting' | 'timer' | 'abort' | 'logListeners' | 'generation'
+  'isExecuting' | 'timer' | 'abort' | 'logListeners' | 'generation' | 'pendingInput' | 'reviewWaiter'
 > & { generation?: number }
 
 function nowIso(): string {
@@ -281,11 +320,54 @@ function abortErrorOf(signal: AbortSignal): Error {
 export class PipelineEngine {
   private runs = new Map<string, PipelineRecord>()
   private hooks: PipelineEngineHooks
-  /** R2 B 波：工具策略接缝（R6 注入实现；本轮 allowAll） */
+  /** R2B：运行档位（PAPER_FACTORY_RUNTIME_PROFILE；默认 yolo = never + danger_full_access） */
+  private runtime: RuntimeProfile
+  /** R2B：工具策略接缝（默认按档位判定；legacy 档退回 allowAll） */
   private toolPolicy: ToolPolicy = allowAllPolicy
+  /** R2B：策略审计缓冲（runLiveStep 结束时落成 run.events） */
+  private policyAudits: PolicyAuditEvent[] = []
 
-  constructor(hooks: PipelineEngineHooks) {
+  constructor(hooks: PipelineEngineHooks, runtime?: RuntimeProfile) {
     this.hooks = hooks
+    this.runtime = runtime ?? resolveRuntimeProfile(process.env)
+    this.toolPolicy = isLegacyRuntime(this.runtime)
+      ? allowAllPolicy
+      : createRuntimeToolPolicy(this.runtime, { onAudit: (event) => this.onPolicyAudit(event) })
+  }
+
+  /** 当前运行档位（只读；前端/日志用） */
+  get runtimeProfile(): RuntimeProfile {
+    return { ...this.runtime }
+  }
+
+  /** 是否走回滚档（legacy：强制 submit_result + 固定队列 + 无 goal 注入 / 无 steer 闸门） */
+  private get legacy(): boolean {
+    return isLegacyRuntime(this.runtime)
+  }
+
+  private onPolicyAudit(event: PolicyAuditEvent): void {
+    this.policyAudits.push(event)
+    if (this.policyAudits.length > 200) this.policyAudits.splice(0, this.policyAudits.length - 200)
+  }
+
+  /** 把档位审计落成事件（只记未命中/拒绝，避免刷屏） */
+  private flushPolicyAudits(run: PipelineRecord, stage: number, roleId: string): void {
+    if (this.policyAudits.length === 0) return
+    const audits = this.policyAudits
+    this.policyAudits = []
+    for (const audit of audits) {
+      this.pushEvent(run, audit.type, {
+        stage,
+        role_id: roleId,
+        call_id: audit.call_id,
+        tool: audit.tool,
+        rule_id: audit.rule_id,
+        decision: audit.decision,
+        justification: audit.justification,
+        approval_policy: audit.approval_policy,
+        sandbox_mode: audit.sandbox_mode,
+      })
+    }
   }
 
   loadSerialized(records: SerializedPipelineRecord[]): void {
@@ -294,7 +376,9 @@ export class PipelineEngine {
       const recoveredStatus: PipelineStatus = raw.status === 'running' ? 'paused' : raw.status
       const workspacePath =
         raw.workspace_path ||
-        (this.hooks.resolveTaskWorkspacePath ? this.hooks.resolveTaskWorkspacePath(raw.project_id, raw.id) : '')
+        (this.hooks.resolveTaskWorkspacePath
+          ? this.hooks.resolveTaskWorkspacePath(raw.project_id, raw.id)
+          : '')
       const record: PipelineRecord = {
         ...raw,
         status: recoveredStatus,
@@ -315,10 +399,24 @@ export class PipelineEngine {
           coe_audit: raw.state?.coe_audit ?? null,
         },
         generation: raw.generation ?? 0,
+        pendingInput: [],
+        reviewWaiter: null,
         isExecuting: false,
         timer: null,
         abort: null,
         logListeners: new Set(),
+      }
+      // R2B：goal 缺失时按标题重建（旧记录兼容；不覆盖已有 goal）
+      if (!record.state.goal) {
+        try {
+          record.state.goal = createGoalFromRun({
+            pipeline_id: record.id,
+            title: record.title,
+            problem_statement: record.problem_statement,
+          })
+        } catch {
+          record.state.goal = null
+        }
       }
       this.runs.set(record.id, record)
     }
@@ -327,7 +425,15 @@ export class PipelineEngine {
   serializeOne(runId: string): SerializedPipelineRecord | null {
     const r = this.runs.get(runId)
     if (!r) return null
-    const { isExecuting: _e, timer: _t, abort: _a, logListeners: _l, ...rest } = r
+    const {
+      isExecuting: _e,
+      timer: _t,
+      abort: _a,
+      logListeners: _l,
+      pendingInput: _p,
+      reviewWaiter: _w,
+      ...rest
+    } = r
     return {
       ...rest,
       logEntries: rest.logEntries.slice(-2000),
@@ -337,7 +443,15 @@ export class PipelineEngine {
 
   serializeAll(): SerializedPipelineRecord[] {
     return Array.from(this.runs.values()).map((r) => {
-      const { isExecuting: _e, timer: _t, abort: _a, logListeners: _l, ...rest } = r
+      const {
+        isExecuting: _e,
+        timer: _t,
+        abort: _a,
+        logListeners: _l,
+        pendingInput: _p,
+        reviewWaiter: _w,
+        ...rest
+      } = r
       return {
         ...rest,
         logEntries: rest.logEntries.slice(-2000),
@@ -345,6 +459,7 @@ export class PipelineEngine {
       }
     })
   }
+
 
   private buildInitialState(
     executionMode: PipelineExecutionMode,
@@ -445,12 +560,21 @@ export class PipelineEngine {
       logEntries: [],
       pendingQueue: [...INITIAL_QUEUE],
       generation: 0,
+      pendingInput: [],
+      reviewWaiter: null,
       isExecuting: false,
       timer: null,
       abort: null,
       logListeners: new Set(),
       state: this.buildInitialState(executionMode, Boolean(params.step_mode)),
     }
+    // R2B：创建线程级 goal（objective > 4000 字符 → 拒绝创建，不截断）
+    record.state.goal = createGoalFromRun({
+      pipeline_id: id,
+      title: params.title,
+      problem_statement: params.problem_statement ?? '',
+    })
+    record.state.goal_context_signature = null
     this.runs.set(id, record)
     this.pushLog(
       record,
@@ -459,6 +583,19 @@ export class PipelineEngine {
       'info',
       `流水线任务已创建 (${executionMode === 'manual' ? '手动审阅模式' : '全自动模式'} · 容器隔离 docker exec 执行)${record.linked_session_id ? ` · 绑定项目容器 ${record.linked_session_id}` : ''}`,
     )
+    const createdGoal = record.state.goal
+    if (createdGoal) {
+      this.pushEvent(record, 'goal_created', {
+        goal_id: createdGoal.goal_id,
+        status: createdGoal.status,
+        objective_chars: createdGoal.objective.length,
+        acceptance: createdGoal.acceptance.map((item) => ({ id: item.id, kind: item.kind })),
+        token_budget: createdGoal.token_budget,
+        time_budget_sec: createdGoal.time_budget_sec,
+      })
+      // 注意：`pipeline_goals.pipeline_id` 有外键，此刻 pipelines 行尚未落库（store 随后 upsert），
+      // 因此这里不写库——由 store.createPipelineWithContainerBinding 在记录落库后显式 upsert。
+    }
     this.hooks.onDirty?.(id)
     return record
   }
@@ -534,6 +671,19 @@ export class PipelineEngine {
     run.logEntries = []
     run.pendingQueue = [...INITIAL_QUEUE]
     run.state = this.buildInitialState(run.execution_mode, run.step_mode)
+    // R2B：重启即换一个新 goal（旧的 tool 历史/steer 队列一并清空）
+    run.pendingInput = []
+    run.reviewWaiter = null
+    try {
+      run.state.goal = createGoalFromRun({
+        pipeline_id: run.id,
+        title: run.title,
+        problem_statement: run.problem_statement,
+      })
+      run.state.goal_context_signature = null
+    } catch {
+      run.state.goal = null
+    }
     run.updated_at = nowIso()
 
     this.hooks.onTaskResetWorkspace?.(run, Boolean(options?.cleanCodeWorkspace))
@@ -545,6 +695,15 @@ export class PipelineEngine {
       '任务已重启重置：已清空历史步骤、对话记录与阶段产物（/share 共享缓存保留，项目容器就绪）。',
     )
     this.pushEvent(run, 'pipeline_restarted', { auto_start: autoStart })
+    if (run.state.goal) {
+      this.pushEvent(run, 'goal_created', {
+        goal_id: run.state.goal.goal_id,
+        status: run.state.goal.status,
+        objective_chars: run.state.goal.objective.length,
+        acceptance: run.state.goal.acceptance.map((item) => ({ id: item.id, kind: item.kind })),
+      })
+      this.hooks.onGoalSaved?.(run, run.state.goal)
+    }
     this.hooks.onDirty?.(runId)
     if (autoStart) {
       return this.control(runId, 'start')
@@ -694,6 +853,14 @@ export class PipelineEngine {
       state: { ...run.state },
       progress,
       events: run.events.slice(-eventsLimit),
+      goal: run.state.goal ?? null,
+      plan: run.state.plan ?? [],
+      pending_input_count: run.pendingInput.length,
+      runtime_profile: {
+        approval_policy: this.runtime.approval_policy,
+        sandbox_mode: this.runtime.sandbox_mode,
+        ...(this.runtime.name ? { name: this.runtime.name } : {}),
+      },
     }
   }
 
@@ -720,6 +887,202 @@ export class PipelineEngine {
       created_at: nowIso(),
     })
     run.updated_at = nowIso()
+  }
+
+  // ---------------------------------------------------------------------------
+  // R2B · goal 维护（宿主侧唯一写入口；模型只能「声明」，不能改状态）
+  // ---------------------------------------------------------------------------
+
+  /** 当前 goal（缺省 null） */
+  getGoal(run: PipelineRecord): PipelineGoal | null {
+    return run.state.goal ?? null
+  }
+
+  /** goal → agentLoop 只读视图 */
+  private goalViewFor(goal: PipelineGoal | null | undefined): AgentGoalView | undefined {
+    if (!goal) return undefined
+    return {
+      goal_id: goal.goal_id,
+      objective: goal.objective,
+      status: goal.status,
+      acceptance: goal.acceptance.map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        spec: item.spec,
+        satisfied: item.satisfied,
+        ...(item.satisfied_by ? { satisfied_by: item.satisfied_by } : {}),
+      })),
+      token_budget: goal.token_budget,
+      tokens_used: goal.tokens_used,
+      time_budget_sec: goal.time_budget_sec,
+      time_used_seconds: goal.time_used_seconds,
+    }
+  }
+
+  /** 采纳新 goal（事件 + 落库；状态变化时记 goal_status_changed） */
+  private applyGoal(run: PipelineRecord, next: PipelineGoal, reason?: string): void {
+    const prev = run.state.goal ?? null
+    run.state.goal = next
+    if (!prev || prev.status !== next.status) {
+      this.pushEvent(run, 'goal_status_changed', {
+        goal_id: next.goal_id,
+        from: prev?.status ?? null,
+        to: next.status,
+        ...(reason ? { reason } : {}),
+        tokens_used: next.tokens_used,
+        time_used_seconds: next.time_used_seconds,
+        acceptance: next.acceptance.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          satisfied: item.satisfied,
+        })),
+      })
+      this.pushLog(
+        run,
+        run.current_stage,
+        run.current_role,
+        'verdict',
+        `[goal] ${prev?.status ?? '-'} → ${next.status}${reason ? ` · ${reason}` : ''}`,
+      )
+    }
+    this.hooks.onGoalSaved?.(run, next)
+  }
+
+  /**
+   * acceptance 闸门是否装到循环上（见 runLiveStep 里的说明）：
+   * pipeline 级 goal 只有最后一个节点（队列空）或点名当前角色的验收条件才可判定。
+   */
+  private shouldArmGoalGate(run: PipelineRecord, roleId: string): boolean {
+    const goal = run.state.goal
+    if (!goal || goal.status !== 'active' || this.legacy) return false
+    if (run.pendingQueue.length === 0) return true
+    return goal.acceptance.some((item) => !item.satisfied && item.spec.node === roleId)
+  }
+
+  /** 结算：按宿主证据重算 acceptance，全满足才 active → complete */
+  private settleGoalForRun(run: PipelineRecord): GoalStatus | null {
+    const goal = run.state.goal
+    if (!goal) return null
+    const result = settleGoal(goal, {
+      steps: run.steps,
+      state: run.state,
+      approvals: run.state.goal_approvals ?? [],
+    })
+    if (result.changed) {
+      this.applyGoal(
+        run,
+        result.goal,
+        result.allSatisfied ? 'acceptance 全部由宿主核验通过' : undefined,
+      )
+    }
+    return run.state.goal?.status ?? null
+  }
+
+  /** 宿主置 goal 状态（非法迁移忽略并记日志，不抛给上层） */
+  private setGoalStatus(run: PipelineRecord, status: GoalStatus, reason: string): void {
+    const goal = run.state.goal
+    if (!goal || goal.status === status) return
+    try {
+      this.applyGoal(run, transitionGoal(goal, status), reason)
+    } catch (err) {
+      this.pushLog(
+        run,
+        run.current_stage,
+        run.current_role,
+        'warn',
+        `[goal] 状态迁移被拒绝：${(err as Error)?.message ?? String(err)}`,
+      )
+    }
+  }
+
+  /** attempt 级 goal 注入（差量：只在 status/acceptance/budget 变化时给新快照） */
+  private renderGoalForAttempt(run: PipelineRecord): string | undefined {
+    const goal = run.state.goal
+    if (!goal || this.legacy) return undefined
+    const usage = {
+      tokensUsed: goal.tokens_used,
+      tokenBudget: goal.token_budget,
+      timeUsedSeconds: goal.time_used_seconds,
+      timeBudgetSec: goal.time_budget_sec,
+    }
+    const signature = goalContextSignature(goal, usage)
+    if (run.state.goal_context_signature === signature) return undefined
+    run.state.goal_context_signature = signature
+    return renderGoalContext(goal, usage)
+  }
+
+  /** 入队一条 steer 输入（统一事件 + 日志） */
+  private enqueueTurnInput(
+    run: PipelineRecord,
+    kind: TurnInput['kind'],
+    text: string,
+  ): TurnInput {
+    const input: TurnInput = {
+      input_id: newId('in'),
+      kind,
+      text,
+      consumed: false,
+      created_at: nowIso(),
+    }
+    run.pendingInput.push(input)
+    this.pushEvent(run, 'user_input_queued', {
+      input_id: input.input_id,
+      kind,
+      text_preview: text.replace(/\s+/g, ' ').slice(0, 200),
+      status: run.status,
+      queue_length: run.pendingInput.length,
+    })
+    this.pushLog(
+      run,
+      run.current_stage,
+      run.current_role,
+      'info',
+      `[steer·${kind}] ${text.replace(/\s+/g, ' ').slice(0, 140)}`,
+    )
+    return input
+  }
+
+  /** goal 快照变化时，把新快照作为 system_note 入队（同一 attempt 内差量注入） */
+  private queueGoalSnapshotIfChanged(run: PipelineRecord): boolean {
+    const goal = run.state.goal
+    if (!goal || this.legacy) return false
+    const usage = {
+      tokensUsed: goal.tokens_used,
+      tokenBudget: goal.token_budget,
+      timeUsedSeconds: goal.time_used_seconds,
+      timeBudgetSec: goal.time_budget_sec,
+    }
+    const signature = goalContextSignature(goal, usage)
+    if (run.state.goal_context_signature === signature) return false
+    run.state.goal_context_signature = signature
+    this.enqueueTurnInput(run, 'goal_update', `${GOAL_UPDATE_PREFIX}\n${renderGoalContext(goal, usage)}`)
+    return true
+  }
+
+  /**
+   * 手动模式：在节点边界等用户（advance / user_message / cancel）：
+   * - resolve('continue') → 同一 attempt 继续采样（tool 历史与 plan 不丢）
+   * - resolve('finish')   → 提交本 attempt，进入下一节点
+   */
+  private waitForReview(run: PipelineRecord): Promise<'continue' | 'finish'> {
+    return new Promise<'continue' | 'finish'>((resolve) => {
+      let settled = false
+      const done = (decision: 'continue' | 'finish'): void => {
+        if (settled) return
+        settled = true
+        run.reviewWaiter = null
+        resolve(decision)
+      }
+      run.reviewWaiter = { resolve: done }
+      const signal = run.abort?.signal
+      if (signal) {
+        if (signal.aborted) {
+          done('finish')
+          return
+        }
+        signal.addEventListener('abort', () => done('finish'), { once: true })
+      }
+    })
   }
 
   pushLog(
@@ -1117,6 +1480,13 @@ export class PipelineEngine {
     toolCalls: ToolCallRecord[]
     usage: LlmUsage
     turns: number
+    plan?: PlanItem[]
+    /** R2B：手动模式下本 attempt 已经过审阅闸门（runOneStep 不再重复置 awaiting_review） */
+    reviewHandled?: boolean
+    /** R2B：同一 attempt 被重开的次数 */
+    reviewReopens?: number
+    /** R2B：宿主接受（或触顶等价）的阻塞声明 */
+    blockedRequest?: { reason: string; needs: string }
   }> {
     const start = Date.now()
     const { binding, llmConfig, fallbacks } = this.hooks.resolveRoleExecution(
@@ -1145,7 +1515,9 @@ export class PipelineEngine {
         ' · max_tokens=' +
         binding.max_tokens +
         ' · group=' +
-        binding.group,
+        binding.group +
+        ' · 档位 ' +
+        describeRuntimeProfile(runtimeProfileForRole(this.runtime, roleId)),
     )
 
     let tokenBuf = ''
@@ -1263,6 +1635,63 @@ export class PipelineEngine {
       await this.cleanupStepBackgroundTasks(run, stage, roleId, role.group, [...stepTaskIds], payload)
     }
 
+    // ---- R2B：档位（角色级只允许收紧）/ goal 注入 / steer 队列 / 手动审阅闸门
+    const roleProfile = runtimeProfileForRole(this.runtime, roleId)
+    const stepPolicy: ToolPolicy = this.legacy
+      ? this.toolPolicy
+      : createRuntimeToolPolicy(roleProfile, { onAudit: (event) => this.onPolicyAudit(event) })
+    const goalContext = this.renderGoalForAttempt(run)
+    const goalView = this.goalViewFor(run.state.goal)
+    // R2B：acceptance 闸门只在「本步有可能达成剩余验收条件」时才装到循环上：
+    // - 队列已空（最后一个节点）→ 本步决定 goal 是否 complete
+    // - 或剩余验收条件里点名了当前角色（node_succeeded: <roleId>）
+    // 否则中间节点会因为 pipeline 级 goal 未满足而空转 continuation（子目标 scope 化在 R4/R8）。
+    const goalGateArmed = this.shouldArmGoalGate(run, roleId)
+    const manualReview = run.execution_mode === 'manual' && !this.legacy
+    let reviewWaitMs = 0
+    let reviewHandled = false
+    const reviewGate: AgentReviewGate | undefined = manualReview
+      ? async (snapshot) => {
+          reviewHandled = true
+          const openedAt = Date.now()
+          run.status = 'awaiting_review'
+          run.state.status = 'awaiting_review'
+          this.pushEvent(run, 'awaiting_review', {
+            stage,
+            role_id: roleId,
+            turns: snapshot.turns,
+            tool_calls: snapshot.tool_calls.length,
+            attempt_pending: true,
+          })
+          this.pushLog(
+            run,
+            stage,
+            roleId,
+            'info',
+            '[手动模式] 节点自停：可继续追问（同一 attempt 内继续执行，保留 tool 历史与 plan），点「放行」才提交本节点',
+          )
+          this.hooks.onDirty?.(run.id)
+          const decision = await this.waitForReview(run)
+          reviewWaitMs += Date.now() - openedAt
+          run.status = 'running'
+          run.state.status = 'running'
+          if (decision === 'continue') {
+            run.awaiting_step_id = null
+            this.pushEvent(run, 'attempt_reopened', {
+              stage,
+              role_id: roleId,
+              queued_inputs: run.pendingInput.length,
+              turns: snapshot.turns,
+              tool_calls: snapshot.tool_calls.length,
+            })
+            this.pushLog(run, stage, roleId, 'info', '[手动模式] 收到用户输入，重开同一 attempt 继续执行')
+          } else {
+            this.pushLog(run, stage, roleId, 'info', '[手动模式] 用户放行，提交本节点产出')
+          }
+          this.hooks.onDirty?.(run.id)
+          return decision
+        }
+      : undefined
     const agentInput: AgentStepInput = {
       run: {
         run_id: run.id,
@@ -1272,13 +1701,26 @@ export class PipelineEngine {
       },
       role,
       instruction,
-      context: { digest: '', sections: contextSections },
+      context: {
+        digest: '',
+        sections: contextSections,
+        ...(goalContext ? { goal_context: goalContext } : {}),
+      },
       budget,
       signal: controller.signal,
-      policy: this.toolPolicy,
+      policy: stepPolicy,
       cfg: { ...llmConfig, fallbacks },
       workspace,
       ...(exec ? { exec } : {}),
+      // R2B：steer 队列（工具 batch 之间 drain）+ goal 视图 + 手动审阅闸门
+      pendingInput: run.pendingInput,
+      ...(goalView && goalGateArmed ? { goal: goalView } : {}),
+      ...(reviewGate ? { reviewGate } : {}),
+      // R2B：模型只能声明阻塞，宿主按「连续失败 / 缺失外部资源」核验
+      onBlockedRequest: (request) =>
+        validateBlockRequest(request, {
+          consecutiveFailures: consecutiveFailures(run.steps, roleId),
+        }),
       temperature: binding.temperature,
       maxTokens: binding.max_tokens,
       onToken: (piece) => {
@@ -1292,19 +1734,57 @@ export class PipelineEngine {
     }
 
     let agentResult: AgentStepResult
+    let blockedRequest: { reason: string; needs: string } | null = null
     try {
       agentResult = await runAgentStep(agentInput)
     } finally {
       flushTokenBuf(true)
       // 异常 / 中止路径的兜底清理（onFinish 已清理时由 cleanupDone 短路）
       await cleanup(null)
+      // R2B：档位审计（policy_unmatched / policy_denied）落事件
+      this.flushPolicyAudits(run, stage, roleId)
     }
+
+    if (agentResult.blocked_request) blockedRequest = agentResult.blocked_request
 
     if (agentResult.error) {
       if (agentResult.error.kind === 'aborted' || controller.signal.aborted) {
         throw abortErrorOf(controller.signal)
       }
-      throw new Error('[Agent 循环 ' + agentResult.error.kind + '] ' + agentResult.error.message)
+      if (agentResult.error.kind === 'blocked') {
+        // §4.3 约束 2：continuation 触顶 → 等价 report_blocked（宿主确认后置 blocked）
+        blockedRequest =
+          agentResult.blocked_request ?? {
+            reason: agentResult.error.message,
+            needs: '需要人工重新界定目标或拆分节点',
+          }
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'warn',
+          '[goal] continuation 触顶，等价 report_blocked：' + agentResult.error.message,
+        )
+      } else {
+        throw new Error('[Agent 循环 ' + agentResult.error.kind + '] ' + agentResult.error.message)
+      }
+    }
+
+    // R2B：goal 预算用量（token 含 compaction 成本；时间不含用户审阅等待）
+    if (run.state.goal) {
+      const goalNow = run.state.goal
+      run.state.goal = {
+        ...goalNow,
+        tokens_used:
+          goalNow.tokens_used +
+          (agentResult.usage.input_tokens ?? 0) +
+          (agentResult.usage.output_tokens ?? 0),
+        time_used_seconds:
+          goalNow.time_used_seconds +
+          Math.max(0, Math.round((Date.now() - start - reviewWaitMs) / 1000)),
+        updated_at: nowIso(),
+      }
+      this.hooks.onGoalSaved?.(run, run.state.goal)
     }
 
     const parsedJson: Record<string, unknown> | null = agentResult.finalPayload
@@ -1319,7 +1799,12 @@ export class PipelineEngine {
 
     const replyText = (agentResult.last_text ?? '').trim()
     const reply =
-      replyText || (parsedJson ? JSON.stringify(parsedJson, null, 2) : '')
+      replyText ||
+      (parsedJson
+        ? JSON.stringify(parsedJson, null, 2)
+        : blockedRequest
+          ? '[blocked] ' + blockedRequest.reason
+          : '')
     if (!reply) {
       throw new Error('LLM (' + llmConfig.model + ') 本步没有产出任何文本或结构化结果，无法继续推进。')
     }
@@ -1357,6 +1842,10 @@ export class PipelineEngine {
       toolCalls: agentResult.toolCalls,
       usage: agentResult.usage,
       turns: agentResult.turns,
+      plan: agentResult.plan ?? [],
+      reviewHandled,
+      reviewReopens: agentResult.review_reopens ?? 0,
+      ...(blockedRequest ? { blockedRequest } : {}),
     }
   }
 
@@ -1517,13 +2006,73 @@ export class PipelineEngine {
           '[策略禁止] ' + event.name + '：' + event.justification,
         )
         break
-      case 'plan_updated':
+      case 'plan_updated': {
         this.pushEvent(run, 'plan_updated', {
           stage,
           role_id: roleId,
           ...(event.explanation ? { explanation: event.explanation } : {}),
           plan: event.plan,
         })
+        // R2B：plan 进度镜像（前端「目标」卡片用）
+        run.state.plan = event.plan.map((item) => ({ step: item.step, status: item.status }))
+        break
+      }
+      case 'blocked_requested':
+        this.pushEvent(run, 'blocked_requested', {
+          stage,
+          role_id: roleId,
+          reason: event.reason,
+          needs: event.needs,
+        })
+        this.pushLog(run, stage, roleId, 'warn', '[阻塞声明] ' + event.reason + (event.needs ? ' · needs: ' + event.needs : ''))
+        break
+      case 'user_input_consumed':
+        this.pushEvent(run, 'user_input_consumed', {
+          stage,
+          role_id: roleId,
+          input_id: event.input_id,
+          kind: event.kind,
+        })
+        break
+      case 'goal_continuation':
+        this.pushEvent(run, 'goal_continuation', {
+          stage,
+          role_id: roleId,
+          kind: event.kind,
+          attempt: event.attempt,
+          limit: event.limit,
+        })
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'warn',
+          `[自停收敛] ${event.kind} 未完成 → 注入 continuation（${event.attempt}/${event.limit}）`,
+        )
+        break
+      case 'review_requested':
+        this.pushEvent(run, 'review_requested', {
+          stage,
+          role_id: roleId,
+          turns: event.turns,
+          tool_calls: event.tool_calls,
+          payload_ready: event.payload_ready,
+        })
+        break
+      case 'review_reopened':
+        this.pushEvent(run, 'attempt_reopened', {
+          stage,
+          role_id: roleId,
+          reopens: event.reopens,
+        })
+        break
+      case 'prompt_injection_suspected':
+        this.pushEvent(run, 'prompt_injection_suspected', {
+          stage,
+          role_id: roleId,
+          where: event.where,
+        })
+        this.pushLog(run, stage, roleId, 'warn', '[防伪造] 模型输出里出现宿主标注，已剔除：' + event.where)
         break
       default:
         break
@@ -1595,6 +2144,20 @@ export class PipelineEngine {
   private async runOneStep(run: PipelineRecord): Promise<boolean> {
     if (run.isExecuting) return false
     if (TERMINAL_STATUSES.has(run.status)) return false
+    // R2B（§8.1）：goal 非 active 时解释器不再推进，直接把 run 映射到终态
+    const entryGoal = run.state.goal
+    if (entryGoal && entryGoal.status !== 'active') {
+      this.finish(
+        run,
+        goalRunStatus(entryGoal.status) as PipelineStatus,
+        `目标（goal）状态为 ${entryGoal.status}：${
+          entryGoal.status === 'blocked'
+            ? '等待用户补充输入或修改目标后恢复'
+            : '解释器不再推进后续节点'
+        }`,
+      )
+      return false
+    }
     if (run.pendingQueue.length === 0) {
       this.finish(run, 'completed', '六阶段流水线全部完成（CoE 完整性审计通过）')
       return false
@@ -1719,6 +2282,36 @@ export class PipelineEngine {
         output: stepRes.output,
       })
 
+      // R2B：goal 结算（acceptance 只由宿主证据判定；模型自述不作数）
+      // - 宿主接受了 report_blocked（或 continuation 触顶等价）→ blocked 优先
+      if (stepRes.blockedRequest) {
+        this.setGoalStatus(run, 'blocked', stepRes.blockedRequest.reason)
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'warn',
+          `[goal] 已置 blocked：${stepRes.blockedRequest.reason}${
+            stepRes.blockedRequest.needs ? ` · needs: ${stepRes.blockedRequest.needs}` : ''
+          }`,
+        )
+      } else {
+        this.settleGoalForRun(run)
+      }
+      const goalAfterStep = run.state.goal
+      if (goalAfterStep && goalAfterStep.status !== 'active') {
+        if (goalAfterStep.status === 'complete') {
+          run.state.stage_status[String(stage)] = run.state.stage_status[String(stage)] ?? 'running'
+        }
+        this.finish(
+          run,
+          goalRunStatus(goalAfterStep.status) as PipelineStatus,
+          `目标（goal）进入终态 ${goalAfterStep.status}`,
+        )
+        this.hooks.onDirty?.()
+        return false
+      }
+
       if (run.pendingQueue.length === 0) {
         run.state.stage_status[String(stage)] = 'completed'
         this.finish(run, 'completed', '六阶段流水线全部完成（CoE 完整性审计通过）')
@@ -1732,7 +2325,7 @@ export class PipelineEngine {
         return false
       }
 
-      if (run.execution_mode === 'manual') {
+      if (run.execution_mode === 'manual' && !stepRes.reviewHandled) {
         run.status = 'awaiting_review'
         run.state.status = 'awaiting_review'
         run.awaiting_step_id = stepId
@@ -1934,6 +2527,8 @@ export class PipelineEngine {
 
     if (action === 'pause') {
       this.clearTimer(run)
+      // R2B：手动审阅闸门挂起时，先放行（提交本 attempt）再暂停，避免 promise 永久挂住
+      run.reviewWaiter?.resolve('finish')
       if (run.status === 'running' || run.status === 'awaiting_review') {
         run.status = 'paused'
         run.state.status = 'paused'
@@ -1948,7 +2543,8 @@ export class PipelineEngine {
     }
 
     if (action === 'advance') {
-      if (run.status !== 'awaiting_review' && run.status !== 'paused') {
+      const waiter = run.reviewWaiter
+      if (!waiter && run.status !== 'awaiting_review' && run.status !== 'paused') {
         throw Object.assign(new Error(`当前状态为 ${run.status}，无需手动放行`), { status: 409 })
       }
       const approvedStepId = run.awaiting_step_id
@@ -1959,12 +2555,24 @@ export class PipelineEngine {
       run.state.failed_role_id = null
       run.status = 'running'
       run.state.status = 'running'
+      // R2B：宿主记录用户批准（acceptance: user_approved 的唯一合法证据）
+      const approvals = run.state.goal_approvals ?? []
+      if (run.current_role && !approvals.includes(run.current_role)) {
+        run.state.goal_approvals = [...approvals, run.current_role]
+      }
       this.pushEvent(run, 'step_approved', {
         step_id: approvedStepId,
         stage: run.current_stage,
         role_id: run.current_role,
+        attempt_pending: Boolean(waiter),
       })
       this.pushLog(run, run.current_stage, run.current_role, 'info', '用户确认当前成果，放行下一 Agent')
+      if (waiter) {
+        // R2B 手动模式：放行 = 结束当前 attempt（提交发生在 runOneStep 的 step 落库处）
+        waiter.resolve('finish')
+        this.hooks.onDirty?.()
+        return run
+      }
       this.scheduleLoop(run)
       this.hooks.onDirty?.()
       return run
@@ -2046,6 +2654,60 @@ export class PipelineEngine {
     return run
   }
 
+  /**
+   * R2B · steer 入口（REST: POST /api/v1/pipelines/:id/input）
+   *
+   * - 手动模式 awaiting_review → **重开同一 attempt**（tool 历史与 plan 不丢）
+   * - 全自动 / 运行中 → 仅入队，在下一个工具 batch 边界 drain（不暂停）
+   * - goal=blocked → 用户补充输入即恢复 active
+   */
+  submitPipelineInput(
+    runId: string,
+    payload: { text: string; kind?: TurnInput['kind'] },
+  ): { run: PipelineRecord; input: TurnInput; reopened: boolean; queue_length: number } {
+    const run = this.runs.get(runId)
+    if (!run) {
+      throw Object.assign(new Error(`流水线会话不存在: ${runId}`), { status: 404 })
+    }
+    const text = String(payload.text ?? '').trim()
+    if (!text) {
+      throw Object.assign(new Error('输入内容不能为空'), { status: 422 })
+    }
+    const kind: TurnInput['kind'] =
+      payload.kind === 'system_note' || payload.kind === 'goal_update'
+        ? payload.kind
+        : 'user_message'
+    const input = this.enqueueTurnInput(run, kind, text)
+
+    // 目标被阻塞：用户补充输入即恢复（§6.2 第 4 条）
+    if (run.state.goal && run.state.goal.status === 'blocked') {
+      this.setGoalStatus(run, 'active', '用户补充输入，恢复目标')
+      run.status = 'running'
+      run.state.status = 'running'
+      run.error_message = null
+      run.state.error_message = null
+      if (!run.isExecuting && !run.timer) this.scheduleLoop(run)
+    }
+
+    const waiter = run.reviewWaiter
+    const reopened = Boolean(waiter)
+    if (waiter) {
+      // 手动模式：重开同一 attempt（保留 tool 历史与 plan）
+      waiter.resolve('continue')
+    }
+    // goal 快照有变化时，作为 goal_update 差量注入（同一 attempt 内生效）
+    this.queueGoalSnapshotIfChanged(run)
+    run.updated_at = nowIso()
+    this.hooks.onDirty?.(run.id)
+    return { run, input, reopened, queue_length: run.pendingInput.length }
+  }
+
+  /**
+   * R2B · `chatWithStep` 改为**委托 steer 通道**（保留原签名与响应字段）。
+   *
+   * 不再走 `JSON.stringify(step.output).slice(0, 3500)` 的旁路：用户消息作为 `TurnInput`
+   * 投递给当前节点，模型在同一 attempt 内继续采样（可继续调工具、改工作区、更新 plan）。
+   */
   async chatWithStep(
     runId: string,
     stepId: string,
@@ -2065,18 +2727,9 @@ export class PipelineEngine {
       throw Object.assign(new Error('对话内容不能为空'), { status: 422 })
     }
 
-    const { binding, llmConfig } = this.hooks.resolveRoleExecution(
-      step.role_id,
-      run.overrides,
-      run.prompt_overrides,
-    )
-    if (!llmConfig || !llmConfig.base_url.trim() || !llmConfig.model.trim()) {
-      throw Object.assign(
-        new Error(`角色「${step.role_display_name}」未配置有效的 LLM Base URL 与 Model ID`),
-        { status: 422 },
-      )
-    }
-
+    const steerText = reviseOutput
+      ? `${cleanMsg}\n\n（用户要求同时修订本步产出：结束时用 submit_result 提交更新后的结构化结果）`
+      : cleanMsg
     const userMsg: AgentChatMessage = {
       id: newId('msg'),
       role: 'user',
@@ -2084,78 +2737,21 @@ export class PipelineEngine {
       created_at: nowIso(),
     }
     step.conversation.push(userMsg)
-    this.pushLog(
-      run,
-      step.stage,
+    step.updated_at = nowIso()
+
+    const res = this.submitPipelineInput(runId, { text: steerText, kind: 'user_message' })
+    const { binding } = this.hooks.resolveRoleExecution(
       step.role_id,
-      'info',
-      `[用户追问 · ${step.role_display_name}] ${cleanMsg.slice(0, 160)}`,
+      run.overrides,
+      run.prompt_overrides,
     )
-
-    let tokenBuf = ''
-    const historyMessages = step.conversation.slice(-10).map((m) => ({
-      role: m.role,
-      content: m.content,
-    }))
-    const systemContent =
-      `${binding.system_prompt}\n\n` +
-      `当前任务「${run.title}」的本步已有结构化产出如下：\n${JSON.stringify(step.output, null, 2).slice(0, 3500)}\n` +
-      (reviseOutput
-        ? '用户要求根据本次讨论同时修订本步产出，请在回答末尾附带更新后的 ```json { "summary": "...", ... } ```。'
-        : '请结合已有实验与推理成果直接、严谨地回应用户追问。')
-
-    const replyText = await callLlmChat(
-      llmConfig,
-      [{ role: 'system', content: systemContent }, ...historyMessages],
-      {
-        temperature: binding.temperature,
-        maxTokens: binding.max_tokens,
-        onToken: (piece) => {
-          tokenBuf += piece
-          if (tokenBuf.includes('\n') || tokenBuf.length >= 120) {
-            this.pushLog(run, step.stage, step.role_id, 'stream', tokenBuf.trimEnd())
-            tokenBuf = ''
-          }
-        },
-      },
-    )
-    if (tokenBuf) {
-      this.pushLog(run, step.stage, step.role_id, 'stream', tokenBuf.trimEnd())
-    }
-    const parsedJson = extractJsonObject(replyText)
-
-    if (reviseOutput) {
-      step.output = {
-        ...step.output,
-        ...(parsedJson ?? {}),
-        user_revision_note: cleanMsg,
-        revised_at: nowIso(),
-      }
-      const nextSummary =
-        typeof parsedJson?.summary === 'string' && parsedJson.summary.trim()
-          ? parsedJson.summary.trim()
-          : `${String(step.output_summary.text ?? '')}（已按反馈修订：${cleanMsg.slice(0, 32)}）`
-      step.output_summary = {
-        ...step.output_summary,
-        text: nextSummary,
-        revised: true,
-      }
-      step.updated_at = nowIso()
-
-      if (step.role_id === 'method_code_auditor' && run.state.coe_audit) {
-        run.state.coe_audit = this.buildLiveCoeReport(run, step.output)
-      }
-      this.pushEvent(run, 'step_revised', {
-        step_id: step.step_id,
-        role_id: step.role_id,
-        note: cleanMsg.slice(0, 120),
-      })
-    }
-
+    const replyContent = res.reopened
+      ? `已作为 steer 指令投递给「${step.role_display_name}」：同一 attempt 已重开（tool 历史与 plan 保留），Agent 继续执行，自停后会再次等待你审阅。`
+      : `已入队为 steer 指令（队列 ${res.queue_length} 条）：Agent 会在下一个工具调用批次边界注入并据此调整，不暂停流水线。`
     const assistantMsg: AgentChatMessage = {
       id: newId('msg'),
       role: 'assistant',
-      content: replyText,
+      content: replyContent,
       created_at: nowIso(),
       model: binding.model,
       execution_kind: 'live',
@@ -2164,13 +2760,20 @@ export class PipelineEngine {
     step.conversation.push(assistantMsg)
     step.updated_at = nowIso()
     run.updated_at = nowIso()
-
+    this.pushEvent(run, 'step_chat_steered', {
+      step_id: step.step_id,
+      role_id: step.role_id,
+      reopened: res.reopened,
+      queue_length: res.queue_length,
+    })
     this.pushLog(
       run,
       step.stage,
       step.role_id,
       'info',
-      `[${step.role_display_name} 回复] ${replyText.replace(/\s+/g, ' ').slice(0, 140)}`,
+      `[steer · ${step.role_display_name}] ${cleanMsg.slice(0, 160)}${
+        res.reopened ? '（已重开 attempt）' : '（已入队）'
+      }`,
     )
     this.hooks.onDirty?.()
     return { step: { ...step, conversation: [...step.conversation] }, reply: assistantMsg }

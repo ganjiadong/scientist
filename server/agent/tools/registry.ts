@@ -33,6 +33,7 @@ import { listFilesTool } from './listFiles'
 import { readFileTool } from './readFile'
 import { buildSubmitResultTool, SUBMIT_RESULT_NAME } from './submitResult'
 import { updatePlanTool } from './updatePlan'
+import { reportBlockedTool, REPORT_BLOCKED_NAME } from './reportBlocked'
 import { writeFileTool } from './writeFile'
 import { execCommandTool } from './execCommand'
 import { readCommandOutputTool } from './readCommandOutput'
@@ -54,6 +55,7 @@ export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
     'exec_command',
     'update_plan',
     FINISH_NAME,
+    REPORT_BLOCKED_NAME,
     SUBMIT_RESULT_NAME,
   ],
   coding: [
@@ -67,6 +69,7 @@ export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
     'stop_command',
     'update_plan',
     FINISH_NAME,
+    REPORT_BLOCKED_NAME,
     SUBMIT_RESULT_NAME,
   ],
   review: [
@@ -76,9 +79,19 @@ export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
     'exec_command',
     'update_plan',
     FINISH_NAME,
+    REPORT_BLOCKED_NAME,
     SUBMIT_RESULT_NAME,
   ],
-  writing: ['read_file', 'list_files', 'grep', 'apply_patch', 'update_plan', FINISH_NAME, SUBMIT_RESULT_NAME],
+  writing: [
+    'read_file',
+    'list_files',
+    'grep',
+    'apply_patch',
+    'update_plan',
+    FINISH_NAME,
+    REPORT_BLOCKED_NAME,
+    SUBMIT_RESULT_NAME,
+  ],
 }
 
 /** writing 组只能改 paper/ 目录（§3.2：评审/写作不能改被判对象） */
@@ -101,6 +114,8 @@ function registryFor(name: string, role: RoleManifest): RegisteredTool | null {
       return writeFileTool
     case 'update_plan':
       return updatePlanTool
+    case REPORT_BLOCKED_NAME:
+      return reportBlockedTool
     case 'exec_command':
       return execCommandTool
     case 'read_command_output':
