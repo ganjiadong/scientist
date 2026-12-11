@@ -62,6 +62,7 @@ function createApiRouter(): express.Router {
       ])
       res.json({
         status: 'ok',
+        pid: process.pid,
         sqlite_wal_enabled: true,
         storage_mode: 'sqlite-wal',
         allowed_cidrs_count: sec.allowed_cidrs.length,
@@ -828,17 +829,54 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares)
   }
 
-  const shutdown = () => {
+  let shuttingDown = false
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    console.log(`[Paper Factory] Received ${signal} (pid=${process.pid}), shutting down...`)
+    const forceTimer = setTimeout(() => {
+      ipFilter.stopWatcher()
+      store.close()
+      process.exit(0)
+    }, 3000)
+    forceTimer.unref()
+
+    for (const client of wss.clients) {
+      try {
+        client.terminate()
+      } catch {
+        /* ignore */
+      }
+    }
+    wss.close()
+    server.close(() => {
+      clearTimeout(forceTimer)
+      ipFilter.stopWatcher()
+      store.close()
+      process.exit(0)
+    })
+    server.closeAllConnections?.()
+  }
+  process.on('SIGINT', () => shutdown('SIGINT'))
+  process.on('SIGTERM', () => shutdown('SIGTERM'))
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(
+        `[Paper Factory] ERROR: 端口 ${HOST}:${PORT} 已被占用 (EADDRINUSE, pid=${process.pid})。` +
+          `请先停止占用该端口的旧进程（例如执行 ./deploy.sh stop 或排查 ss -ltnp / lsof），或在 .env 中修改 PORT。`,
+      )
+    } else {
+      console.error(`[Paper Factory] Server listen error (pid=${process.pid}):`, err)
+    }
     ipFilter.stopWatcher()
     store.close()
-    process.exit(0)
-  }
-  process.on('SIGINT', shutdown)
-  process.on('SIGTERM', shutdown)
+    process.exit(1)
+  })
 
   server.listen(PORT, HOST, () => {
     console.log(
-      `[Paper Factory] Server listening on http://${HOST}:${PORT} (storageRoot=${store.storageLayout.storage_root})`,
+      `[Paper Factory] Server listening on http://${HOST}:${PORT} (pid=${process.pid}, storageRoot=${store.storageLayout.storage_root})`,
     )
   })
 }

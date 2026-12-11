@@ -1,85 +1,110 @@
 # Paper Factory · 自动化科研实验工厂
 
-基于六阶段 26 子 Agent 架构构建的 B/S 科研自动化实验平台。面向本地及实验室 GPU 服务器部署，采用深色科研 IDE 视觉风格，支持项目/方案/流水线完整 CRUD、任务暂停与破坏性重启（清空会话与任务目录）、`.env` 统一存储根目录（跨任务共享 HuggingFace 缓存 + 任务内共享工作目录）、LLM 端点启停/复制与自动回退、动态热生效 IP 白名单。
+基于 **六阶段 26 子 Agent** 架构与 **项目 1:1 Docker 容器隔离运行时** 构建的 B/S 科研自动化实验平台。面向本地工作站及实验室 GPU 服务器部署，采用深色科研 IDE 控制台界面，内置 SQLite WAL 持久化、GPU 显存与外部占用监测、WebSocket 实时日志终端、LLM 端点管理与自动回退，以及动态热生效 IP 访问白名单。
 
 ---
 
 ## 核心功能
 
-- **六阶段 26 子 Agent 流水线**：完整覆盖文献局限挖掘与校验、种子想法生成与新颖性检测、基线/子集/全量实验编码与精修、想法进化选择、对照消融与严格对比、论文初稿/Peer Review/Rebuttal、以及 Meta-Review 与 CoE 终审。
-- **完整 CRUD 与任务暂停/重启**：
-  - 项目、研究方案、流水线任务全面支持创建、查看、编辑与级联删除。
-  - 每个流水线任务支持 **暂停**（运行中或等待人工审阅时可暂停）与 **重启**（清空历史步骤产出、多轮对话、实时日志、关联容器会话，并彻底清空重建任务目录文件）。
-- **统一 `.env` 存储架构（移除宿主机挂载白名单）**：
-  - 整个工程数据统一挂载于 `.env` 中的 `PAPER_FACTORY_STORAGE_ROOT`（默认 `./storage`）。
-  - **跨任务共享存储**（`<root>/shared` → 容器内自动挂载 `/shared`）：自动注入 `HF_HOME`、`HF_DATASETS_CACHE`、`TRANSFORMERS_CACHE`、`HUGGINGFACE_HUB_CACHE`、`TORCH_HOME`，跨任务持久化保存 HuggingFace 缓存模型与数据集。
-  - **任务内共享存储**（`<root>/tasks/<run_id>` → `workspace/` 自动挂载为容器 `/workspace`）：包含 `stages/`、`artifacts/`、`workspace/`、`logs/`，任务内全部 26 个 Agent 共享并可直接读写该目录下所有文件。
-- **LLM 端点启用/停用、复制与自动回退**：
-  - 支持一键启用/停用 LLM 端点与完整克隆复制（保留密钥并在服务端生成新标识端点）。
-  - 某个端点被停用后，已绑定该端点的 Agent 在运行时自动回退至默认/首个启用端点，并在绑定列表清晰提示原端点已停用。
-- **动态热生效 IP 访问白名单**：默认关闭，增删 CIDR 实时写入 `.meta/security.json` 秒级生效，无需重启服务。
+### 1. 项目与 1:1 容器运行时（项目与容器）
+- **项目与研究方案完整 CRUD**：支持项目创建、编辑、级联删除，以及研究方案与项目事件时间线管理。
+- **1:1 专属实验容器**：每个项目绑定独立 Docker 容器（`pf_<project_id>`），支持启动、停止、重建及服务重启后的自动状态对账（Reconcile）。
+- **容器安全基线与代理配置**：内置可配置安全基线（`--init`、`--cap-drop=ALL`、`--security-opt=no-new-privileges:true`、`--pids-limit`、`host.docker.internal`），支持容器级 `HTTP/HTTPS/ALL/NO_PROXY` 代理配置，且不会将宿主机 LLM 密钥泄露到容器环境变量中。
+- **真实 GPU 探测与租约管理**：通过 `nvidia-smi` 与 Docker 容器进程联合探测，自动识别平台容器占用与宿主机外部进程显存占用（可配阈值 `GPU_EXTERNAL_BUSY_MIB`）。
+
+### 2. 实验工作台（Experiment Workbench）
+- **容器内文件管理**：支持工作区文件检索（find/grep）、代码查看、补丁编辑与 Git 快照回滚。
+- **WebSocket 实时命令终端**：集成 `xterm.js`，支持在项目容器内异步/同步执行实验命令、实时流式查看输出日志以及中途终止任务。
+
+### 3. 六阶段 26 子 Agent 科研流水线（Agent 流程）
+- **全流程科研编排**：覆盖 Stage 1（局限挖掘与种子想法）→ Stage 2（编码与规格审计）→ Stage 3（进化迭代与想法选择）→ Stage 4（消融实验与严格比较）→ Stage 5（论文撰写与同行评审）→ Stage 6（元评审与 CoE 完整性审计），共 26 个细分角色（分属调研与构思、编程与实验、评审、写作与终审 4 个分组）。
+- **灵活执行控制**：支持 `auto`（自动推进）与 `manual`（人工审阅单步推进）模式切换，支持启动、暂停、恢复、单步、推进、取消、重试与破坏性重启（清空历史步骤、对话与日志，并可选清理工作区代码）。
+- **单步多轮交互与模型覆盖**：支持针对任意已完成步骤发起多轮对话与产出修订；支持在单条流水线粒度按分组或单角色覆盖 LLM 端点、System Prompt、`temperature` 与 `max_tokens`。
+
+### 4. 配置中心（Config Center）
+- **LLM 端点管理**：支持 OpenAI / Anthropic 兼容接口配置、代理设置、一键连通性测试、端点克隆复制、启用/停用切换；停用端点时已绑定角色自动回退至默认或首个可用端点。
+- **容器模板与安全基线**：统一维护镜像、GPU 分配、共享内存（`shm_size`）、内存限制、默认启动命令前缀与全局容器安全基线。
+- **26 角色全局绑定与参数调优**：按全局默认、角色分组或单角色配置模型绑定与生成参数。
+- **动态热生效 IP 访问白名单**：默认关闭，支持 CIDR 白名单配置、防误锁校验、可信反向代理头（`X-Forwarded-For`）及近期拦截记录；规则保存在 `.meta/security.json`，修改后秒级热生效无需重启服务。
+
+### 5. 统一持久化与目录隔离
+- **SQLite WAL 数据库**：采用 Node.js 内置 `node:sqlite`（WAL 模式），持久化至 `<ROOT_DIR>/.meta/paper_factory.db`（兼容旧版 `state.json` 自动一次性迁移）。
+- **统一存储根目录**：所有数据集中在 `.env` 指定的 `PAPER_FACTORY_ROOT_DIR`（兼容 `PAPER_FACTORY_STORAGE_ROOT`，默认 `./storage`）：
+  - **跨任务共享目录**（`<root>/share` → 容器 `/share`）：自动注入 `HF_HOME`、`HF_DATASETS_CACHE`、`TRANSFORMERS_CACHE`、`HUGGINGFACE_HUB_CACHE`、`TORCH_HOME`、`PAPER_FACTORY_SHARED_DIR`，跨项目复用模型权重与数据集缓存。
+  - **任务工作目录**（`<root>/tasks/<project_id>` → 容器 `/workspace`）：自动注入 `PAPER_FACTORY_TASK_DIR`，隔离项目代码、实验产物与阶段产出。
 
 ---
 
 ## 运行环境要求
 
-- **操作系统**：Linux（推荐 Ubuntu 20.04 / 22.04+，需真实调度容器与 GPU 时建议 Linux + NVIDIA Driver + NVIDIA Container Toolkit）
-- **容器与 GPU 运行时**：Docker Engine（用户需具备访问 `/var/run/docker.sock` 权限）与 `nvidia-smi`
-- **Node.js**：`>= 18.0.0`（推荐 `v20 LTS` 或 `v22 LTS`）
+- **操作系统**：Linux（推荐 Ubuntu 20.04 / 22.04+；需调度真实容器与 GPU 时建议 Linux + NVIDIA Driver + NVIDIA Container Toolkit）
+- **Node.js**：`>= 22.5.0`（推荐 **v22 LTS** 或 **v24 LTS**，服务端依赖 Node 内置 `node:sqlite` 模块）
 - **包管理器**：`npm`（随 Node.js 自带）
+- **容器与 GPU 运行时**（可选，用于真实容器执行与显卡调度）：Docker Engine（运行用户需有权限访问 `/var/run/docker.sock`）与 `nvidia-smi`
+
+> 注：在 Node.js v22 / v24 下启动时日志中出现 `ExperimentalWarning: SQLite is an experimental feature` 属于 Node 内置 `node:sqlite` 的正常提示，不影响运行。
 
 ---
 
 ## 快速开始：一键部署
 
+1. 初始化环境变量配置：
+
 ```bash
 cp .env.example .env
 ```
 
-编辑 `.env`：
+按需编辑 `.env`：
 
 ```ini
 MOBIUS_API_KEY=sk-your-token-here
+PAPER_FACTORY_ROOT_DIR=./storage
 PAPER_FACTORY_STORAGE_ROOT=./storage
-PAPER_FACTORY_SHARED_SUBDIR=shared
+PAPER_FACTORY_SHARED_SUBDIR=share
 PAPER_FACTORY_TASKS_SUBDIR=tasks
+PAPER_FACTORY_DEFAULT_PIDS_LIMIT=512
 GPU_EXTERNAL_BUSY_MIB=512
 PORT=3000
 HOST=0.0.0.0
 ```
 
-执行部署脚本：
+2. 执行一键部署脚本（自动检查 Node 环境、安装依赖、类型校验、构建前端并后台启动）：
 
 ```bash
 chmod +x deploy.sh
 ./deploy.sh
 ```
 
+3. 访问控制台：打开 `http://<服务器IP>:3000`。
+
 ### `deploy.sh` 运维命令
 
 | 命令 | 说明 |
 | --- | --- |
-| `./deploy.sh` / `./deploy.sh install` | 安装依赖、构建前端并后台启动服务 |
-| `./deploy.sh start` | 后台启动生产服务 |
-| `./deploy.sh stop` | 停止后台服务 |
-| `./deploy.sh restart` | 重启后台服务 |
-| `./deploy.sh status` | 查看进程存活状态与 `/api/v1/health` 响应 |
-| `./deploy.sh logs` | 实时跟踪服务日志 (`./storage/.meta/server.log`) |
-| `./deploy.sh build` | 仅重新检查类型并构建前端静态资源 |
-| `./deploy.sh systemd` | 生成 `paperfactory.service`（`sudo` 执行可自动注册启用） |
+| `./deploy.sh` / `./deploy.sh install` | 安装依赖、校验类型、构建前端并启动/重启生产服务 |
+| `./deploy.sh start` | 后台单进程启动生产服务（自动检测端口占用与 `systemd` 冲突，并校验健康端点 PID） |
+| `./deploy.sh stop` | 优雅停止服务并自动清理残留的孤儿 Paper Factory 进程（若由 `systemd` 托管且为 root 会同步停止） |
+| `./deploy.sh restart` | 清理旧进程后重启服务（`systemd` 托管模式下通过 `systemctl` 重启） |
+| `./deploy.sh status` | 查看运行状态（PID / `systemd` / 端口占用）与 `/api/v1/health` 响应 |
+| `./deploy.sh logs` | 实时跟踪服务日志（`<STORAGE_ROOT>/.meta/server.log`） |
+| `./deploy.sh build` | 仅执行前后端 TypeScript 类型检查与前端生产构建 |
+| `./deploy.sh systemd` | 生成 `paperfactory.service`（root 权限执行会自动停止手动实例并注册启用开机自启） |
 
 ---
 
-## 手动安装与开发模式
+## 手动安装与本地开发
 
 ```bash
 npm install
 cp .env.example .env
 
-# 开发模式（Express + Vite 单端口热开发）
+# 开发模式（Express + Vite 中间件单端口运行）
 npm run dev
 
-# 生产模式
+# 仅执行前端类型检查
+npm run typecheck
+
+# 生产构建与启动
 npm run build
 npm start
 ```
@@ -88,15 +113,35 @@ npm start
 
 ## 环境变量说明
 
-| 变量名 | 是否必填 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `MOBIUS_API_KEY` | 推荐填写 | 空 | 预置 `qwen4-35b-a3b` 与 `qwen3.8-27b` 端点的访问密钥，也可直接在配置中心 UI 维护 |
-| `PAPER_FACTORY_STORAGE_ROOT` | 可选 | `./storage` | 统一工程存储根目录（内含 `.meta/`、`projects/`、`shared/`、`tasks/`） |
-| `PAPER_FACTORY_SHARED_SUBDIR` | 可选 | `shared` | 跨任务共享存储子目录名（自动挂载容器 `/shared`） |
-| `PAPER_FACTORY_TASKS_SUBDIR` | 可选 | `tasks` | 任务独立工作目录根子目录名（`<run_id>/workspace` 自动挂载容器 `/workspace`） |
-| `GPU_EXTERNAL_BUSY_MIB` | 可选 | `512` | 外部宿主机进程显存占用达到该阈值（MiB）时标记对应 GPU 为外部占用 |
-| `PORT` | 可选 | `3000` | HTTP 与 WebSocket 共用监听端口 |
-| `HOST` | 可选 | `0.0.0.0` | 监听网卡地址 |
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MOBIUS_API_KEY` | 空 | 可选，预置 LLM 端点的初始 API Key（也可随时在「配置中心」UI 中配置与修改） |
+| `PAPER_FACTORY_ROOT_DIR` | `./storage` | 统一存储根目录（优先读取；包含 `.meta/`、`share/`、`tasks/`） |
+| `PAPER_FACTORY_STORAGE_ROOT` | `./storage` | `PAPER_FACTORY_ROOT_DIR` 的向后兼容别名（`deploy.sh` 也会读取此项，建议与 `PAPER_FACTORY_ROOT_DIR` 保持一致） |
+| `PAPER_FACTORY_SHARED_SUBDIR` | `share` | 跨任务共享目录子目录名（挂载为容器 `/share`；若未设置且存在旧版 `shared/` 会自动兼容） |
+| `PAPER_FACTORY_TASKS_SUBDIR` | `tasks` | 项目任务工作目录根子目录名（挂载为容器 `/workspace`） |
+| `PAPER_FACTORY_DEFAULT_PIDS_LIMIT` | `512` | 容器默认最大进程数限制（范围 `64`–`8192`） |
+| `PAPER_FACTORY_DEFAULT_HTTP_PROXY` | 空 | 可选，容器默认 `HTTP_PROXY` |
+| `PAPER_FACTORY_DEFAULT_HTTPS_PROXY` | 空 | 可选，容器默认 `HTTPS_PROXY` |
+| `PAPER_FACTORY_DEFAULT_ALL_PROXY` | 空 | 可选，容器默认 `ALL_PROXY` |
+| `PAPER_FACTORY_DEFAULT_NO_PROXY` | `localhost,127.0.0.1,host.docker.internal` | 可选，容器默认 `NO_PROXY` |
+| `GPU_EXTERNAL_BUSY_MIB` | `512` | 宿主机外部进程显存占用达到该阈值（MiB）时，标记对应 GPU 为外部占用 |
+| `HTTP_PROXY` / `HTTPS_PROXY` | 空 | 可选，服务端调用 LLM API 时的默认出站代理 |
+| `PORT` | `3000` | HTTP API、WebSocket 与 Web 控制台共用端口 |
+| `HOST` | `0.0.0.0` | 服务监听网卡地址 |
+
+---
+
+## 常见问题排查
+
+- **端口冲突（`EADDRINUSE: address already in use 0.0.0.0:3000`）**：
+  - 执行 `./deploy.sh restart` 清理残留进程并重新启动；
+  - 若使用过 `systemd` 托管，请统一使用 `systemctl` 或 `./deploy.sh restart` 管理，避免与手动 `./deploy.sh start` 混用；
+  - 若 3000 端口被其他非本项目程序占用，可执行 `ss -ltnp 'sport = :3000'` 排查，或在 `.env` 中修改 `PORT` 后重启。
+- **无法访问页面（403 来源 IP 不在访问白名单内）**：
+  - 直接编辑 `<ROOT_DIR>/.meta/security.json`，将当前 IP/CIDR 加入 `allowed_cidrs` 或设置 `"enabled": false`，约 1.5 秒内自动热生效，无需重启服务。
+- **Docker / GPU 状态显示不可用**：
+  - 确认宿主机已启动 Docker Daemon 且运行服务的用户具备访问 `/var/run/docker.sock` 权限；GPU 调度需安装 NVIDIA 驱动及 `nvidia-container-toolkit`。
 
 ---
 
@@ -104,24 +149,29 @@ npm start
 
 ```text
 .
-├── deploy.sh                 # 一键部署与生命周期管理脚本
-├── README.md                 # 安装与配置文档
-├── .env.example              # 环境变量模板
-├── server.ts                 # Express + WebSocket + SPA 服务入口
+├── deploy.sh                   # 一键部署、进程管理与 systemd 运维脚本
+├── README.md                   # 项目说明与部署文档
+├── .env.example                # 环境变量配置模板
+├── package.json                # 依赖与构建脚本
+├── server.ts                   # Express API、WebSocket 日志流与前端 SPA 入口
 ├── server/
-│   ├── dockerRuntime.ts      # Docker 容器控制与自动 /shared、/workspace 挂载
-│   ├── gpuMonitor.ts         # nvidia-smi GPU 与外部进程显存探测
-│   ├── fileStore.ts          # 宿主机工作区文件工具与 Git 快照
-│   ├── llmClient.ts          # OpenAI / Anthropic 流式调用、代理与连通性检测
-│   ├── pipelineEngine.ts     # Paper Factory 六阶段引擎、暂停/重启与 CoE 报告
-│   ├── roles.ts              # 26 个子 Agent 定义与默认 System Prompt
-│   ├── security.ts           # 动态热加载 IP 白名单引擎
-│   ├── persistence.ts        # 存储根目录规划与原子文件落盘工具
-│   └── store.ts              # 项目/方案/任务 CRUD、GPU 租约与配置中心存储
-├── frontend/                 # React + Tailwind + xterm.js 前端控制台
-└── storage/                  # 统一持久化根目录 (PAPER_FACTORY_STORAGE_ROOT)
-    ├── .meta/                # state.json、security.json、server.pid、server.log
-    ├── projects/             # 项目工作区 (research/ & experiments/)
-    ├── shared/               # 跨任务共享存储 (hf_cache/, datasets/, models/)
-    └── tasks/                # 任务独立目录 (<run_id>/stages|artifacts|workspace|logs)
+│   ├── db.ts                   # SQLite WAL 持久化层 (node:sqlite)
+│   ├── dockerRuntime.ts        # 1:1 项目容器控制、安全基线与 /share、/workspace 挂载
+│   ├── fileStore.ts            # 工作区文件检索、补丁与 Git 快照回滚
+│   ├── gpuMonitor.ts           # nvidia-smi 与外部显存占用探测
+│   ├── llmClient.ts            # OpenAI / Anthropic 兼容调用、代理与连通性测试
+│   ├── persistence.ts          # 存储根目录布局与原子 JSON 写入工具
+│   ├── pipelineEngine.ts       # 六阶段 26 角色流水线引擎、暂停/重启、多轮对话与 CoE 审计
+│   ├── roles.ts                # 26 个子 Agent 角色定义、分组与默认 Prompt
+│   ├── security.ts             # 动态热加载 IP 白名单引擎
+│   └── store.ts                # 核心业务状态管理（项目/方案/会话/任务/配置中心）
+├── frontend/                   # React 18 + TypeScript + Tailwind CSS + xterm.js 前端控制台
+│   └── src/
+│       ├── api/                # REST API 与类型定义
+│       ├── components/         # 通用组件（顶部栏、文件浏览器、终端日志、弹窗等）
+│       └── pages/              # 四大核心视图（项目与容器 / 实验工作台 / Agent 流程 / 配置中心）
+└── storage/                    # 运行时持久化根目录 (PAPER_FACTORY_ROOT_DIR)
+    ├── .meta/                  # paper_factory.db (SQLite WAL)、security.json、server.pid、server.log
+    ├── share/                  # 跨任务共享存储 (huggingface/, datasets/, models/) -> 容器 /share
+    └── tasks/                  # 项目任务工作区 (<project_id>/...) -> 容器 /workspace
 ```
