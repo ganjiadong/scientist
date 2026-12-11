@@ -40,6 +40,13 @@ import type {
   TimelineEventView,
   ViewFileResult,
 } from '../frontend/src/api/types'
+import type {
+  AgentExecCapability,
+  AgentExecLogChunk,
+  AgentExecSnapshot,
+  AgentExecStopResult,
+  AgentWorkspaceLike,
+} from './agent/types'
 import { PaperFactoryDb, type DbProjectRow, type LegacyDiskState } from './db'
 import {
   buildExternalCliBridgeCommand,
@@ -194,6 +201,15 @@ export class ScientistStore {
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
         this.resolveRoleExecution(roleId, overrides, promptOverrides),
       onContainerAction: (sessionId, action) => this.handlePipelineContainerAction(sessionId, action),
+      getAgentWorkspace: (run) => this.getAgentWorkspace(run),
+      getAgentExec: (sessionId) => {
+        const session = this.sessions.get(sessionId)
+        return session ? this.buildAgentExecCapability(session.id) : null
+      },
+      killBackgroundTask: async (taskId) => {
+        const res = await this.killTask(taskId)
+        return { status: res.status, exit_code: res.exit_code, terminated: res.terminated }
+      },
       ensureProjectContainerReady: (projectId) => this.ensureProjectContainerReady(projectId),
       getSessionDetail: (sessionId) => {
         const found = this.sessions.get(sessionId)
@@ -981,29 +997,11 @@ export class ScientistStore {
     }
 
     if (action.type === 'exec' && action.cmd) {
-      try {
-        const snap = await this.execInSessionAndWait(session.id, {
-          cmd: action.cmd,
-          cwd: action.cwd,
-          source_role: `agent:${action.role_id}`,
-        })
-        return {
-          type: 'exec',
-          ok: snap.status === 'succeeded' && snap.exit_code === 0,
-          cmd: action.cmd,
-          task_id: snap.task_id,
-          exit_code: snap.exit_code,
-          status: snap.status,
-          tail: snap.tail,
-        }
-      } catch (err) {
-        return {
-          type: 'exec',
-          ok: false,
-          cmd: action.cmd,
-          error: (err as Error).message,
-        }
-      }
+      return this.execContainerCommand(session.id, {
+        cmd: action.cmd,
+        ...(action.cwd ? { cwd: action.cwd } : {}),
+        role_id: action.role_id,
+      })
     }
 
     return {
@@ -1012,6 +1010,122 @@ export class ScientistStore {
       error: '无效的容器操作指令',
     }
   }
+
+  /**
+   * 容器 exec 的可复用入口（R2 B 波抽取，行为与 handlePipelineContainerAction 的 exec 分支一致）：
+   * 阻塞等待到命令结束（容器模板 timeout_sec 为上限），返回 TaskSnapshot 的投影。
+   */
+  async execContainerCommand(
+    sessionId: string,
+    payload: { cmd: string; cwd?: string; role_id?: string },
+  ): Promise<ContainerActionExecResult> {
+    const session = this.sessions.get(sessionId)
+    if (!session || session.status !== 'running') {
+      return {
+        type: 'exec',
+        ok: false,
+        cmd: payload.cmd,
+        error: `绑定的 1:1 项目容器会话 ${sessionId} 未处于运行状态`,
+      }
+    }
+    try {
+      const snap = await this.execInSessionAndWait(session.id, {
+        cmd: payload.cmd,
+        cwd: payload.cwd,
+        source_role: payload.role_id ? `agent:${payload.role_id}` : 'agent',
+      })
+      return {
+        type: 'exec',
+        ok: snap.status === 'succeeded' && snap.exit_code === 0,
+        cmd: payload.cmd,
+        task_id: snap.task_id,
+        exit_code: snap.exit_code,
+        status: snap.status,
+        tail: snap.tail,
+      }
+    } catch (err) {
+      return {
+        type: 'exec',
+        ok: false,
+        cmd: payload.cmd,
+        error: (err as Error).message,
+      }
+    }
+  }
+
+  /**
+   * R2 B 波：给 agent 工具循环注入的容器执行能力（exec_command / read_command_output / stop_command）。
+   * - `run` → `execInSession`（最多等 wait_ms 后返回快照，正是 yield_ms 的语义）
+   * - `readOutput` → `readTaskLogs`
+   * - `stop` → `killTask`
+   * 注：容器网关把 stdout/stderr 写进同一份日志，因此 `stdout` 承载合并日志，`stderr` 为空。
+   */
+  buildAgentExecCapability(sessionId: string): AgentExecCapability {
+    return {
+      run: async (request): Promise<AgentExecSnapshot> => {
+        const snap = await this.execInSession(sessionId, {
+          cmd: request.cmd,
+          ...(request.cwd ? { cwd: request.cwd } : {}),
+          ...(typeof request.wait_ms === 'number' ? { wait_ms: request.wait_ms } : {}),
+          source_role: 'agent:tool',
+        })
+        const running = snap.status === 'running' || snap.status === 'pending'
+        let merged = snap.tail ?? ''
+        if (!running) {
+          // 已结束：读全量日志（上限 4MB），让截断层决定回灌多少
+          try {
+            const full = this.readTaskLogs(snap.task_id, 0, 4 * 1024 * 1024)
+            if (full.data) merged = full.data
+          } catch {
+            /* 读不到全量时退回 tail */
+          }
+        }
+        return {
+          task_id: snap.task_id,
+          status: snap.status,
+          exit_code: snap.exit_code,
+          stdout: merged,
+          stderr: '',
+          tail: snap.tail ?? '',
+          next_offset: snap.next_offset,
+          cwd: snap.cwd,
+          log_path: snap.log_path ?? undefined,
+        }
+      },
+      readOutput: async (request): Promise<AgentExecLogChunk> => {
+        const res = this.readTaskLogs(request.task_id, request.offset ?? 0, request.limit)
+        return {
+          task_id: res.task_id,
+          status: res.status,
+          exit_code: res.exit_code,
+          data: res.data,
+          offset: res.offset,
+          next_offset: res.next_offset,
+          eof: res.eof,
+          size: res.size,
+        }
+      },
+      stop: async (request): Promise<AgentExecStopResult> => {
+        const res = await this.killTask(request.task_id)
+        return {
+          task_id: res.task_id,
+          status: res.status,
+          exit_code: res.exit_code,
+          terminated: res.terminated,
+          signal: res.signal,
+          reason: res.reason,
+        }
+      },
+    }
+  }
+
+  /** R2 B 波：agent 文件工具使用的工作区（与容器 /workspace 同源，路径语义对齐 exec 的 cwd） */
+  getAgentWorkspace(run: PipelineRecord): AgentWorkspaceLike {
+    const session = run.linked_session_id ? this.sessions.get(run.linked_session_id) : undefined
+    if (session) return session.workspace
+    return this.getTaskWorkspace(run.id)
+  }
+
 
   // -------------------------------------------------------------------------
   // Timeline

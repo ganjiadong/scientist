@@ -28,6 +28,9 @@ export interface SerializedWorkspace {
 
 const IGNORED_DIRS = new Set(['.git', '.logs', '__pycache__', 'node_modules', '.pytest_cache'])
 
+/** R2：内部产物目录（spill 日志等），不进 git 快照（§3.5） */
+const INTERNAL_EXCLUDE_ENTRIES = ['.pf/']
+
 function normalizeRelPath(raw: string): string {
   const cleaned = raw.replace(/\\/g, '/').trim()
   if (!cleaned || cleaned === '.' || cleaned === './') return '.'
@@ -183,13 +186,34 @@ export class DiskFileWorkspace {
     }
   }
 
+  /**
+   * 内部产物目录（R2 工具输出 spill 日志等）不进 git 快照（§3.5）。
+   * 写 `.git/info/exclude` 而不是改用户 `.gitignore`：语义等价、不动用户文件。
+   */
+  private ensureInternalExcludes(): void {
+    try {
+      const infoDir = path.join(this.rootDir, '.git', 'info')
+      fs.mkdirSync(infoDir, { recursive: true })
+      const excludePath = path.join(infoDir, 'exclude')
+      const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf-8') : ''
+      const present = new Set(existing.split(/\r?\n/).map((line) => line.trim()))
+      const missing = INTERNAL_EXCLUDE_ENTRIES.filter((entry) => !present.has(entry))
+      if (missing.length === 0) return
+      const prefix = existing && !existing.endsWith('\n') ? '\n' : ''
+      fs.appendFileSync(excludePath, `${prefix}${missing.join('\n')}\n`, 'utf-8')
+    } catch {
+      /* 非致命：排除失败时退化为原行为 */
+    }
+  }
+
   private commitSnapshot(message: string): { sha: string | null; skippedReason: string | null } {
     if (!this.gitAvailable) {
       return { sha: null, skippedReason: '宿主机未安装 git 或仓库不可用' }
     }
     try {
       this.ensureGitRepo()
-      this.runGit(['add', '-A'])
+      this.ensureInternalExcludes()
+      this.runGit(['add', '-A', '--', '.', ':!.pf'])
       const status = this.runGit(['status', '--porcelain'])
       if (!status) {
         return { sha: this.getHeadSha(), skippedReason: null }

@@ -207,6 +207,17 @@ function verdictTone(verdict: string): string {
   return 'border-line bg-surface text-ink-700'
 }
 
+/** R2 B 波：工具调用参数预览（单行截断，避免撑爆步骤详情） */
+function previewToolArgs(args: Record<string, unknown> | undefined, maxChars = 300): string {
+  if (!args) return '{}'
+  try {
+    const text = JSON.stringify(args)
+    return text.length > maxChars ? `${text.slice(0, maxChars)}...` : text
+  } catch {
+    return '{...}'
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 6 阶段进度条
 // ---------------------------------------------------------------------------
@@ -450,6 +461,57 @@ function AgentChatTab({
                   </div>
                 </div>
               )}
+
+            {Array.isArray(activeStep.tool_calls) && activeStep.tool_calls.length > 0 && (
+              <details className="mt-1.5 rounded border border-indigo-500/30 bg-indigo-500/5 px-2.5 py-1.5">
+                <summary className="cursor-pointer text-[10px] font-semibold text-indigo-300">
+                  <TerminalIcon className="mr-1 inline h-3 w-3" />
+                  工具调用 ({activeStep.tool_calls.length})
+                  {typeof activeStep.turns === 'number' ? ` · ${activeStep.turns} 轮` : ''}
+                </summary>
+                <div className="mt-1 space-y-1">
+                  {activeStep.tool_calls.map((call, callIndex) => (
+                    <div
+                      key={call.call_id || `${call.name}-${callIndex}`}
+                      className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[10px]"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={cx(
+                            'chip !px-1 !py-0 text-[9px]',
+                            call.ok
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                              : 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+                          )}
+                        >
+                          {call.ok ? 'ok' : 'fail'}
+                        </span>
+                        <span className="font-semibold text-ink-900">{call.name}</span>
+                        {typeof call.exit_code === 'number' && (
+                          <span className="text-ink-500">exit={call.exit_code}</span>
+                        )}
+                        <span className="text-ink-500 tabular-nums">
+                          {Math.round(call.duration_ms)}ms
+                        </span>
+                        {call.truncated && <span className="text-amber-300">已截断</span>}
+                        <span className="ml-auto max-w-[45%] truncate text-[9px] text-ink-500">
+                          {previewToolArgs(call.arguments)}
+                        </span>
+                      </div>
+                      {(call.spill_path || call.error || call.hint) && (
+                        <div className="mt-0.5 space-y-0.5 text-[9px] leading-relaxed">
+                          {call.spill_path && (
+                            <div className="text-ink-500">spill: {call.spill_path}</div>
+                          )}
+                          {call.error && <div className="text-rose-300/80">{call.error}</div>}
+                          {call.hint && <div className="text-amber-300/80">hint: {call.hint}</div>}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
 
             <details className="mt-1.5">
               <summary className="cursor-pointer text-[10px] text-ink-500 hover:text-ink-900">

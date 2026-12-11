@@ -21,14 +21,28 @@ import type {
 } from '../frontend/src/api/types'
 import { callLlmChat, extractJsonObject, type LlmCallConfig } from './llmClient'
 import {
-  callLlmStructured,
   getRoleOutputHint,
   getRoleOutputSchema,
-  getRoleOutputSchemaName,
   isAbortError,
   isStructuredOutputError,
 } from './llm'
 import { AGENT_ROLES, ALL_STAGES, ROLE_MAP, STAGE_LABELS } from './roles'
+import { runAgentStep } from './agent/agentLoop'
+import { allowAllPolicy } from './agent/policy'
+import { budgetForRole } from './agent/types'
+import type {
+  AgentEvent,
+  AgentExecCapability,
+  AgentLlmCall,
+  AgentStepInput,
+  AgentStepResult,
+  AgentWorkspaceLike,
+  LlmUsage,
+  RoleManifest,
+  ToolCallRecord,
+  ToolPolicy,
+} from './agent/types'
+import { DiskFileWorkspace } from './fileStore'
 
 export const DEFAULT_BUDGET: PipelineBudgetConfig = {
   max_limitation_rounds: 3,
@@ -105,6 +119,14 @@ export interface PipelineEngineHooks {
   onTaskResetWorkspace?: (run: PipelineRecord, cleanCodeWorkspace?: boolean) => void
   onLogAppended?: (runId: string, entry: PipelineLogEntry) => void
   onDirty?: (runId?: string) => void
+  /** R2 B 波：agent 文件工具/exec 能力（store 提供；缺省时 exec 类工具优雅报错） */
+  getAgentWorkspace?: (run: PipelineRecord) => AgentWorkspaceLike
+  getAgentExec?: (sessionId: string) => AgentExecCapability | null
+  killBackgroundTask?: (
+    taskId: string,
+  ) => Promise<{ status: string; exit_code: number | null; terminated: boolean }>
+  /** 扩展/测试接缝：覆盖 agent 循环底层的 LLM 调用（缺省 R1 `callLlm`） */
+  agentLlmCall?: AgentLlmCall
 }
 
 export interface PipelineRecord {
@@ -228,6 +250,23 @@ function roleJsonSchemaHint(roleId: string): string {
   return getRoleOutputHint(roleId)
 }
 
+/**
+ * R2 B 波：`AgentRoleBindingView` → `RoleManifest`（B 波的 `buildRoleManifest`）。
+ * 只读绑定字段，schema 仍以 `server/llm/schemas/roleOutputs.ts` 为单一真相。
+ */
+function buildRoleManifest(roleId: string, binding: AgentRoleBindingView): RoleManifest {
+  return {
+    role_id: roleId,
+    display_name: binding.display_name,
+    group: binding.group,
+    system_prompt: binding.system_prompt,
+    output_schema: getRoleOutputSchema(roleId),
+    output_schema_hint: roleJsonSchemaHint(roleId),
+    temperature: binding.temperature,
+    max_tokens: binding.max_tokens,
+  }
+}
+
 /** 把本地取消信号转成与 LLM 层一致的 aborted 错误（不走 pauseOnFailure） */
 function abortErrorOf(signal: AbortSignal): Error {
   const reason = signal.reason
@@ -242,6 +281,8 @@ function abortErrorOf(signal: AbortSignal): Error {
 export class PipelineEngine {
   private runs = new Map<string, PipelineRecord>()
   private hooks: PipelineEngineHooks
+  /** R2 B 波：工具策略接缝（R6 注入实现；本轮 allowAll） */
+  private toolPolicy: ToolPolicy = allowAllPolicy
 
   constructor(hooks: PipelineEngineHooks) {
     this.hooks = hooks
@@ -1056,6 +1097,10 @@ export class PipelineEngine {
     }
   }
 
+  /**
+   * R2 B 波适配层（§3.9）：本步交给 `runAgentStep` 跑工具循环，再把结果投影回老的 step 落库结构
+   * （`output` / `container_exec_results` / `output_summary`），`applyLiveOutputToState` 语义不变。
+   */
   private async runLiveStep(
     run: PipelineRecord,
     roleId: string,
@@ -1069,6 +1114,9 @@ export class PipelineEngine {
     outputSummary: Record<string, unknown>
     branchQueueInsert?: string[]
     durationMs: number
+    toolCalls: ToolCallRecord[]
+    usage: LlmUsage
+    turns: number
   }> {
     const start = Date.now()
     const { binding, llmConfig, fallbacks } = this.hooks.resolveRoleExecution(
@@ -1079,7 +1127,7 @@ export class PipelineEngine {
 
     if (!llmConfig || !llmConfig.base_url.trim() || !llmConfig.model.trim()) {
       throw new Error(
-        `角色「${binding.display_name} (${roleId})」未绑定有效的 LLM 端点，请检查配置中心 Base URL 与 Model ID。`,
+        '角色「' + binding.display_name + ' (' + roleId + ')」未绑定有效的 LLM 端点，请检查配置中心 Base URL 与 Model ID。',
       )
     }
 
@@ -1088,7 +1136,16 @@ export class PipelineEngine {
       stage,
       roleId,
       'info',
-      `[真实模型] 调用 ${llmConfig.model} (${llmConfig.base_url}) · temp=${binding.temperature} · max_tokens=${binding.max_tokens}`,
+      '[真实模型·Agent 循环] ' +
+        llmConfig.model +
+        ' (' +
+        llmConfig.base_url +
+        ') · temp=' +
+        binding.temperature +
+        ' · max_tokens=' +
+        binding.max_tokens +
+        ' · group=' +
+        binding.group,
     )
 
     let tokenBuf = ''
@@ -1104,9 +1161,9 @@ export class PipelineEngine {
       .slice(-4)
       .map((s) => {
         const execTail = Array.isArray(s.output?.container_exec_results)
-          ? ` | 容器执行: ${JSON.stringify(s.output.container_exec_results).slice(0, 600)}`
+          ? ' | 容器执行: ' + JSON.stringify(s.output.container_exec_results).slice(0, 600)
           : ''
-        return `- [${s.role_display_name}] ${JSON.stringify(s.output_summary)}${execTail}`
+        return '- [' + s.role_display_name + '] ' + JSON.stringify(s.output_summary) + execTail
       })
       .join('\n')
 
@@ -1126,136 +1183,132 @@ export class PipelineEngine {
         : []
 
     const isCodingRole = CODING_ROLES.has(roleId)
-    const userPrompt =
-      `研究课题：${run.title}\n` +
-      `问题描述：${run.problem_statement || '自动科研与实验验证'}\n` +
-      `当前阶段：Stage ${stage} (${STAGE_LABELS[stage]})\n` +
-      `当前角色：${binding.display_name} (${roleId})\n` +
-      (taskSummary ? `项目任务目录摘要 (/workspace/research 等)：\n${taskSummary}\n` : '') +
-      `任务内共享工作目录文件（/workspace 下所有 Agent 共享）：${taskSharedFiles.slice(0, 40).join(', ') || '（空）'}\n` +
-      (run.linked_session_id
-        ? `1:1 隔离实验容器已绑定（容器内工作区 /workspace，跨任务共享 HuggingFace/数据集缓存 /share rw）：${workspaceFiles.slice(0, 40).join(', ') || '（空）'}\n`
-        : '未检测到运行的项目实验容器。\n') +
-      `最近上游产出与实测结果：\n${prevStepsSummary || '（初始步骤）'}\n\n` +
-      '执行约束：所有文件操作均限定在容器 /workspace 目录下，所有命令行操作（包括文献/数据调研脚本、代码训练、测试验证、绘图与 LaTeX 编译）必须通过容器隔离网关 `docker exec` 在容器内执行，严禁直接修改宿主机。\n' +
-      (isCodingRole
-        ? '你当前处于编程与实验阶段，必须在结构化 JSON 中提供 patches（相对 /workspace 路径，如 workspace/train.py）与 commands 字段，系统会落盘并通过 docker exec 在容器内同步执行。\n'
-        : '如本阶段需要编写调研脚本/分析笔记或运行工具命令（如 curl、python、bibtex、pdflatex），同样请在结构化 JSON 中附带可选的 patches 与 commands 数组，系统将全部通过 docker exec 在项目容器内安全执行。\n') +
-      `请给出严谨分析，并在末尾提供 \`\`\`json\n${roleJsonSchemaHint(roleId)}\n\`\`\` 结构化结果。`
+    const role = buildRoleManifest(roleId, binding)
+    const budget = budgetForRole(role)
 
-    // 取消接线（D07）：本步骤 LLM 请求与后续 docker exec 共用同一 AbortSignal
+    // §3.9：instruction 只拼「任务」，不再拼全部历史；历史/工作区信息走 context 分节
+    const instruction = [
+      '研究课题：' + run.title,
+      '问题描述：' + (run.problem_statement || '自动科研与实验验证'),
+      '当前阶段：Stage ' + stage + ' (' + STAGE_LABELS[stage] + ')',
+      '当前角色：' + binding.display_name + ' (' + roleId + ')',
+      '',
+      '执行约束：所有文件与命令操作都限定在项目容器的 /workspace 目录下；' +
+        '文件工具的路径就是容器内相对 /workspace 的路径（例如 workspace/train.py），' +
+        'exec_command 的默认 cwd 也是 /workspace。',
+      isCodingRole
+        ? '你处于编程与实验阶段：先用工具读代码、跑命令确认现状，再用 apply_patch 定点修改并重跑验证；不要整文件重写。'
+        : '如需运行调研脚本或分析工具命令（curl、python、bibtex、pdflatex 等），用 exec_command 在容器内执行。',
+      '完成本步后必须给出符合角色 schema 的结构化结果（' +
+        (ROLE_OUTPUT_TYPE[roleId] ?? 'AgentOutput') +
+        '），用 submit_result 提交最稳妥。',
+    ].join('\n')
+
+    const contextSections: Array<{ title: string; body: string }> = []
+    if (taskSummary) {
+      contextSections.push({ title: '项目任务目录摘要 (/workspace/research 等)', body: taskSummary })
+    }
+    contextSections.push({
+      title: '任务内共享工作目录文件（/workspace 下所有 Agent 共享）',
+      body: taskSharedFiles.slice(0, 40).join(', ') || '（空）',
+    })
+    contextSections.push({
+      title: run.linked_session_id
+        ? '1:1 隔离实验容器已绑定（容器内工作区 /workspace，跨任务共享 HuggingFace/数据集缓存 /share rw）'
+        : '未检测到运行的项目实验容器',
+      body: workspaceFiles.slice(0, 40).join(', ') || '（空）',
+    })
+    contextSections.push({
+      title: '最近上游产出与实测结果',
+      body: prevStepsSummary || '（初始步骤）',
+    })
+
+    // 取消接线（D07）：本步骤 LLM 请求与工具执行共用同一 AbortSignal
     const controller = new AbortController()
     run.abort?.abort()
     run.abort = controller
 
-    const structured = await callLlmStructured(
-      { ...llmConfig, fallbacks },
-      [
-        { role: 'system', content: binding.system_prompt },
-        { role: 'user', content: userPrompt },
-      ],
-      {
-        schema: getRoleOutputSchema(roleId),
-        schemaName: getRoleOutputSchemaName(roleId),
-        schemaHint: roleJsonSchemaHint(roleId),
-        temperature: binding.temperature,
-        maxTokens: binding.max_tokens,
-        signal: controller.signal,
-        stream: true,
-        onToken: (piece) => {
-          tokenBuf += piece
-          flushTokenBuf(false)
-        },
-        onLog: (level, message) => {
-          this.pushLog(
-            run,
-            stage,
-            roleId,
-            level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info',
-            message,
-          )
-        },
-        onModelSwitch: (info) => {
-          this.recordModelSwitch(run, [roleId], `auto-failover → ${info.to.model}`)
-        },
+    const workspace = this.agentWorkspaceFor(run)
+    const baseExec =
+      run.linked_session_id && this.hooks.getAgentExec
+        ? this.hooks.getAgentExec(run.linked_session_id)
+        : null
+    const stepTaskIds: string[] = []
+    const exec: AgentExecCapability | undefined = baseExec
+      ? {
+          run: async (request) => {
+            const snapshot = await baseExec.run(request)
+            const running = snapshot.status === 'running' || snapshot.status === 'pending'
+            if (running && snapshot.task_id && !stepTaskIds.includes(snapshot.task_id)) {
+              stepTaskIds.push(snapshot.task_id)
+              this.pushLog(
+                run,
+                stage,
+                roleId,
+                'tool',
+                '[exec 后台] $ ' + request.cmd + ' → task=' + snapshot.task_id + '（超过 yield 仍在运行）',
+              )
+            }
+            return snapshot
+          },
+          readOutput: (request) => baseExec.readOutput(request),
+          stop: (request) => baseExec.stop(request),
+        }
+      : undefined
+
+    let cleanupDone = false
+    const cleanup = async (payload: Record<string, unknown> | null): Promise<void> => {
+      if (cleanupDone) return
+      cleanupDone = true
+      await this.cleanupStepBackgroundTasks(run, stage, roleId, role.group, [...stepTaskIds], payload)
+    }
+
+    const agentInput: AgentStepInput = {
+      run: {
+        run_id: run.id,
+        project_id: run.project_id,
+        session_id: run.linked_session_id,
+        stage,
       },
-    )
-    flushTokenBuf(true)
-
-    const reply = structured.text
-    if (!reply.trim()) {
-      throw new Error(`LLM (${llmConfig.model}) 返回了空内容，无法继续推进。`)
+      role,
+      instruction,
+      context: { digest: '', sections: contextSections },
+      budget,
+      signal: controller.signal,
+      policy: this.toolPolicy,
+      cfg: { ...llmConfig, fallbacks },
+      workspace,
+      ...(exec ? { exec } : {}),
+      temperature: binding.temperature,
+      maxTokens: binding.max_tokens,
+      onToken: (piece) => {
+        tokenBuf += piece
+        flushTokenBuf(false)
+      },
+      ...(this.hooks.agentLlmCall ? { llmCall: this.hooks.agentLlmCall } : {}),
+      onEvent: (event) => this.pushAgentEvent(run, stage, roleId, event),
+      // §3.6 第 4 点：收尾时清理本步创建的后台任务（coding 组允许 keep_running_tasks）
+      onFinish: (payload) => cleanup(payload),
     }
 
-    const parsedJson: Record<string, unknown> = structured.data
-    const execResults: ContainerActionExecResult[] = []
-
-    // Enforce container execution for ALL stages (Stage 1..6) via unified Container Exec Gateway (docker exec)
-    if (parsedJson) {
-      const patches = Array.isArray(parsedJson.patches) ? parsedJson.patches : []
-      const commands = Array.isArray(parsedJson.commands)
-        ? parsedJson.commands.map((c) => String(c ?? '').trim()).filter(Boolean)
-        : []
-
-      if ((patches.length > 0 || commands.length > 0) && (!run.linked_session_id || !this.hooks.onContainerAction)) {
-        throw new Error('项目 1:1 隔离容器未启动或不可用，无法通过 docker exec 执行 Agent 操作。')
-      }
-
-      for (const rawPatch of patches) {
-        // 取消后不再继续落盘（D07）
-        if (controller.signal.aborted) throw abortErrorOf(controller.signal)
-        if (!rawPatch || typeof rawPatch !== 'object') continue
-        const p = rawPatch as Record<string, unknown>
-        const relPath = typeof p.path === 'string' ? p.path.trim() : typeof p.rel_path === 'string' ? p.rel_path.trim() : ''
-        const content = typeof p.content === 'string' ? p.content : null
-        if (!relPath || content === null) continue
-        const res = await this.hooks.onContainerAction!(run.linked_session_id!, {
-          type: 'patch',
-          role_id: roleId,
-          rel_path: relPath,
-          content,
-          create_if_missing: p.create_if_missing !== false,
-        })
-        execResults.push(res)
-        if (!res.ok) {
-          throw new Error(`容器工作区 (/workspace) 写入补丁失败 (${relPath})：${res.error ?? '未知错误'}`)
-        }
-        this.pushLog(
-          run,
-          stage,
-          roleId,
-          'tool',
-          `[容器工作区写入] /workspace/${relPath}${res.commit_sha ? ` (git ${res.commit_sha.slice(0, 8)})` : ''}`,
-        )
-      }
-
-      for (const cmd of commands) {
-        // 取消后不再继续 docker exec（D07）
-        if (controller.signal.aborted) throw abortErrorOf(controller.signal)
-        this.pushLog(run, stage, roleId, 'tool', `[容器隔离 docker exec] $ ${cmd}`)
-        const res = await this.hooks.onContainerAction!(run.linked_session_id!, {
-          type: 'exec',
-          role_id: roleId,
-          cmd,
-        })
-        execResults.push(res)
-        if (!res.ok || (res.exit_code !== null && res.exit_code !== 0)) {
-          const tailSnippet = (res.tail || res.error || '').trim().slice(-600)
-          throw new Error(
-            `容器命令执行失败（docker exec cmd="${cmd}", exit=${res.exit_code ?? 'n/a'}, status=${res.status ?? 'failed'}）${
-              tailSnippet ? `:\n${tailSnippet}` : ''
-            }`,
-          )
-        }
-        this.pushLog(
-          run,
-          stage,
-          roleId,
-          'tool',
-          `[docker exec 完成] $ ${cmd} (exit=${res.exit_code ?? 0}, task=${res.task_id ?? 'n/a'})`,
-        )
-      }
+    let agentResult: AgentStepResult
+    try {
+      agentResult = await runAgentStep(agentInput)
+    } finally {
+      flushTokenBuf(true)
+      // 异常 / 中止路径的兜底清理（onFinish 已清理时由 cleanupDone 短路）
+      await cleanup(null)
     }
+
+    if (agentResult.error) {
+      if (agentResult.error.kind === 'aborted' || controller.signal.aborted) {
+        throw abortErrorOf(controller.signal)
+      }
+      throw new Error('[Agent 循环 ' + agentResult.error.kind + '] ' + agentResult.error.message)
+    }
+
+    const parsedJson: Record<string, unknown> | null = agentResult.finalPayload
+    const execResults = this.projectExecResults(agentResult.toolCalls)
 
     const { verdict, branchQueueInsert } = this.applyLiveOutputToState(
       run,
@@ -1263,6 +1316,13 @@ export class PipelineEngine {
       parsedJson,
       execResults,
     )
+
+    const replyText = (agentResult.last_text ?? '').trim()
+    const reply =
+      replyText || (parsedJson ? JSON.stringify(parsedJson, null, 2) : '')
+    if (!reply) {
+      throw new Error('LLM (' + llmConfig.model + ') 本步没有产出任何文本或结构化结果，无法继续推进。')
+    }
 
     const summaryText =
       typeof parsedJson?.summary === 'string' && parsedJson.summary.trim()
@@ -1289,10 +1349,247 @@ export class PipelineEngine {
         text: summaryText,
         ...(verdict ? { verdict } : {}),
         ...(execResults.length > 0 ? { exec_count: execResults.length } : {}),
+        ...(agentResult.toolCalls.length > 0 ? { tool_calls: agentResult.toolCalls.length } : {}),
+        ...(agentResult.turns > 0 ? { turns: agentResult.turns } : {}),
       },
       branchQueueInsert,
       durationMs: Math.max(10, Date.now() - start),
+      toolCalls: agentResult.toolCalls,
+      usage: agentResult.usage,
+      turns: agentResult.turns,
     }
+  }
+
+  /** agent 文件工具的工作区（hooks 提供；缺省退回 run.workspace_path） */
+  private agentWorkspaceFor(run: PipelineRecord): AgentWorkspaceLike {
+    if (this.hooks.getAgentWorkspace) return this.hooks.getAgentWorkspace(run)
+    if (run.workspace_path) return new DiskFileWorkspace(run.workspace_path, {})
+    throw new Error('未配置 Agent 工作区：缺少 getAgentWorkspace hook 且 run.workspace_path 为空')
+  }
+
+  /**
+   * §3.9 向后兼容：`container_exec_results` 由 `tool_calls` 里的 `exec_command` 结果投影。
+   * 旧前端沿用这份结构渲染容器执行记录。
+   */
+  private projectExecResults(toolCalls: ToolCallRecord[]): ContainerActionExecResult[] {
+    const results: ContainerActionExecResult[] = []
+    for (const record of toolCalls) {
+      if (record.name !== 'exec_command') continue
+      const data = (record.data ?? {}) as Record<string, unknown>
+      const cmd = typeof record.arguments?.cmd === 'string' ? record.arguments.cmd : ''
+      const exitCode = typeof record.exit_code === 'number' ? record.exit_code : null
+      const status =
+        typeof data.status === 'string' ? data.status : record.ok ? 'succeeded' : 'failed'
+      const tailRaw =
+        typeof data.tail === 'string' && data.tail.trim() ? data.tail : (record.error ?? '')
+      results.push({
+        type: 'exec',
+        ok: record.ok,
+        cmd,
+        ...(typeof data.task_id === 'string' && data.task_id ? { task_id: data.task_id } : {}),
+        exit_code: exitCode,
+        status,
+        ...(tailRaw ? { tail: String(tailRaw).slice(-1200) } : {}),
+        ...(record.ok
+          ? {}
+          : { error: record.error ?? 'exit=' + (exitCode ?? 'n/a') + ' status=' + status }),
+      })
+    }
+    return results
+  }
+
+  /** §3.10：`AgentEvent` → `pushEvent` / `pushLog`（只新增事件类型，不改既有类型） */
+  private pushAgentEvent(
+    run: PipelineRecord,
+    stage: number,
+    roleId: string,
+    event: AgentEvent,
+  ): void {
+    switch (event.type) {
+      case 'agent_turn_started':
+        this.pushEvent(run, 'agent_turn_started', {
+          stage,
+          role_id: roleId,
+          turn: event.turn,
+          history_bytes: event.history_bytes,
+        })
+        break
+      case 'tool_call_started':
+        this.pushEvent(run, 'tool_call_started', {
+          stage,
+          role_id: roleId,
+          call_id: event.call_id,
+          name: event.name,
+          args_preview: event.args_preview,
+          ...(event.task_id ? { task_id: event.task_id } : {}),
+        })
+        this.pushLog(run, stage, roleId, 'tool', '[tool] ' + event.name + ' ' + event.args_preview)
+        break
+      case 'tool_call_finished':
+        this.pushEvent(run, 'tool_call_finished', {
+          stage,
+          role_id: roleId,
+          call_id: event.call_id,
+          name: event.name,
+          ok: event.ok,
+          exit_code: event.exit_code,
+          duration_ms: event.duration_ms,
+          truncated: event.truncated,
+          ...(event.spill_path ? { spill_path: event.spill_path } : {}),
+        })
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'tool',
+          '[tool] ' +
+            event.name +
+            (event.ok ? ' ok' : ' failed') +
+            (event.exit_code !== null ? ' exit=' + event.exit_code : '') +
+            ' (' +
+            event.duration_ms +
+            'ms)' +
+            (event.truncated ? ' · 已截断' : '') +
+            (event.spill_path ? ' · spill=' + event.spill_path : ''),
+        )
+        break
+      case 'agent_turn_compacted':
+        this.pushEvent(run, 'agent_turn_compacted', {
+          stage,
+          role_id: roleId,
+          dropped_messages: event.dropped_messages,
+          summary_chars: event.summary_chars,
+        })
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'warn',
+          '[上下文压缩] 丢弃 ' + event.dropped_messages + ' 条早期消息（摘要 ' + event.summary_chars + ' 字符）',
+        )
+        break
+      case 'agent_budget_warning':
+        this.pushEvent(run, 'agent_budget_warning', {
+          stage,
+          role_id: roleId,
+          kind: event.kind,
+          remaining: event.remaining,
+        })
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'warn',
+          '[预算告警] ' + event.kind + ' 剩余 ' + event.remaining,
+        )
+        break
+      case 'agent_step_finished':
+        this.pushEvent(run, 'agent_step_finished', {
+          stage,
+          role_id: roleId,
+          finish_reason: event.finish_reason,
+          turns: event.turns,
+          tool_calls: event.tool_calls,
+        })
+        break
+      case 'policy_pending':
+        this.pushEvent(run, 'policy_pending', {
+          stage,
+          role_id: roleId,
+          call_id: event.call_id,
+          name: event.name,
+          justification: event.justification,
+        })
+        break
+      case 'policy_forbidden':
+        this.pushEvent(run, 'policy_forbidden', {
+          stage,
+          role_id: roleId,
+          call_id: event.call_id,
+          name: event.name,
+          justification: event.justification,
+        })
+        this.pushLog(
+          run,
+          stage,
+          roleId,
+          'warn',
+          '[策略禁止] ' + event.name + '：' + event.justification,
+        )
+        break
+      case 'plan_updated':
+        this.pushEvent(run, 'plan_updated', {
+          stage,
+          role_id: roleId,
+          ...(event.explanation ? { explanation: event.explanation } : {}),
+          plan: event.plan,
+        })
+        break
+      default:
+        break
+    }
+  }
+
+  /**
+   * §3.6 第 4 点：步骤结束时的后台任务清理。
+   * - `coding` 组：`submit_result` 里用 `keep_running_tasks` 声明的 task 保留（训练场景）；
+   * - 其余组与所有未声明的 task：`killTask` 并记日志（僵尸任务会持续占用显存）。
+   */
+  private async cleanupStepBackgroundTasks(
+    run: PipelineRecord,
+    stage: number,
+    roleId: string,
+    group: RoleManifest['group'],
+    taskIds: string[],
+    payload: Record<string, unknown> | null,
+  ): Promise<void> {
+    if (taskIds.length === 0) return
+    const keepList =
+      group === 'coding' && Array.isArray(payload?.keep_running_tasks)
+        ? (payload?.keep_running_tasks as unknown[]).map((item) => String(item))
+        : []
+    const keep = new Set(keepList)
+    const kept = taskIds.filter((id) => keep.has(id))
+    const toKill = taskIds.filter((id) => !keep.has(id))
+    if (kept.length > 0) {
+      this.pushLog(run, stage, roleId, 'info', '[后台任务保留] keep_running_tasks: ' + kept.join(', '))
+    }
+    if (toKill.length === 0) return
+    const killer = this.hooks.killBackgroundTask
+    if (!killer) {
+      this.pushLog(
+        run,
+        stage,
+        roleId,
+        'warn',
+        '[后台任务] 缺少 killBackgroundTask hook，未终止: ' + toKill.join(', '),
+      )
+      return
+    }
+    await Promise.all(
+      toKill.map(async (taskId) => {
+        try {
+          const res = await killer(taskId)
+          this.pushLog(
+            run,
+            stage,
+            roleId,
+            res.terminated ? 'tool' : 'info',
+            res.terminated
+              ? '[后台任务已终止] task=' + taskId + ' status=' + res.status + ' exit=' + (res.exit_code ?? 'n/a')
+              : '[后台任务] task=' + taskId + ' 已处于终态 status=' + res.status,
+          )
+        } catch (err) {
+          this.pushLog(
+            run,
+            stage,
+            roleId,
+            'warn',
+            '[后台任务终止失败] task=' + taskId + ': ' + ((err as Error)?.message ?? String(err)),
+          )
+        }
+      }),
+    )
   }
 
   private async runOneStep(run: PipelineRecord): Promise<boolean> {
@@ -1383,6 +1680,10 @@ export class PipelineEngine {
             execution_kind: 'live',
           },
         ],
+        // R2 B 波：只增字段（工具调用记录 / usage / 轮数），旧字段语义不变
+        ...(stepRes.toolCalls.length > 0 ? { tool_calls: stepRes.toolCalls } : {}),
+        usage: stepRes.usage,
+        turns: stepRes.turns,
       }
 
       run.steps.push(stepArtifact)

@@ -8,6 +8,7 @@
  */
 import type {
   AgentEvent,
+  AgentExecCapability,
   AgentToolState,
   AgentWorkspaceLike,
   PipelineRunRef,
@@ -33,27 +34,50 @@ import { readFileTool } from './readFile'
 import { buildSubmitResultTool, SUBMIT_RESULT_NAME } from './submitResult'
 import { updatePlanTool } from './updatePlan'
 import { writeFileTool } from './writeFile'
+import { execCommandTool } from './execCommand'
+import { readCommandOutputTool } from './readCommandOutput'
+import { stopCommandTool } from './stopCommand'
 
 /** 并发上限（§4.2） */
 export const MAX_PARALLEL_TOOL_CALLS = 4
 
 /**
  * 角色组 → 工具名（§3.2 表）。
- * 注：`exec_command`（ideation/coding/review 的只读用途）属 R2 B 波，本波不注册。
+ * exec 类工具：`ideation` / `review` 只拿 `exec_command`（只读用途，无 write/patch）；
+ * `coding` 拿全三件（exec_command / read_command_output / stop_command）。
  */
 export const ROLE_GROUP_TOOL_NAMES: Record<ToolRoleGroup, string[]> = {
-  ideation: ['read_file', 'list_files', 'grep', 'update_plan', FINISH_NAME, SUBMIT_RESULT_NAME],
+  ideation: [
+    'read_file',
+    'list_files',
+    'grep',
+    'exec_command',
+    'update_plan',
+    FINISH_NAME,
+    SUBMIT_RESULT_NAME,
+  ],
   coding: [
     'read_file',
     'list_files',
     'grep',
     'apply_patch',
     'write_file',
+    'exec_command',
+    'read_command_output',
+    'stop_command',
     'update_plan',
     FINISH_NAME,
     SUBMIT_RESULT_NAME,
   ],
-  review: ['read_file', 'list_files', 'grep', 'update_plan', FINISH_NAME, SUBMIT_RESULT_NAME],
+  review: [
+    'read_file',
+    'list_files',
+    'grep',
+    'exec_command',
+    'update_plan',
+    FINISH_NAME,
+    SUBMIT_RESULT_NAME,
+  ],
   writing: ['read_file', 'list_files', 'grep', 'apply_patch', 'update_plan', FINISH_NAME, SUBMIT_RESULT_NAME],
 }
 
@@ -77,6 +101,12 @@ function registryFor(name: string, role: RoleManifest): RegisteredTool | null {
       return writeFileTool
     case 'update_plan':
       return updatePlanTool
+    case 'exec_command':
+      return execCommandTool
+    case 'read_command_output':
+      return readCommandOutputTool
+    case 'stop_command':
+      return stopCommandTool
     case FINISH_NAME:
       return buildFinishTool(role)
     case SUBMIT_RESULT_NAME:
@@ -130,6 +160,8 @@ export interface RunToolCallsOptions {
   state: AgentToolState
   turn: number
   onEvent?: (event: AgentEvent) => void
+  /** 容器执行能力（B 波注入；缺省时 exec 类工具优雅报错） */
+  exec?: AgentExecCapability
   writeScope?: string[]
 }
 
@@ -169,6 +201,7 @@ export function buildToolOutcome(
     ...(outcome.exit_code !== undefined ? { exit_code: outcome.exit_code } : {}),
     ...(outcome.data ? { data: outcome.data } : {}),
     ...(outcome.spill_path ? { spill_path: outcome.spill_path } : {}),
+    ...(outcome.task_id ? { task_id: outcome.task_id } : {}),
     ...(errorKind ? { error_kind: errorKind } : {}),
   }
 
@@ -287,6 +320,7 @@ async function executeToolCall(
       call,
       signal: options.signal,
       state: options.state,
+      ...(options.exec ? { exec: options.exec } : {}),
       ...(writeScope ? { write_scope: writeScope } : {}),
       ...(options.onEvent ? { emit: options.onEvent } : {}),
     })

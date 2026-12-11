@@ -637,6 +637,39 @@ export interface PipelineStepArtifact {
   created_at: string
   updated_at: string
   conversation: AgentChatMessage[]
+  /** R2 B 波：本步工具调用记录（只增字段；旧客户端忽略未知字段） */
+  tool_calls?: PipelineToolCallView[]
+  /** R2 B 波：本步累计 LLM usage（只增字段） */
+  usage?: LlmUsageView
+  /** R2 B 波：Agent 工具循环轮数（只增字段） */
+  turns?: number
+}
+
+/** R2 B 波：步骤内的单条工具调用记录（前端只读视图，只增字段） */
+export interface PipelineToolCallView {
+  call_id: string
+  name: string
+  arguments: Record<string, unknown>
+  ok: boolean
+  duration_ms: number
+  turn?: number
+  exit_code?: number | null
+  truncated?: boolean
+  spill_path?: string
+  hint?: string
+  error?: string
+  error_kind?: string
+  data?: Record<string, unknown>
+  policy?: { decision: string; justification?: string }
+}
+
+/** R2 B 波：步骤累计 LLM usage（前端只读视图，只增字段） */
+export interface LlmUsageView {
+  input_tokens: number
+  output_tokens: number
+  cached_input_tokens?: number
+  reasoning_tokens?: number
+  cache_creation_input_tokens?: number
 }
 
 export interface PipelineLogEntry {

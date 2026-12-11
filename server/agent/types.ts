@@ -218,6 +218,73 @@ export interface AgentWorkspaceLike {
   ): ApplyPatchResult
 }
 
+// ---------------------------------------------------------------------------
+// 容器执行能力（B 波：exec_command / read_command_output / stop_command）
+// ---------------------------------------------------------------------------
+
+/**
+ * 一次容器执行的结果快照。
+ * B 波由 `store` 适配 `TaskSnapshot`（容器网关目前把 stdout/stderr 写进同一份日志，
+ * 因此 `stdout` 承载合并日志，`stderr` 预留为分离流网关）。**只增字段**。
+ */
+export interface AgentExecSnapshot {
+  task_id: string
+  /** pending | running | succeeded | failed | killed | timeout ... */
+  status: string
+  exit_code: number | null
+  /** 合并日志（已结束任务为全量，running 时为最近一段） */
+  stdout: string
+  stderr: string
+  /** 最近 4KB 尾输出（running 时给模型看进度） */
+  tail: string
+  next_offset: number
+  cwd?: string
+  log_path?: string
+}
+
+/** 后台任务的增量日志片段（`readTaskLogs` 的适配形态） */
+export interface AgentExecLogChunk {
+  task_id: string
+  status: string
+  exit_code: number | null
+  data: string
+  offset: number
+  next_offset: number
+  eof: boolean
+  size: number
+}
+
+/** 终止后台任务的结果（`killTask` 的适配形态） */
+export interface AgentExecStopResult {
+  task_id: string
+  status: string
+  exit_code: number | null
+  terminated: boolean
+  signal: string | null
+  reason?: string
+}
+
+/**
+ * 宿主注入的容器执行能力（B 波由 `store` 实现）。
+ * 缺省时 exec 类工具返回 tool_error 而不是抛异常（registry 优雅降级）。
+ */
+export interface AgentExecCapability {
+  run(request: {
+    cmd: string
+    cwd?: string
+    /** 最多等待多少毫秒后返回快照（`execInSession` 的 wait_ms，上限 15s） */
+    wait_ms?: number
+    /** 容器侧超时（当前网关由容器模板 timeout_sec 控制，仅记录） */
+    timeout_ms?: number
+  }): Promise<AgentExecSnapshot>
+  readOutput(request: {
+    task_id: string
+    offset?: number
+    limit?: number
+  }): Promise<AgentExecLogChunk>
+  stop(request: { task_id: string }): Promise<AgentExecStopResult>
+}
+
 export interface PlanItem {
   step: string
   status: 'pending' | 'in_progress' | 'completed'
@@ -243,6 +310,8 @@ export interface ToolContext {
   /** writing 组写目录白名单（如 ['paper/']）；undefined 表示不限 */
   write_scope?: string[]
   emit?: (event: AgentEvent) => void
+  /** 容器执行能力（B 波注入；缺省时 exec 类工具优雅报错） */
+  exec?: AgentExecCapability
 }
 
 export interface ToolHandlerOutcome {
@@ -253,6 +322,8 @@ export interface ToolHandlerOutcome {
   exit_code?: number | null
   truncated?: TruncationMeta
   spill_path?: string
+  /** 后台任务 id（exec_command 在 running 时回填，供步骤结束清理 / 前端展示） */
+  task_id?: string
   data?: Record<string, unknown>
 }
 
@@ -324,6 +395,8 @@ export interface AgentStepInput {
   /** 注入底层 LLM 调用（测试用假 LLM；缺省 R1 `callLlm`） */
   llmCall?: AgentLlmCall
   cwd?: string
+  /** 宿主注入的容器执行能力（B 波由 store 提供；缺省时 exec 类工具返回 tool_error） */
+  exec?: AgentExecCapability
   /** R2B steer 队列接缝；R2 传空/不传 */
   pendingInput?: TurnInput[]
   temperature?: number
