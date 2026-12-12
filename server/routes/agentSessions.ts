@@ -1,0 +1,281 @@
+/**
+ * R4（`01-target-architecture.md` §4）· `/api/v1/agent-sessions` 控制面路由
+ *
+ * 端点（全部薄封装，语义都在 `AgentSessionManager` 里）：
+ *   GET    /                                 列表（摘要，不含 transcript）
+ *   POST   /                                 新建（`mode:'standalone'` = 脱离编排）
+ *   GET    /:id                              详情
+ *   GET    /:id/messages?before_seq=&limit=  transcript 分页（默认 100，上限 500）
+ *   POST   /:id/start                        `{resume?:bool}`
+ *   POST   /:id/pause                        当前 turn 结束后进 `paused`（不硬杀）
+ *   POST   /:id/resume                       恢复
+ *   POST   /:id/stop                         `{kill_container_procs?:bool}`
+ *   POST   /:id/restart                      `{keep_transcript?:bool, clean_workspace?:bool}`
+ *   POST   /:id/input                        `{text, kind}` → `{queued, drained_at, ...}`
+ *   GET    /:id/approvals                    该会话的待审批（**R5 实现审批归属**，本轮空数组占位）
+ *
+ * 错误码约定：400 = 请求形状不对；404 = 会话/动作不存在；409 = 状态机不允许；422 = 值域非法；429 = 并发超限。
+ */
+import express, { type NextFunction, type Request, type Response } from 'express'
+import { SESSION_STATUSES, SessionLifecycleError, type SessionAction } from '../agent/session/lifecycle'
+import type { AgentSessionManager } from '../agent/session/manager'
+import { SessionOverloadError } from '../agent/session/semaphore'
+import type { SessionInputKind, SessionMode, SessionStatus } from '../agent/session/types'
+
+const MAX_MESSAGES_LIMIT = 500
+const DEFAULT_MESSAGES_LIMIT = 100
+
+/** `/:id/:action` 的动作白名单（顺序无关；未知动作 404） */
+const ACTION_SET = new Set<SessionAction>(['start', 'pause', 'resume', 'stop', 'restart', 'input'])
+
+function badRequest(detail: string): SessionLifecycleError {
+  return new SessionLifecycleError(400, 'invalid_request', detail)
+}
+
+function invalidValue(detail: string): SessionLifecycleError {
+  return new SessionLifecycleError(422, 'invalid_request', detail)
+}
+
+function optionalInt(raw: unknown, field: string): number | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  const num = Number(raw)
+  if (!Number.isFinite(num)) throw badRequest(`${field} 必须是数字`)
+  return Math.trunc(num)
+}
+
+function optionalBool(raw: unknown, field: string): boolean | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw === 'boolean') return raw
+  if (raw === 'true' || raw === '1') return true
+  if (raw === 'false' || raw === '0') return false
+  throw invalidValue(`${field} 必须是布尔值`)
+}
+
+function optionalString(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null
+  const text = String(raw).trim()
+  return text.length > 0 ? text : null
+}
+
+/** 错误 → HTTP（`SessionLifecycleError` / `SessionOverloadError` 自带 status） */
+function sendError(res: Response, err: unknown, next: NextFunction): void {
+  if (err instanceof SessionLifecycleError) {
+    res.status(err.status).json({
+      detail: err.detail,
+      code: err.code,
+      ...err.extra,
+    })
+    return
+  }
+  if (err instanceof SessionOverloadError) {
+    res.status(err.status).json({
+      detail: err.detail,
+      code: err.code,
+      retry_after_ms: err.retry_after_ms,
+    })
+    return
+  }
+  next(err)
+}
+
+export function createAgentSessionsRouter(manager: AgentSessionManager): express.Router {
+  const router = express.Router()
+
+  // ---------------------------------------------------------------------------
+  // 列表 / 详情 / transcript
+  // ---------------------------------------------------------------------------
+
+  router.get('/', (req, res, next) => {
+    try {
+      const statusRaw = optionalString(req.query.status)
+      if (statusRaw && !(SESSION_STATUSES as readonly string[]).includes(statusRaw)) {
+        throw invalidValue(
+          `非法的 status: ${statusRaw}（允许 ${SESSION_STATUSES.join(' / ')}）`,
+        )
+      }
+      const limit = optionalInt(req.query.limit, 'limit')
+      const items = manager.listSessions({
+        pipelineId: optionalString(req.query.pipeline_id),
+        projectId: optionalString(req.query.project_id),
+        status: (statusRaw as SessionStatus | null) ?? null,
+        ...(limit !== null ? { limit } : {}),
+      })
+      res.json({
+        items,
+        total: items.length,
+        concurrency: manager.limiterSnapshot(),
+      })
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  router.get('/:id', (req, res, next) => {
+    try {
+      res.json(manager.sessionView(manager.requireSession(req.params.id)))
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  router.get('/:id/messages', (req, res, next) => {
+    try {
+      const limit = optionalInt(req.query.limit, 'limit')
+      if (limit !== null && (limit < 1 || limit > MAX_MESSAGES_LIMIT)) {
+        throw invalidValue(`limit 必须在 1..${MAX_MESSAGES_LIMIT} 之间（收到 ${limit}）`)
+      }
+      const beforeSeq = optionalInt(req.query.before_seq, 'before_seq')
+      if (beforeSeq !== null && beforeSeq < 1) {
+        throw invalidValue('before_seq 必须是正整数（seq 从 1 开始）')
+      }
+      res.json(
+        manager.messages(req.params.id, {
+          beforeSeq,
+          limit: limit ?? DEFAULT_MESSAGES_LIMIT,
+        }),
+      )
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  // ---------------------------------------------------------------------------
+  // 新建
+  // ---------------------------------------------------------------------------
+
+  router.post('/', (req, res, next) => {
+    void (async () => {
+      try {
+        const body = (req.body ?? {}) as Record<string, unknown>
+        const projectId = optionalString(body.project_id)
+        const roleId = optionalString(body.role_id)
+        if (!projectId) throw badRequest('project_id 必填')
+        if (!roleId) throw badRequest('role_id 必填')
+        if (body.stage === undefined || body.stage === null) throw badRequest('stage 必填')
+        const stage = Number(body.stage)
+        if (!Number.isFinite(stage) || stage < 1 || stage > 6) {
+          throw invalidValue(`stage 必须是 1..6 的整数（收到 ${String(body.stage)}）`)
+        }
+        const modeRaw = optionalString(body.mode)
+        if (modeRaw && modeRaw !== 'attached' && modeRaw !== 'standalone') {
+          throw invalidValue(`非法的 mode: ${modeRaw}（允许 attached / standalone）`)
+        }
+        const pipelineId = optionalString(body.pipeline_id)
+        const mode: SessionMode = modeRaw === 'standalone' ? 'standalone' : 'attached'
+        if (mode === 'attached' && !pipelineId) {
+          throw invalidValue('attached 会话必须给 pipeline_id（脱离编排请用 mode=standalone）')
+        }
+        const attemptNo = optionalInt(body.attempt_no, 'attempt_no')
+        const record = await manager.createSession({
+          projectId,
+          roleId,
+          stage,
+          mode,
+          pipelineId,
+          nodeId: optionalString(body.node_id),
+          scopeKey: optionalString(body.scope_key),
+          attemptNo,
+          workspacePath: optionalString(body.workspace_path),
+          containerId: optionalString(body.container_id),
+          executionMode: optionalString(body.execution_mode),
+          runtimeProfile: optionalString(body.runtime_profile),
+        })
+        res.status(201).json({ session: manager.sessionView(record) })
+      } catch (err) {
+        sendError(res, err, next)
+      }
+    })()
+  })
+
+  // ---------------------------------------------------------------------------
+  // 控制面动作
+  // ---------------------------------------------------------------------------
+
+  router.post('/:id/:action', (req, res, next) => {
+    void (async () => {
+      try {
+        const action = req.params.action as SessionAction
+        if (!ACTION_SET.has(action)) {
+          res.status(404).json({
+            detail: `未知的会话动作: ${req.params.action}（允许 ${[...ACTION_SET].join(' / ')}）`,
+            code: 'unknown_action',
+          })
+          return
+        }
+        const id = req.params.id
+        const body = (req.body ?? {}) as Record<string, unknown>
+
+        if (action === 'start') {
+          const resume = optionalBool(body.resume, 'resume') ?? false
+          res.status(200).json({ session: manager.startSession(id, { resume }), action })
+          return
+        }
+        if (action === 'resume') {
+          res.status(200).json({ session: manager.resumeSession(id), action })
+          return
+        }
+        if (action === 'pause') {
+          const session = manager.pauseSession(id)
+          res.status(200).json({
+            session,
+            action,
+            // `true` = 当前 turn 还在跑，跑完才真的 paused（§1：不硬杀）
+            pause_requested: session.pause_requested,
+          })
+          return
+        }
+        if (action === 'stop') {
+          const killContainerProcs = optionalBool(body.kill_container_procs, 'kill_container_procs') ?? false
+          const result = await manager.stopSession(id, { killContainerProcs })
+          res.status(200).json({ ...result, action })
+          return
+        }
+        if (action === 'restart') {
+          const keepTranscript = optionalBool(body.keep_transcript, 'keep_transcript') ?? false
+          const cleanWorkspace = optionalBool(body.clean_workspace, 'clean_workspace') ?? false
+          const result = manager.restartSession(id, { keepTranscript, cleanWorkspace })
+          res.status(200).json({ ...result, action })
+          return
+        }
+
+        // input
+        const text = typeof body.text === 'string' ? body.text : ''
+        const kindRaw = optionalString(body.kind)
+        if (kindRaw && kindRaw !== 'user_message' && kindRaw !== 'system_note' && kindRaw !== 'goal_update') {
+          throw invalidValue(
+            `非法的 kind: ${kindRaw}（允许 user_message / system_note / goal_update）`,
+          )
+        }
+        const result = manager.sendInput(id, {
+          text,
+          ...(kindRaw ? { kind: kindRaw as SessionInputKind } : {}),
+        })
+        res.status(202).json({ ...result, action })
+      } catch (err) {
+        sendError(res, err, next)
+      }
+    })()
+  })
+
+  // ---------------------------------------------------------------------------
+  // 审批（R5）
+  // ---------------------------------------------------------------------------
+
+  router.get('/:id/approvals', (req, res, next) => {
+    try {
+      manager.requireSession(req.params.id)
+      // TODO(R5)：审批归属到会话需要 `agent_approvals.session_id`（§7 权限与审计模型）。
+      // 本轮先返回空数组保证前端契约稳定，R5 再按 `approval.session_id` 过滤。
+      res.json({ items: [], pending: 0, session_id: req.params.id })
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  return router
+}
+
+/** 供 `server.ts` 挂载（一行）用的默认导出形态 */
+export const AGENT_SESSIONS_MOUNT_PATH = '/api/v1/agent-sessions'
+
+export type { Request as AgentSessionsRequest, Response as AgentSessionsResponse }

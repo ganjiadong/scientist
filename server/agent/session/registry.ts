@@ -144,7 +144,7 @@ export interface AgentSessionStorePort {
     sessionId: string,
     options?: { beforeSeq?: number | null; limit?: number },
   ): AgentMessageDbRow[]
-  countAgentMessages(sessionId: string): number
+  countAgentMessages(sessionId: string, beforeSeq?: number | null): number
   insertAgentInbox(row: {
     id?: string
     session_id: string
@@ -232,8 +232,29 @@ export class AgentSessionRegistry {
         item.status !== 'stopped',
     )
     if (existing) return existing
+    // R4（§4 节点重做）：`restart` 会派生一个同 (node, scope) 的 `created` 会话，
+    // 但编排器下一轮拿到的 attempt_no 是新的（`nextAttemptNo`）。这里认领它并把 attempt_no
+    // 对齐到新 attempt，避免「同一节点两个会话」的漂移。
+    const adoptable = candidates.find(
+      (item) =>
+        item.mode === 'attached' &&
+        item.status === 'created' &&
+        item.node_id === input.nodeId &&
+        (item.scope_key ?? '') === input.scopeKey &&
+        (item.attempt_no ?? 0) !== input.attemptNo,
+    )
+    if (adoptable) {
+      const adopted: AgentSessionRecord = {
+        ...adoptable,
+        attempt_no: input.attemptNo,
+        updated_at: this.now(),
+      }
+      this.db.updateAgentSession(sessionRowOf(adopted))
+      return adopted
+    }
     return this.create(input)
   }
+
 
   load(id: string): AgentSessionRecord | null {
     const row = this.db.loadAgentSession(id)
@@ -253,7 +274,8 @@ export class AgentSessionRegistry {
       ...current,
       status,
       updated_at: at,
-      closed_at: status === 'stopped' ? current.closed_at ?? at : current.closed_at,
+      // 非 stopped 态恢复时清掉 `closed_at`（`stop` 后 `start{resume:true}` 要真的「重开」）
+      closed_at: status === 'stopped' ? current.closed_at ?? at : null,
     }
     this.db.updateAgentSession(sessionRowOf(next))
     return next
@@ -304,7 +326,7 @@ export class AgentSessionRegistry {
       status: patch.status,
       usage: addSessionUsage(current.usage, patch.usage ?? null),
       updated_at: at,
-      closed_at: patch.status === 'stopped' ? current.closed_at ?? at : current.closed_at,
+      closed_at: patch.status === 'stopped' ? current.closed_at ?? at : null,
     }
     this.db.updateAgentSession(sessionRowOf(next))
     return next
@@ -349,6 +371,75 @@ export class AgentSessionRegistry {
 
   countMessages(id: string): number {
     return this.db.countAgentMessages(id)
+  }
+
+  /**
+   * R4（`01-target-architecture.md` §4 `GET /:id/messages`）：transcript 分页。
+   * `beforeSeq` = 向前翻页游标（取 `seq < beforeSeq` 的最近 `limit` 条，返回升序）。
+   */
+  pageMessages(
+    id: string,
+    options: { beforeSeq?: number | null; limit?: number } = {},
+  ): { items: AgentMessageDbRow[]; total: number; has_more: boolean } {
+    const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)))
+    const beforeSeq = options.beforeSeq ?? null
+    const items = this.db.listAgentMessages(id, { beforeSeq, limit })
+    const total = this.db.countAgentMessages(id, beforeSeq)
+    return { items, total, has_more: total > items.length }
+  }
+
+  /**
+   * R4（`restart{keep_transcript:true}`）：复制旧会话的 transcript 到新会话。
+   * 只复制消息（`agent_messages`）；`usage_json` / `turn_count` **不复制**（预算归零）。
+   */
+  copyTranscript(fromId: string, toId: string, options: { limit?: number } = {}): number {
+    const limit = Math.max(1, Math.floor(options.limit ?? 5000))
+    const rows = this.db.listAgentMessages(fromId, { limit })
+    let copied = 0
+    for (const row of rows) {
+      if (row.role === 'system') continue
+      this.appendMessage(toId, {
+        role: row.role as ChatMessageInput['role'],
+        content: row.content,
+        kind: row.kind ?? null,
+      })
+      copied += 1
+    }
+    return copied
+  }
+
+  /**
+   * R4（§4 编排协作）：按 `(pipeline_id, node_id, scope_key)` 找**未关闭**的 attached 会话。
+   * `stopped` 不算（`findOrCreate` 会另开一段），`failed` 仍返回（编排器据此停下等人工 restart）。
+   */
+  findAttached(input: {
+    pipelineId: string
+    nodeId?: string | null
+    scopeKey?: string | null
+  }): AgentSessionRecord | null {
+    const candidates = this.list({ pipelineId: input.pipelineId })
+    const matched = candidates.filter(
+      (item) =>
+        item.mode === 'attached' &&
+        item.status !== 'stopped' &&
+        (input.nodeId ? item.node_id === input.nodeId : true) &&
+        (input.scopeKey ? (item.scope_key ?? '') === input.scopeKey : true),
+    )
+    if (matched.length === 0) return null
+    // 同一节点可能有多条历史（不同 attempt）：取最近更新的一条
+    return matched.sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))[0] ?? null
+  }
+
+  /** R4（run 级兼容入口）：当前「可投递」的会话（running / awaiting_input / idle，最近更新优先） */
+  findActive(input: { pipelineId: string; nodeId?: string | null }): AgentSessionRecord | null {
+    const candidates = this.list({ pipelineId: input.pipelineId }).filter(
+      (item) =>
+        item.mode === 'attached' &&
+        (input.nodeId ? item.node_id === input.nodeId : true) &&
+        (item.status === 'running' || item.status === 'awaiting_input' || item.status === 'idle'),
+    )
+    if (candidates.length === 0) return null
+    return candidates.sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))[0] ?? null
   }
 
   // -------------------------------------------------------------------------

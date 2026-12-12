@@ -10,6 +10,10 @@ import type { AgentStepInput, AgentStepResult, ChatMessageInput, TurnInput } fro
 import { AgentSessionRegistry } from '../registry'
 import { AgentSessionRuntime } from '../runtime'
 import type { SessionStepFactory } from '../types'
+import { AgentSessionEventBus } from '../events'
+import { AgentSessionManager, type AgentSessionManagerOptions } from '../manager'
+import { SessionConcurrencyLimiter } from '../semaphore'
+import type { SessionStepBuilder } from '../manager'
 
 export interface TempSessionDb {
   db: PaperFactoryDb
@@ -173,6 +177,76 @@ export function makeRuntime(
     : makeFakeRunStep(options.script)
   const runtime = new AgentSessionRuntime({ registry, runStep: fake.runStep })
   return { runtime, fake }
+}
+
+// ---------------------------------------------------------------------------
+// R4：会话控制面（`AgentSessionManager`）的测试夹具
+// ---------------------------------------------------------------------------
+
+export interface TestSessionManager {
+  manager: AgentSessionManager
+  registry: AgentSessionRegistry
+  runtime: AgentSessionRuntime
+  fake: FakeRunStep
+}
+
+/**
+ * 建一个「真 registry + 假 runStep」的控制面。
+ *
+ * 缺省 `buildStep` 用 `makeBuild`（不碰真实工作区），所以 standalone 会话可以真跑；
+ * `deps` 用来覆写宿主能力（429 / 容器守卫 / kill_container_procs 等）。
+ */
+export function makeSessionManager(
+  db: PaperFactoryDb,
+  options: {
+    script?: FakeStepScript
+    runStep?: FakeRunStep['runStep']
+    limit?: number
+    instruction?: string
+    buildStep?: SessionStepBuilder
+    deps?: Partial<AgentSessionManagerOptions>
+  } = {},
+): TestSessionManager {
+  const registry = new AgentSessionRegistry({ db })
+  const fake = options.runStep
+    ? { runStep: options.runStep, calls: [] as AgentStepInput[] }
+    : makeFakeRunStep(options.script)
+  const runtime = new AgentSessionRuntime({ registry, runStep: fake.runStep })
+  const manager = new AgentSessionManager({
+    registry,
+    runtime,
+    events: new AgentSessionEventBus(),
+    ...(options.limit !== undefined ? { limiter: new SessionConcurrencyLimiter(options.limit) } : {}),
+    buildStep:
+      options.buildStep ??
+      makeBuildStep(options.instruction !== undefined ? { instruction: options.instruction } : {}),
+    ...(options.deps ?? {}),
+  })
+  return { manager, registry, runtime, fake }
+}
+
+/** R4：把 `makeBuild` 包成管理器的 `SessionStepBuilder`（透传 `ctx.signal`，`stop` 才能真正 abort） */
+export function makeBuildStep(input: {
+  /** 缺省 = 从 `ctx.pendingInput` 派生（调试会话的真实语义：用户输入就是指令） */
+  instruction?: string
+  roleId?: string
+  extra?: Partial<AgentStepInput>
+}): SessionStepBuilder {
+  return (ctx) => {
+    const derived = ctx.pendingInput
+      .map((item) => String(item.text ?? '').trim())
+      .filter((text) => text.length > 0)
+      .join('\n\n')
+    return makeBuild({
+      ...input,
+      instruction: input.instruction ?? (derived || '调试会话：先看一遍工作区。'),
+      signal: ctx.signal,
+    })({
+      session: ctx.session,
+      historySeed: ctx.historySeed,
+      pendingInput: ctx.pendingInput,
+    })
+  }
 }
 
 export function turnInput(id: string, text: string): TurnInput {

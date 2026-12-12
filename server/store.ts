@@ -102,6 +102,7 @@ import {
   type StorageLayout,
 } from './persistence'
 import {
+  buildRoleManifest,
   PipelineEngine,
   type ContainerActionExecResult,
   type ContainerHookAction,
@@ -109,6 +110,13 @@ import {
   type ResolvedRoleExecution,
   type SerializedPipelineRecord,
 } from './pipelineEngine'
+// R4（§1 真实接线）：会话运行时（registry / runtime / manager / 事件总线）
+import { AgentSessionEventBus } from './agent/session/events'
+import { AgentSessionManager, type SessionStepBuildContext } from './agent/session/manager'
+import { AgentSessionRegistry } from './agent/session/registry'
+import type { AgentSessionRecord } from './agent/session/types'
+import { createToolPolicy } from './policy'
+import { budgetForRole, type AgentStepInput } from './agent/types'
 import { AGENT_GROUP_VIEWS, AGENT_ROLES, DEFAULT_BINDING_KEY, ROLE_MAP } from './roles'
 
 export const REDACTED_MARKER = '***REDACTED***'
@@ -223,6 +231,11 @@ export class ScientistStore {
   readonly tasks = new Map<string, StoredTask>()
   readonly timeline: TimelineEventView[] = []
   readonly pipelines: PipelineEngine
+  /**
+   * R4（§1）· Agent 会话控制面（默认启用）。
+   * `PAPER_FACTORY_AGENT_SESSIONS=0` 仍可退回旧路径（见 `pipelineEngine.agentSessions()`）。
+   */
+  readonly agentSessions: AgentSessionManager
   /** R6（§3.7.3）：审批缓存 + 落库（`approvals` 表） */
   readonly approvals: ApprovalStore
   /** R7（§3.2）：事件流（唯一真相的追加写入口；`pushEvent` 收敛到这里） */
@@ -301,6 +314,8 @@ export class ScientistStore {
     })
 
     this.pipelines = new PipelineEngine({
+      // R4（§1）：会话运行时**真实接线**（R3 的可选 hook 位点，此处填上）
+      getAgentSessions: () => this.agentSessions?.runtime ?? null,
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
         this.resolveRoleExecution(roleId, overrides, promptOverrides),
       onContainerAction: (sessionId, action) => this.handlePipelineContainerAction(sessionId, action),
@@ -439,8 +454,39 @@ export class ScientistStore {
           for (const run of this.pipelines.listAll()) {
             this.schedulePipelinePersist(run.id)
           }
+
         }
       },
+    })
+
+    // R4（§1）：构造会话控制面并注入 `pipelineEngine`（上面的 hook 已指向它）。
+    // 默认启用；`PAPER_FACTORY_AGENT_SESSIONS=0` 时 `engine.agentSessions()` 直接返回 null（旧路径）。
+    this.agentSessions = new AgentSessionManager({
+      registry: new AgentSessionRegistry({ db: this.db }),
+      events: new AgentSessionEventBus(),
+      log: (message, detail) => {
+        if (detail === undefined) console.warn(message)
+        else console.warn(message, detail)
+      },
+      // standalone（脱离编排的调试会话）的 step 组装：真实工作区 + 容器 exec + 档位策略
+      buildStep: (ctx) => this.buildStandaloneStepInput(ctx),
+      // `restart{clean_workspace:true}`：复用既有的任务工作区复位（tasks/<project>/workspace 等）
+      resetWorkspace: (session) => this.resetSessionWorkspace(session),
+      // attached 会话的 input 走 `pipelineEngine` 的 per-session steer 队列（同一数组引用语义）
+      routeAttachedInput: (session, input) =>
+        this.pipelines.submitSessionInput(session.id, { text: input.text, kind: input.kind }),
+      // attached 会话 restart = 该节点重做（不重排 attempt_no）
+      onAttachedRestart: (previous) => {
+        if (!previous.pipeline_id) return
+        this.pipelines.redoNodeForSession({
+          pipelineId: previous.pipeline_id,
+          nodeId: previous.node_id,
+          scopeKey: previous.scope_key,
+        })
+      },
+      killContainerProcs: (session) => this.killSessionContainerProcs(session),
+      isContainerRunning: (sessionId) => this.isSessionContainerRunning(sessionId),
+      resolveSessionEnv: (input) => this.resolveSessionEnvForProject(input.projectId),
     })
 
     if (this.db.isEmpty()) {
@@ -2373,6 +2419,143 @@ export class ScientistStore {
       project.taskWorkspace = new DiskFileWorkspace(wsPath, {})
       const sess = project.container_session_id ? this.sessions.get(project.container_session_id) : undefined
       if (sess) sess.workspace = project.taskWorkspace
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // R4（§1 / §3 / §4）· Agent 会话控制面的宿主能力
+  // ---------------------------------------------------------------------------
+
+  /**
+   * R4（§3）· standalone（脱离编排的调试会话）的 `AgentStepInput` 组装。
+   *
+   * 与 `pipelineEngine.runLiveStep` 的差别（刻意最小化）：
+   * - 没有 goal / 上下文 8 层装配 / 审阅闸门 / 子 Agent（调试会话只需要「跑得动」）；
+   * - 工具表用角色默认集（`role` 里给 `group`，工具注册表按组过滤）；
+   * - 工作区与 exec 是**真实**的（会改文件），所以 UI 必须明示 + `restart{clean_workspace:true}` 复位。
+   */
+  private buildStandaloneStepInput(ctx: SessionStepBuildContext): AgentStepInput {
+    const session = ctx.session
+    const resolved = this.resolveRoleExecution(session.role_id, {}, {})
+    if (!resolved.llmConfig) {
+      throw new HttpError(
+        409,
+        `角色 ${session.role_id} 没有绑定可用的 LLM 端点：无法启动调试会话（请在配置中心绑定端点）`,
+      )
+    }
+    const role = buildRoleManifest(session.role_id, resolved.binding)
+    const project = this.projects.get(session.project_id)
+    const wsPath =
+      session.workspace_path ??
+      project?.task_dir_path ??
+      this.resolveProjectTaskDir(session.project_id, session.pipeline_id ?? undefined)
+    const workspace = new DiskFileWorkspace(wsPath, {})
+    const exec = session.container_id ? this.buildAgentExecCapability(session.container_id) : undefined
+    const instruction =
+      ctx.pendingInput
+        .map((item) => String(item.text ?? '').trim())
+        .filter((text) => text.length > 0)
+        .join('\n\n') || '（调试会话）请先阅读工作区现状，等待控制台下发具体任务。'
+    const runtime = resolveRuntimeProfile(process.env)
+    return {
+      run: {
+        run_id: `standalone:${session.id}`,
+        project_id: session.project_id,
+        session_id: session.container_id ?? '',
+        stage: session.stage,
+      },
+      role,
+      instruction,
+      context: { digest: '' },
+      budget: budgetForRole(role),
+      signal: ctx.signal,
+      policy: createToolPolicy({
+        runtime,
+        role_id: session.role_id,
+        group: resolved.binding.group,
+        pipeline_id: session.pipeline_id ?? `standalone:${session.id}`,
+      }),
+      cfg: resolved.llmConfig,
+      workspace,
+      ...(exec ? { exec } : {}),
+      pendingInput: ctx.pendingInput,
+      historySeed: ctx.historySeed,
+      sessionId: session.id,
+      temperature: resolved.binding.temperature,
+      maxTokens: resolved.binding.max_tokens,
+    }
+  }
+
+  /**
+   * R4（§1 `restart{clean_workspace:true}`）· 调试会话的工作区复位。
+   *
+   * 规格书说「走 `server/agent/branches/isolation.ts` 的重置」，但该文件只提供
+   * `branchRoot` / `mergeBranch`（**没有** reset API），所以这里复用 store 既有的
+   * `resetTaskWorkspaceDir`（清 `stages/artifacts/logs/workspace` + 重建目录），语义更贴合「复位」。
+   */
+  private resetSessionWorkspace(session: AgentSessionRecord): boolean {
+    const run = session.pipeline_id ? this.pipelines.get(session.pipeline_id) : null
+    if (run) {
+      this.resetTaskWorkspaceDir(run, true)
+      return true
+    }
+    const project = this.projects.get(session.project_id)
+    const wsPath =
+      session.workspace_path ??
+      project?.task_dir_path ??
+      path.join(this.storageLayout.tasks_root, session.project_id)
+    if (!isPathInside(this.storageLayout.tasks_root, wsPath)) return false
+    for (const sub of ['stages', 'artifacts', 'logs', '.logs', 'workspace']) {
+      const target = path.join(wsPath, sub)
+      if (isPathInside(wsPath, target) && fs.existsSync(target)) {
+        try {
+          fs.rmSync(target, { recursive: true, force: true })
+        } catch {
+          /* 清理失败不阻断 restart */
+        }
+      }
+    }
+    this.ensureProjectTaskDirs(wsPath)
+    return true
+  }
+
+  /** R4（§1 `stop{kill_container_procs:true}`）：按会话杀容器内进程组 —— 本仓库尚无 pgid 台账，跳过并 warn */
+  private async killSessionContainerProcs(
+    session: AgentSessionRecord,
+  ): Promise<{ killed: number; skipped: boolean; reason?: string }> {
+    // TODO(R7)：`agent_sessions` 没有 pgid 台账（R4 规格里的 `dockerRuntime.ts:495-516` 在当前仓库不存在），
+    // 找不到就按规格「跳过并 warn」，不要让 stop 因为清理失败而变成 500。
+    console.warn('[agent-session] kill_container_procs 跳过：尚无按会话记录的 pgid 台账', {
+      session_id: session.id,
+      container_id: session.container_id,
+    })
+    return { killed: 0, skipped: true, reason: 'no_session_pgid_registry' }
+  }
+
+  /** R4（§3）：挂载会话的容器是否在跑（`container_id` 存的是 store 的挂载会话 id） */
+  private async isSessionContainerRunning(sessionId: string): Promise<boolean> {
+    const mount = this.sessions.get(sessionId)
+    const containerId = mount?.container_id
+    if (!containerId) return false
+    try {
+      return await this.dockerRuntime.isContainerRunning(containerId)
+    } catch {
+      return false
+    }
+  }
+
+  /** R4（§3）：standalone 建会话时的工作区 / 容器解析（沿用项目的 task dir 与挂载会话） */
+  private resolveSessionEnvForProject(projectId: string): {
+    workspacePath: string | null
+    containerId: string | null
+  } {
+    const project = this.projects.get(projectId)
+    if (!project) {
+      throw new HttpError(404, `项目不存在: ${projectId}`)
+    }
+    return {
+      workspacePath: project.task_dir_path ?? this.resolveProjectTaskDir(projectId),
+      containerId: project.container_session_id ?? null,
     }
   }
 

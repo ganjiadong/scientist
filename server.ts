@@ -16,6 +16,12 @@ import { DockerSocketClient } from './server/terminal/dockerSocket'
 import type { OpenTerminalResult, TerminalError } from './server/terminal/session'
 import { clampDim, TerminalRegistry } from './server/terminal/session'
 import { handleTerminalUpgrade, isTerminalEnabled, TERMINAL_ENABLED_ENV } from './server/terminal/upgrade'
+import { AGENT_SESSIONS_MOUNT_PATH, createAgentSessionsRouter } from './server/routes/agentSessions'
+import {
+  handleAgentSessionEventsSocket,
+  matchAgentSessionEventsPath,
+  type AgentSessionSocketLike,
+} from './server/agent/session/wsEvents'
 import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
@@ -969,6 +975,8 @@ async function startServer(): Promise<void> {
   })
 
   app.use('/api/v1', createApiRouter())
+  // R4（§4）：Agent 会话控制面（`POST /` 为新建，`:id` 下 6 个生命周期动作 + transcript 分页）
+  app.use(AGENT_SESSIONS_MOUNT_PATH, createAgentSessionsRouter(store.agentSessions))
 
   // Error handler for API errors
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -1011,6 +1019,19 @@ async function startServer(): Promise<void> {
     if (pipeMatch) {
       wss.handleUpgrade(req, socket, head, (ws) => {
         handlePipelineLogSocket(ws, decodeURIComponent(pipeMatch[1]), url)
+      })
+      return
+    }
+    // R4（§5.1）：Agent 会话事件流（沿用 IP 白名单与 `wss`；帧协议在 `server/agent/session/wsEvents.ts`）
+    const agentSessionId = matchAgentSessionEventsPath(url.pathname)
+    if (agentSessionId) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        const fromSeqRaw = Number(url.searchParams.get('from_seq') ?? 0)
+        handleAgentSessionEventsSocket(ws as unknown as AgentSessionSocketLike, {
+          sessionId: agentSessionId,
+          manager: store.agentSessions,
+          fromSeq: Number.isFinite(fromSeqRaw) ? Math.max(0, fromSeqRaw) : 0,
+        })
       })
       return
     }

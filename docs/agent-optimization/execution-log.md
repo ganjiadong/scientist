@@ -8,7 +8,7 @@
 |---|---|---|---|---|---|
 | R1 | 删除工作台执行时间线 | ✅ 已完成 | `def1a04` | 349（344+5） | D1-b 已做（回滚迁到 FileExplorer，+76 行） |
 | R2 | 容器交互终端 | ✅ 已完成 | `6ac056c` | 372（349+23） | 路线 A 已实现；路线 B（降级）与 UI 挂载留到后续 |
-| R3 | AgentSession 运行时 | ⬜ 未开始 | — | — | 核心接缝，最容易踩回归 |
+| R3 | AgentSession 运行时 | ✅ 已完成 | `5b6ab6e` | 383（372+11） | 默认走旧路径（靠 hook 接线），R4 接上 |
 | R4 | per-agent 生命周期 | ⬜ 未开始 | — | — | 依赖 R3 模型稳定 |
 | R5 | 审阅模式按 agent | ⬜ 未开始 | — | — | checkpoint 改造风险最高 |
 | R6 | Agent 控制台 UI | ⬜ 未开始 | — | — | 依赖 R2 + R4 |
@@ -66,6 +66,15 @@
 | `terminal_opened/closed` 事件 | 未写入 `pipeline_events`（规格书标为可选） | R7 |
 | 终端 UI 挂载 | `InteractiveTerminal` 尚未挂到任何页面 | R6 |
 | 真实 TTY 手工验收 | `vim` / `tput cols` 需在服务器上人工验证 | R7 |
+
+### R3（`5b6ab6e`）
+
+- 实际改动：`server/db.ts` +307（三表 + 11 方法）；`server/agent/{types,agentLoop}.ts` +92；`server/agent/session/` 新增 1465 行（types 171 / lock 35 / registry 352 / runtime 249 / 测试 4 个 + harness 166）；`server/pipelineEngine.ts` +250/-9。
+- 接缝：`findOrCreate` 的 key = `(pipeline_id, node_id, scope_key, attempt_no)`，`node_id = roleId`；transcript 在 turn 结束一次性写增量（前缀比对），`usage_json` 累加，`consumeInputs` 置 `consumed_at`。
+- 兼容手法：`PipelineRecord.pendingInput` 用 `Object.defineProperty(enumerable:false)` 换成 getter，返回「当前 active session 队列 / run 级兜底队列」的**数组本体**，所以 `run.pendingInput.length`、`[0]`、`.map()` 与序列化排除列表全都不用改。
+- 关键约束（R4/R5 必须遵守）：`pendingInput` 必须是调用方队列的同一数组引用（否则 turn 内插话要等下一轮）；`executeNode` 内必须用 `attemptSlot.current.attempt_no` 不能重算（否则会话分裂）；`registry` 内存缓存不得存 system 消息。
+- 与规格书的偏差：① 会话运行时默认未生效（`store.ts` 属禁改），改用可选 hook + `PAPER_FACTORY_AGENT_SESSIONS_DB` 自举 + `PAPER_FACTORY_AGENT_SESSIONS=0` 回滚；② `reviewPanel` 扇出不走会话（互相不可见，会污染 seed）；③ `updateAgentSession` 整行写；④ `budget`/`aborted` 归 `idle` 而非 `failed`（可续跑）。
+- 质量门：server tsc 0 错；frontend tsc 0 错；`npm run test` 383/383（372 + session 11）；U+FFFD 0。主控独立复跑同样结果。
 
 ## 变更历史
 

@@ -595,7 +595,7 @@ function roleJsonSchemaHint(roleId: string): string {
  * R2 B 波：`AgentRoleBindingView` → `RoleManifest`（B 波的 `buildRoleManifest`）。
  * 只读绑定字段，schema 仍以 `server/llm/schemas/roleOutputs.ts` 为单一真相。
  */
-function buildRoleManifest(roleId: string, binding: AgentRoleBindingView): RoleManifest {
+export function buildRoleManifest(roleId: string, binding: AgentRoleBindingView): RoleManifest {
   return {
     role_id: roleId,
     display_name: binding.display_name,
@@ -1595,7 +1595,7 @@ export class PipelineEngine {
       consumed: false,
       created_at: nowIso(),
     }
-    const targetSessionId = sessionId ?? run.activeSessionId ?? null
+    const targetSessionId = this.resolveTurnInputTarget(run, sessionId)
     const queue = targetSessionId
       ? sessionQueueOf(run, targetSessionId)
       : currentPendingInput(run)
@@ -4047,6 +4047,8 @@ export class PipelineEngine {
   private async runOneStep(run: PipelineRecord): Promise<boolean> {
     if (run.isExecuting) return false
     if (TERMINAL_STATUSES.has(run.status)) return false
+    // R4（§4）：该节点的会话被人工暂停 / 等输入 / 已停止 → 不推进（run 投影成 paused / awaiting_review）
+    if (this.attachedSessionGate(run, run.pendingQueue[0] ?? null)) return false
     // R2B（§8.1）：goal 非 active 时解释器不再推进，直接把 run 映射到终态
     const entryGoal = run.state.goal
     if (entryGoal && entryGoal.status !== 'active') {
@@ -4446,6 +4448,92 @@ export class PipelineEngine {
   /**
    * §3.12 的 8 步（v2）：goal 门 → computeReady → pickReady → beginAttempt →
    * runNode → evaluateGate → commitAttempt → applyTransition（manual 延后 goto）。
+
+  /** R4（§1）：会话 id → 所属 run（run 级兼容入口解析归属用） */
+  private findRunBySessionId(sessionId: string): PipelineRecord | null {
+    for (const run of this.runs.values()) {
+      if (run.activeSessionId === sessionId) return run
+    }
+    const sessions = this.agentSessions()
+    if (!sessions) return null
+    let pipelineId: string | null = null
+    try {
+      pipelineId = sessions.registry.load(sessionId)?.pipeline_id ?? null
+    } catch {
+      return null
+    }
+    if (!pipelineId) return null
+    return this.runs.get(pipelineId) ?? null
+  }
+
+  /**
+   * R4（§1 `01-target-architecture.md` §4 兼容入口）：run 级 steer 入口没有显式 sessionId、
+   * 且 `run.activeSessionId` 为空（turn 之间的空档）时，按「最近更新的可投递会话」解析归属。
+   */
+  private activeSessionIdFor(run: PipelineRecord): string | null {
+    const sessions = this.agentSessions()
+    if (!sessions) return null
+    try {
+      return sessions.registry.findActive({
+        pipelineId: run.id,
+        nodeId: run.current_role ?? null,
+      })?.id ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /** `enqueueTurnInput` / `submitPipelineInput` 共用的归属解析（显式 → active → findActive） */
+  private resolveTurnInputTarget(run: PipelineRecord, sessionId?: string): string | null {
+    return sessionId ?? run.activeSessionId ?? this.activeSessionIdFor(run)
+  }
+
+  /**
+   * R4（§4）：编排器到某节点前问一句「这个节点的会话让不让推进」。
+   * 命中 `paused|awaiting_input|stopped` → 不推进，并把 run 投影成 `paused|awaiting_review`。
+   */
+  private attachedSessionGate(run: PipelineRecord, nodeId: string | null): boolean {
+    const sessions = this.agentSessions()
+    if (!sessions || !nodeId) return false
+    let found: AgentSessionRecord | null = null
+    try {
+      found = sessions.registry.findAttached({
+        pipelineId: run.id,
+        nodeId,
+        scopeKey: run.state.current_scope_key ?? RUN_SCOPE_KEY,
+      })
+    } catch (err) {
+      this.warnSession('读取节点会话失败（放行）', err)
+      return false
+    }
+    if (!found) return false
+    if (found.status !== 'paused' && found.status !== 'awaiting_input' && found.status !== 'stopped') {
+      return false
+    }
+    const nextStatus: PipelineStatus = found.status === 'awaiting_input' ? 'awaiting_review' : 'paused'
+    run.status = nextStatus
+    run.state.status = nextStatus
+    run.updated_at = nowIso()
+    this.pushEvent(run, 'agent_session_gated', {
+      node_id: nodeId,
+      session_id: found.id,
+      session_status: found.status,
+      run_status: nextStatus,
+    })
+    this.pushLog(
+      run,
+      run.current_stage,
+      nodeId,
+      'info',
+      `[会话闸门] 会话 ${found.id} 处于 ${found.status}：编排器暂停推进该节点`,
+    )
+    this.hooks.onDirty?.(run.id)
+    return true
+  }
+
+  /**
+   * §3.12 的 8 步（v2）：goal 门 → computeReady → pickReady → beginAttempt →
+   * runNode → evaluateGate → commitAttempt → applyTransition（manual 延后 goto）。
    *
    * 与 legacy 的分层：`runLiveStep` 只产「事实」（verdict / parsed / tool_calls），
    * 转移全部由 gate + `applyTransition` 决定。
@@ -4453,6 +4541,8 @@ export class PipelineEngine {
   private async runStepV2(run: PipelineRecord): Promise<boolean> {
     if (run.isExecuting) return false
     if (TERMINAL_STATUSES.has(run.status)) return false
+    // R4（§4）：该节点的会话被人工暂停 / 等输入 / 已停止 → 不推进（run 投影成 paused / awaiting_review）
+    if (this.attachedSessionGate(run, run.current_role)) return false
 
     // 1. goal 门（R2B §8.1）：goal 非 active → 不推进，直接映射终态
     const entryGoal = run.state.goal
@@ -5234,7 +5324,97 @@ export class PipelineEngine {
     this.queueGoalSnapshotIfChanged(run)
     run.updated_at = nowIso()
     this.hooks.onDirty?.(run.id)
-    return { run, input, reopened, queue_length: run.pendingInput.length }
+    // 队列长度按「真正落到的那个队列」算（run 级兜底 / 某会话的队列），否则兼容入口会报 0
+    const target = this.resolveTurnInputTarget(run)
+    const queueLength = target ? sessionQueueOf(run, target).length : currentPendingInput(run).length
+    return { run, input, reopened, queue_length: queueLength }
+  }
+
+  /**
+   * R4（§1 / §4）· **会话级** steer 入口（`POST /api/v1/agent-sessions/:id/input` 的宿主侧实现）。
+   *
+   * 与 `submitPipelineInput` 的区别：这条路径**明确指定** sessionId，所以输入一定落到该会话的
+   * 内存队列（`pendingInputBySession`，同一个数组引用）+ `agent_inbox`，不会因为
+   * `run.activeSessionId` 恰好为 null 而掉进 run 级兜底队列。
+   */
+  submitSessionInput(
+    sessionId: string,
+    payload: { text: string; kind?: TurnInput['kind'] },
+  ): { session_id: string; input_id: string; queued: boolean; queue_length: number; reopened: boolean } {
+    const run = this.findRunBySessionId(sessionId)
+    if (!run) {
+      throw Object.assign(new Error(`会话不属于任何 run: ${sessionId}`), { status: 404 })
+    }
+    const text = String(payload.text ?? '').trim()
+    if (!text) {
+      throw Object.assign(new Error('输入内容不能为空'), { status: 422 })
+    }
+    const kind: TurnInput['kind'] =
+      payload.kind === 'system_note' || payload.kind === 'goal_update' ? payload.kind : 'user_message'
+    const input = this.enqueueTurnInput(run, kind, text, sessionId)
+    const waiter = run.reviewWaiter
+    const reopened = Boolean(waiter)
+    if (waiter) waiter.resolve('continue')
+    this.queueGoalSnapshotIfChanged(run)
+    run.updated_at = nowIso()
+    this.hooks.onDirty?.(run.id)
+    return {
+      session_id: sessionId,
+      input_id: input.input_id,
+      queued: true,
+      queue_length: sessionQueueOf(run, sessionId).length,
+      reopened,
+    }
+  }
+
+  /**
+   * R4（§4）· attached 会话 `restart` = 「该节点重做」。
+   *
+   * 只做三件事，**不重排 attempt_no**（R3 约束：执行侧必须用 `attemptSlot.current.attempt_no`，
+   * 不能重算，否则同一节点会分裂出多个会话）：
+   * 1. 该节点正在跑的 attempt 标 `interrupted`（保留记录，序号不回退）；
+   * 2. `state.node_status[node] = 'pending'`，让解释器重新选它；
+   * 3. 若 run 没在跑，踢一次 `scheduleLoop`。
+   */
+  redoNodeForSession(input: {
+    pipelineId: string
+    nodeId: string | null
+    scopeKey: string | null
+  }): boolean {
+    const run = this.runs.get(input.pipelineId)
+    if (!run) return false
+    const nodeId = input.nodeId
+    const scopeKey = input.scopeKey
+    let interrupted = 0
+    for (const attempt of run.attempts) {
+      if (attempt.status !== 'running') continue
+      if (nodeId && attempt.node_id !== nodeId) continue
+      if (scopeKey && (attempt.scope_key ?? '') !== scopeKey) continue
+      attempt.status = 'interrupted'
+      attempt.finished_at = nowIso()
+      attempt.error = 'attached 会话重启：该节点重做'
+      this.hooks.onAttemptCommitted?.(run, attempt)
+      interrupted += 1
+    }
+    if (nodeId) run.state.node_status = { ...(run.state.node_status ?? {}), [nodeId]: 'pending' }
+    run.updated_at = nowIso()
+    this.pushEvent(run, 'node_redo_requested', {
+      node_id: nodeId,
+      scope_key: scopeKey,
+      interrupted_attempts: interrupted,
+    })
+    this.pushLog(
+      run,
+      run.current_stage,
+      nodeId,
+      'info',
+      `[会话重启] 节点 ${nodeId ?? '(未指定)'} 将在下一轮重做（attempt 序号不回退）`,
+    )
+    this.hooks.onDirty?.(run.id)
+    if (!run.isExecuting && !run.timer && !TERMINAL_STATUSES.has(run.status)) {
+      this.scheduleLoop(run)
+    }
+    return true
   }
 
   /**
