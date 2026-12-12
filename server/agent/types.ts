@@ -521,7 +521,15 @@ export interface AgentStepInput {
   onBudgetCheck?: (info: TurnBudgetInfo) => BudgetStopInfo | null
   /** R5：每轮结束后的记账（成本累计 / 估算校准 / 上下文快照） */
   onTurnUsage?: (info: TurnUsageInfo) => void
+  /**
+   * R3（§4）：上一 turn 的 transcript（**不含 system**，system 每 turn 由 `buildSystemPrompt` 重建）。
+   * 会话运行时用它续跑；缺省 = 单次调用（旧行为，逐字节一致）。
+   */
+  historySeed?: ChatMessageInput[]
+  /** R3（§4）：本次调用归属的会话 id（仅用于事件归因与日志，不改变循环语义） */
+  sessionId?: string
 }
+
 
 /** R5：每轮预算检查的输入 */
 export interface TurnBudgetInfo {
@@ -579,6 +587,17 @@ export interface AgentStepResult {
   blocked_request?: { reason: string; needs: string }
   /** R2B：手动模式下同一 attempt 被重开的次数 */
   review_reopens?: number
+  /** R3（§4）：本 turn 结束时的完整 history（含 system / user / assistant / tool；深拷贝） */
+  transcript: ChatMessageInput[]
+  /** R3（§4）：本 turn 的用量增量（会话累计用） */
+  usageDelta: {
+    input_tokens: number
+    output_tokens: number
+    tool_calls: number
+    wall_ms: number
+  }
+  /** R3（§4）：turn 结束后会话应落的状态（`awaiting_input` = 需要人工放行/补充输入） */
+  nextState: 'idle' | 'awaiting_input' | 'failed'
 }
 
 // ---------------------------------------------------------------------------

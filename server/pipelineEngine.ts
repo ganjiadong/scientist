@@ -29,6 +29,10 @@ import {
 } from './llm'
 import { AGENT_ROLES, ALL_STAGES, ROLE_MAP, STAGE_LABELS } from './roles'
 import { runAgentStep } from './agent/agentLoop'
+import { AgentSessionRegistry } from './agent/session/registry'
+import { AgentSessionRuntime } from './agent/session/runtime'
+import type { AgentSessionRecord } from './agent/session/types'
+import { PaperFactoryDb } from './db'
 import { allowAllPolicy } from './agent/policy'
 import {
   createRuntimeToolPolicy,
@@ -350,6 +354,11 @@ export interface PipelineEngineHooks {
     event: PipelineEventView,
     ctx: { attempt_id: string | null; node_id: string | null; scope_key: string | null },
   ) => void
+  /**
+   * R3（§8）：会话运行时接缝（store 在 R4 接线；缺省 → `PAPER_FACTORY_AGENT_SESSIONS_DB` 自举，
+   * 两者都没有时保持「节点直接调 `runAgentStep`」的旧路径，行为逐字节等价）。
+   */
+  getAgentSessions?: () => AgentSessionRuntime | null
 }
 
 /** R2B：手动模式审阅闸门的运行时句柄（不参与序列化） */
@@ -384,7 +393,16 @@ export interface PipelineRecord {
   steps: PipelineStepArtifact[]
   logEntries: PipelineLogEntry[]
   pendingQueue: string[]
-  /** R2B：steer 队列（attempt 级；工具 batch 之间 drain，不参与序列化） */
+  /**
+   * R3（§8）：steer 队列按 session 分组（key = `agent_sessions.id`；工具 batch 之间 drain，不参与序列化）。
+   * 旧代码仍可读 `run.pendingInput`（getter：当前 active session 的队列，无则 run 级兜底队列）。
+   */
+  pendingInputBySession: Map<string, TurnInput[]>
+  /** R3（§8）：没有 active session 时的 run 级兜底队列（不参与序列化） */
+  fallbackPendingInput: TurnInput[]
+  /** R3（§8）：当前 active session（`enqueueTurnInput` 未指定 sessionId 时的归属；null = 兜底） */
+  activeSessionId: string | null
+  /** R2B：steer 队列（= `pendingInputBySession` 的兼容只读视图，由 `attachPendingInputView` 挂 getter） */
   pendingInput: TurnInput[]
   /** R2B：手动模式审阅闸门运行时句柄（不参与序列化） */
   reviewWaiter: ReviewWaiterHandle | null
@@ -408,6 +426,9 @@ export type SerializedPipelineRecord = Omit<
   | 'logListeners'
   | 'generation'
   | 'pendingInput'
+  | 'pendingInputBySession'
+  | 'fallbackPendingInput'
+  | 'activeSessionId'
   | 'reviewWaiter'
   | 'attempts'
 > & { generation?: number }
@@ -418,6 +439,49 @@ function nowIso(): string {
 
 function newId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`
+}
+
+// ---------------------------------------------------------------------------
+// R3（§8）：steer 队列按 session 分组 + `run.pendingInput` 兼容 getter
+// ---------------------------------------------------------------------------
+
+/** 取（必要时建）某个 session 的内存 steer 队列 */
+function sessionQueueOf(run: PipelineRecord, sessionId: string): TurnInput[] {
+  const existing = run.pendingInputBySession.get(sessionId)
+  if (existing) return existing
+  const created: TurnInput[] = []
+  run.pendingInputBySession.set(sessionId, created)
+  return created
+}
+
+/**
+ * `run.pendingInput` 的取值规则（旧代码的兼容视图）：
+ * 有 active session → 该 session 的队列；否则 → run 级兜底队列。
+ * 返回的都是**数组本体**（`push` / `splice` 语义与旧代码一致）。
+ */
+function currentPendingInput(run: PipelineRecord): TurnInput[] {
+  const active = run.activeSessionId
+  if (active) return sessionQueueOf(run, active)
+  if (!Array.isArray(run.fallbackPendingInput)) run.fallbackPendingInput = []
+  return run.fallbackPendingInput
+}
+
+/** 给 `run` 挂上 `pendingInput` getter（不可枚举：`{...run}` 不会把它带进序列化） */
+function attachPendingInputView(run: PipelineRecord): void {
+  Object.defineProperty(run, 'pendingInput', {
+    configurable: true,
+    enumerable: false,
+    get(): TurnInput[] {
+      return currentPendingInput(run)
+    },
+  })
+}
+
+/** 清空全部 steer 队列（restart / 换 goal 时用；等价于旧的 `run.pendingInput = []`） */
+function clearPendingInputs(run: PipelineRecord): void {
+  run.pendingInputBySession.clear()
+  run.fallbackPendingInput = []
+  run.activeSessionId = null
 }
 
 /** R3：`state.metric_ledger`（只增字段）→ `MetricRecord[]`（缺省字段补全，旧记录兼容） */
@@ -599,6 +663,116 @@ export class PipelineEngine {
   private toolPolicy: ToolPolicy = allowAllPolicy
   /** R2B：策略审计缓冲（runLiveStep 结束时落成 run.events） */
   private policyAudits: PolicyAuditEvent[] = []
+  /** R3（§8）：会话运行时（懒解析：hook 注入优先，其次 `PAPER_FACTORY_AGENT_SESSIONS_DB` 自举；都没有 → 旧路径） */
+  private sessionsRuntime: AgentSessionRuntime | null = null
+  private sessionsResolved = false
+  /** 自举时的 DB 句柄（只在 `PAPER_FACTORY_AGENT_SESSIONS_DB` 生效；正常接线由 store 注入 runtime） */
+  private sessionsDb: PaperFactoryDb | null = null
+
+  /**
+   * 拿会话运行时（没有就返回 null = 保持「节点直接调 `runAgentStep`」的旧路径）。
+   *
+   * 解析顺序：
+   * 1. `PAPER_FACTORY_AGENT_SESSIONS=0` → 强制关闭（回滚开关，双路径并存一个版本周期）；
+   * 2. `hooks.getAgentSessions?.()`（R4 由 store 接线）；
+   * 3. `PAPER_FACTORY_AGENT_SESSIONS_DB` 指定的 sqlite 文件（R3 自举路径，测试/验证用）。
+   */
+  private agentSessions(): AgentSessionRuntime | null {
+    if (this.sessionsResolved) return this.sessionsRuntime
+    this.sessionsResolved = true
+    if (process.env.PAPER_FACTORY_AGENT_SESSIONS === '0') return null
+    const injected = this.hooks.getAgentSessions?.()
+    if (injected) {
+      this.sessionsRuntime = injected
+      return injected
+    }
+    const dbPath = (process.env.PAPER_FACTORY_AGENT_SESSIONS_DB ?? '').trim()
+    if (!dbPath) return null
+    try {
+      const db = new PaperFactoryDb(dbPath)
+      this.sessionsDb = db
+      this.sessionsRuntime = new AgentSessionRuntime({
+        registry: new AgentSessionRegistry({ db }),
+        log: (message, detail) => this.warnSession(message, detail),
+      })
+      console.warn(`[agent-session] 已自举会话库：${dbPath}`)
+      return this.sessionsRuntime
+    } catch (err) {
+      this.warnSession('自举会话库失败，回退旧路径', err)
+      return null
+    }
+  }
+
+  private warnSession(message: string, detail?: unknown): void {
+    if (detail === undefined) console.warn(`[agent-session] ${message}`)
+    else console.warn(`[agent-session] ${message}:`, detail)
+  }
+
+  /** 本 turn 注入给 `AgentStepInput.pendingInput` 的内存队列（= `run.pendingInput` 视图） */
+  private pendingInputForTurn(run: PipelineRecord): TurnInput[] {
+    return currentPendingInput(run)
+  }
+
+  /**
+   * R3（§8）接缝：节点执行改为「经由会话运行时」——
+   *
+   * `registry.findOrCreate((pipeline_id, node_id, scope_key, attempt_no))` →
+   * `onSessionOpened` 绑定 `run.activeSessionId`（steer 归属）→
+   * `runtime.executeTurn`（seed = `agent_messages` 的 transcript，落库 + usage + 状态）→ 返回原始 `AgentStepResult`。
+   *
+   * 会话运行时缺席（未接线 / 关掉）时**逐字节等价于旧路径**：直接 `runAgentStep(agentInput)`。
+   */
+  private async executeNodeStep(args: {
+    run: PipelineRecord
+    roleId: string
+    stage: number
+    scopeKey: string
+    attemptNo: number
+    agentInput: AgentStepInput
+  }): Promise<AgentStepResult> {
+    const sessions = this.agentSessions()
+    if (!sessions) return runAgentStep(args.agentInput)
+    const previousActive = args.run.activeSessionId
+    let opened: AgentSessionRecord | null = null
+    try {
+      const turn = await sessions.executeNode({
+        pipelineId: args.run.id,
+        projectId: args.run.project_id,
+        nodeId: args.roleId,
+        roleId: args.roleId,
+        stage: args.stage,
+        scopeKey: args.scopeKey,
+        attemptNo: args.attemptNo,
+        mode: 'attached',
+        workspacePath: args.run.workspace_path ?? null,
+        containerId: args.run.linked_session_id ?? null,
+        executionMode: args.run.execution_mode,
+        instruction: args.agentInput.instruction,
+        signal: args.agentInput.signal,
+        onSessionOpened: (session) => {
+          opened = session
+          args.run.activeSessionId = session.id
+        },
+        memoryQueueFor: (session) => sessionQueueOf(args.run, session.id),
+        // prompt / 工具表 / policy / 模型绑定全部来自 `pipelineEngine` 已装配好的 agentInput
+        build: ({ historySeed, pendingInput, session }) => ({
+          ...args.agentInput,
+          historySeed,
+          sessionId: session.id,
+          pendingInput,
+        }),
+      })
+      return turn.step
+    } catch (err) {
+      // 会话已开但 turn 内部失败：维持 run 级错误语义（原样抛出，由 runOneStep / runStepV2 处理）
+      if (opened) throw err
+      // 会话没开出来（建表/落库失败等）→ 回退旧路径，绝不让会话层拖垮跑批
+      this.warnSession('会话开启失败，回退直接调用 runAgentStep', err)
+      return runAgentStep(args.agentInput)
+    } finally {
+      args.run.activeSessionId = previousActive
+    }
+  }
 
   constructor(hooks: PipelineEngineHooks, runtime?: RuntimeProfile) {
     this.hooks = hooks
@@ -699,6 +873,10 @@ export class PipelineEngine {
           deferred_goto: raw.state?.deferred_goto ?? null,
         },
         generation: raw.generation ?? 0,
+        // R3（§8）：steer 队列按 session 分组；`pendingInput` 由 `attachPendingInputView` 挂 getter
+        pendingInputBySession: new Map<string, TurnInput[]>(),
+        fallbackPendingInput: [],
+        activeSessionId: null,
         pendingInput: [],
         reviewWaiter: null,
         isExecuting: false,
@@ -706,6 +884,7 @@ export class PipelineEngine {
         abort: null,
         logListeners: new Set(),
       }
+      attachPendingInputView(record)
       // R2B：goal 缺失时按标题重建（旧记录兼容；不覆盖已有 goal）
       if (!record.state.goal) {
         try {
@@ -731,6 +910,9 @@ export class PipelineEngine {
       abort: _a,
       logListeners: _l,
       pendingInput: _p,
+      pendingInputBySession: _pbs,
+      fallbackPendingInput: _fp,
+      activeSessionId: _as,
       reviewWaiter: _w,
       attempts: _at,
       ...rest
@@ -750,6 +932,9 @@ export class PipelineEngine {
         abort: _a,
         logListeners: _l,
         pendingInput: _p,
+        pendingInputBySession: _pbs,
+        fallbackPendingInput: _fp,
+        activeSessionId: _as,
         reviewWaiter: _w,
         attempts: _at,
         ...rest
@@ -872,6 +1057,10 @@ export class PipelineEngine {
       logEntries: [],
       pendingQueue: [...INITIAL_QUEUE],
       generation: 0,
+      // R3（§8）：steer 队列按 session 分组；`pendingInput` 由 `attachPendingInputView` 挂 getter
+      pendingInputBySession: new Map<string, TurnInput[]>(),
+      fallbackPendingInput: [],
+      activeSessionId: null,
       pendingInput: [],
       reviewWaiter: null,
       isExecuting: false,
@@ -883,6 +1072,7 @@ export class PipelineEngine {
       attempts: [],
       state: this.buildInitialState(executionMode, Boolean(params.step_mode)),
     }
+    attachPendingInputView(record)
     // R2B：创建线程级 goal（objective > 4000 字符 → 拒绝创建，不截断）
     record.state.goal = createGoalFromRun({
       pipeline_id: id,
@@ -1001,7 +1191,8 @@ export class PipelineEngine {
     // R4：attempt 历史清空（新 goal / 新流程，旧 attempt 由 DB 侧保留审计）
     run.attempts = []
     // R2B：重启即换一个新 goal（旧的 tool 历史/steer 队列一并清空）
-    run.pendingInput = []
+    // R3（§8）：清空全部 session 队列 + run 级兜底队列（getter 视图随之回到兜底）
+    clearPendingInputs(run)
     run.reviewWaiter = null
     try {
       run.state.goal = createGoalFromRun({
@@ -1384,11 +1575,18 @@ export class PipelineEngine {
     return renderGoalContext(goal, usage)
   }
 
-  /** 入队一条 steer 输入（统一事件 + 日志） */
+  /**
+   * 入队一条 steer 输入（统一事件 + 日志）。
+   *
+   * R3（§8）：`sessionId` 缺省时解析「当前 active session」：
+   * - 有 active session → 进该会话的队列（并同步写 `agent_inbox`，保证跨进程可取）；
+   * - 没有 → 回落到 run 级兜底队列并 warn（会话运行时未接线时的旧行为）。
+   */
   private enqueueTurnInput(
     run: PipelineRecord,
     kind: TurnInput['kind'],
     text: string,
+    sessionId?: string,
   ): TurnInput {
     const input: TurnInput = {
       input_id: newId('in'),
@@ -1397,13 +1595,34 @@ export class PipelineEngine {
       consumed: false,
       created_at: nowIso(),
     }
-    run.pendingInput.push(input)
+    const targetSessionId = sessionId ?? run.activeSessionId ?? null
+    const queue = targetSessionId
+      ? sessionQueueOf(run, targetSessionId)
+      : currentPendingInput(run)
+    queue.push(input)
+    if (targetSessionId) {
+      const sessions = this.agentSessions()
+      if (sessions) {
+        try {
+          sessions.registry.pushInput(targetSessionId, {
+            kind,
+            text,
+            inputId: input.input_id,
+          })
+        } catch (err) {
+          this.warnSession(`收件箱落库失败（仅内存队列生效）`, err)
+        }
+      }
+    } else if (this.agentSessions()) {
+      this.warnSession('没有 active session，steer 输入落到 run 级兜底队列')
+    }
     this.pushEvent(run, 'user_input_queued', {
       input_id: input.input_id,
       kind,
       text_preview: text.replace(/\s+/g, ' ').slice(0, 200),
       status: run.status,
-      queue_length: run.pendingInput.length,
+      queue_length: queue.length,
+      ...(targetSessionId ? { session_id: targetSessionId } : {}),
     })
     this.pushLog(
       run,
@@ -2206,7 +2425,7 @@ export class PipelineEngine {
     run: PipelineRecord,
     roleId: string,
     stage: number,
-    options: { scopeKey?: string; deferTransitions?: boolean } = {},
+    options: { scopeKey?: string; deferTransitions?: boolean; attemptNo?: number } = {},
   ): Promise<{
     binding: AgentRoleBindingView
     verdict: string
@@ -2657,7 +2876,8 @@ export class PipelineEngine {
       ...(share ? { share } : {}),
       ...(subagents ? { subagents } : {}),
       // R2B：steer 队列（工具 batch 之间 drain）+ goal 视图 + 手动审阅闸门
-      pendingInput: run.pendingInput,
+      // R3（§8）：注入点改成「当前 session 的内存队列」；收件箱（`agent_inbox`）由会话运行时合并进来
+      pendingInput: this.pendingInputForTurn(run),
       ...(goalView && goalGateArmed ? { goal: goalView } : {}),
       ...(reviewGate ? { reviewGate } : {}),
       // R2B：模型只能声明阻塞，宿主按「连续失败 / 缺失外部资源」核验
@@ -2726,7 +2946,14 @@ export class PipelineEngine {
       const panelPlan = this.panelPlanFor(roleId, evidenceOnly)
       agentResult = panelPlan
         ? await this.runReviewPanel(agentInput, { run, stage, roleId, variants: panelPlan })
-        : await runAgentStep(agentInput)
+        : await this.executeNodeStep({
+            run,
+            roleId,
+            stage,
+            scopeKey: stepScopeKey,
+            attemptNo: options.attemptNo ?? this.nextAttemptNo(run, roleId, stepScopeKey),
+            agentInput,
+          })
     } finally {
       flushTokenBuf(true)
       // 异常 / 中止路径的兜底清理（onFinish 已清理时由 cleanupDone 短路）
@@ -3208,6 +3435,15 @@ export class PipelineEngine {
       last_text: summary || lastText,
       plan: [],
       review_reopens: 0,
+      // R3（§4）：评审团是一次性扇出（每个变体独立上下文），不写会话 transcript
+      transcript: [],
+      usageDelta: {
+        input_tokens: Number(usage.input_tokens ?? 0),
+        output_tokens: Number(usage.output_tokens ?? 0),
+        tool_calls: toolCalls.length,
+        wall_ms: 0,
+      },
+      nextState: 'idle',
     }
   }
 
@@ -3869,7 +4105,10 @@ export class PipelineEngine {
         `启动子 Agent：${roleMeta?.display_name ?? roleId} (${roleId})`,
       )
 
-      const stepRes = await this.runLiveStep(run, roleId, stage)
+      // R3（§8）：legacy 推进没有 attempts 表，用「该角色已产出的步数 + 1」作为会话定位的 attempt_no
+      const stepRes = await this.runLiveStep(run, roleId, stage, {
+        attemptNo: run.steps.filter((item) => item.role_id === roleId).length + 1,
+      })
 
       // Abort silently if task was restarted or deleted while LLM call was in flight
       if (run.generation !== runGeneration || !this.runs.has(run.id)) {
@@ -4297,6 +4536,8 @@ export class PipelineEngine {
         const stepRes = await this.runLiveStep(run, ready.node_id, stage, {
           scopeKey: ready.scope_key,
           deferTransitions: true,
+          // R3（§8）：会话定位键 = (pipeline_id, node_id, scope_key, attempt_no)
+          attemptNo: attemptSlot.current?.attempt_no ?? this.nextAttemptNo(run, ready.node_id, ready.scope_key),
         })
         if (run.generation !== runGeneration || !this.runs.has(run.id)) {
           throw abortErrorOf(run.abort?.signal ?? new AbortController().signal)

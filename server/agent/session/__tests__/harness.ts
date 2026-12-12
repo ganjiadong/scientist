@@ -1,0 +1,180 @@
+/**
+ * R3 · 会话运行时测试基础设施（真实 sqlite 临时库 + 假 runStep；不引第三方 mock）
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { PaperFactoryDb } from '../../../db'
+import { drainInputsFromQueue } from '../../agentLoop'
+import type { AgentStepInput, AgentStepResult, ChatMessageInput, TurnInput } from '../../types'
+import { AgentSessionRegistry } from '../registry'
+import { AgentSessionRuntime } from '../runtime'
+import type { SessionStepFactory } from '../types'
+
+export interface TempSessionDb {
+  db: PaperFactoryDb
+  dir: string
+  cleanup: () => void
+}
+
+/** 临时 sqlite 库（每个用例一个；用完删目录） */
+export function makeSessionDb(prefix = 'pf-session-'): TempSessionDb {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const db = new PaperFactoryDb(path.join(dir, 'test.db'))
+  return {
+    db,
+    dir,
+    cleanup: () => {
+      try {
+        db.close()
+      } catch {
+        /* ignore */
+      }
+      fs.rmSync(dir, { recursive: true, force: true })
+    },
+  }
+}
+
+export function makeRegistry(db: PaperFactoryDb): AgentSessionRegistry {
+  return new AgentSessionRegistry({ db })
+}
+
+/** 假 runStep 的一步产出（模拟「一轮工具 + 一次自停」） */
+export interface FakeStepScript {
+  /** 本 turn 的 assistant / tool 尾巴（默认：tool_calls + tool_results + 收尾文本） */
+  tail?: ChatMessageInput[]
+  finished?: boolean
+  nextState?: AgentStepResult['nextState']
+  turns?: number
+  usage?: { input_tokens: number; output_tokens: number; tool_calls: number; wall_ms: number }
+  delayMs?: number
+  /** 执行 runStep 时的钩子（用来在 turn 中间做并发/顺序断言） */
+  onBeforeReturn?: (index: number, input: AgentStepInput) => Promise<void> | void
+}
+
+export const DEFAULT_TAIL: ChatMessageInput[] = [
+  { role: 'assistant', content: '[tool_calls]\n1. list_files({"pattern":"*.py"})' },
+  { role: 'user', content: '[tool_results] 1 个调用，1 成功 / 0 失败\n- list_files: ok' },
+  { role: 'assistant', content: '本步完成：结果已提交。' },
+]
+
+export interface FakeRunStep {
+  runStep: (input: AgentStepInput) => Promise<AgentStepResult>
+  /** 每次调用的入参（按序） */
+  calls: AgentStepInput[]
+}
+
+/**
+ * 假 runStep：把 `historySeed` 原样放进 transcript（同 `runAgentStep` 的形状），
+ * 再补「本轮 user 消息 + 脚本尾巴」，这样 `executeTurn` 的增量落库逻辑能被真实检验。
+ */
+export function makeFakeRunStep(script: FakeStepScript = {}): FakeRunStep {
+  const calls: AgentStepInput[] = []
+  const runStep = async (input: AgentStepInput): Promise<AgentStepResult> => {
+    const index = calls.length
+    calls.push(input)
+    if (script.delayMs && script.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, script.delayMs))
+    }
+    await script.onBeforeReturn?.(index, input)
+    const seed = (input.historySeed ?? []).map((message) => ({ ...message }))
+    // 模拟 agentLoop 的 drain 点（同一个纯函数）：注入的 steer 被取进 history 并从队列里就地删除
+    const drained: ChatMessageInput[] = []
+    if (input.pendingInput) drainInputsFromQueue(input.pendingInput, drained, () => undefined)
+    const transcript: ChatMessageInput[] = [
+      { role: 'system', content: `system-${input.role.role_id}` },
+      ...seed,
+      { role: 'user', content: input.instruction },
+      ...drained,
+      ...(script.tail ?? DEFAULT_TAIL).map((message) => ({ ...message })),
+    ]
+    const usage = script.usage ?? { input_tokens: 100, output_tokens: 40, tool_calls: 1, wall_ms: 5 }
+    return {
+      finished: script.finished ?? true,
+      finalPayload: { ok: true },
+      toolCalls: [],
+      usage: {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cached_input_tokens: 0,
+      },
+      turns: script.turns ?? 2,
+      finish_reason: 'self_stop',
+      transcript,
+      usageDelta: usage,
+      nextState: script.nextState ?? 'idle',
+    }
+  }
+  return { runStep, calls }
+}
+
+/** 最小的 `SessionStepFactory`（prompt / 工具表由调用方给，这里只做「透传」） */
+export function makeBuild(input: {
+  instruction: string
+  roleId?: string
+  signal?: AbortSignal
+  extra?: Partial<AgentStepInput>
+}): SessionStepFactory {
+  return ({ historySeed, pendingInput, session }) => ({
+    run: {
+      run_id: 'run_test',
+      project_id: 'proj_test',
+      session_id: 'sess_test',
+      stage: 2,
+    },
+    role: {
+      role_id: input.roleId ?? 'subset_coder',
+      group: 'coding',
+      system_prompt: '你是 Paper Factory 的编码 Agent。',
+      output_schema: { type: 'object' },
+    },
+    instruction: input.instruction,
+    context: { digest: '' },
+    budget: {
+      maxTurns: 8,
+      maxToolCalls: 20,
+      maxWallClockMs: 60_000,
+      maxToolOutputBytes: 4096,
+      maxConsecutiveFailures: 5,
+      continuationMax: 1,
+      goalContinuationMax: 1,
+    },
+    signal: input.signal ?? new AbortController().signal,
+    policy: { check: () => ({ decision: 'allow' }) },
+    cfg: {
+      provider: 'openai',
+      base_url: 'http://127.0.0.1:9/v1',
+      api_key: 'test-key',
+      model: 'fake-model',
+      timeout_sec: 5,
+    },
+    // 测试不需要真实工作区：假 runStep 不会碰它
+    workspace: {
+      rootDir: '/tmp',
+      viewFile: () => ({ ok: true, content: '', total_lines: 0 }),
+      findFiles: () => ({ ok: true, files: [] }),
+      grepFiles: () => ({ ok: true, matches: [] }),
+      applyPatch: () => ({ ok: true, path: '', created: false }),
+    } as unknown as AgentStepInput['workspace'],
+    historySeed,
+    pendingInput,
+    sessionId: session.id,
+    ...(input.extra ?? {}),
+  })
+}
+
+/** 建 runtime（默认注入假 runStep） */
+export function makeRuntime(
+  registry: AgentSessionRegistry,
+  options: { script?: FakeStepScript; runStep?: FakeRunStep['runStep'] } = {},
+): { runtime: AgentSessionRuntime; fake: FakeRunStep } {
+  const fake = options.runStep
+    ? { runStep: options.runStep, calls: [] as AgentStepInput[] }
+    : makeFakeRunStep(options.script)
+  const runtime = new AgentSessionRuntime({ registry, runStep: fake.runStep })
+  return { runtime, fake }
+}
+
+export function turnInput(id: string, text: string): TurnInput {
+  return { input_id: id, kind: 'user_message', text, consumed: false }
+}

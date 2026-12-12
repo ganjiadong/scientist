@@ -163,19 +163,22 @@ export const TURN_INPUT_PREFIX: Record<TurnInput['kind'], string> = {
   goal_update: '[goal_update] 目标已更新（宿主标注，权威快照）：',
 }
 
-/** 从队列里取出未消费条目，渲染成 history 消息（工具 batch 之间是唯一 drain 点） */
-export function drainPendingInput(
+/**
+ * R3（§4）：从任意队列里取出未消费条目，渲染成 history 消息（工具 batch 之间是唯一 drain 点）。
+ * 会话运行时用它把「收件箱 + 内存队列」的合并数组注入循环（`pendingInput` 仍是同一个纯函数语义）。
+ */
+export function drainInputsFromQueue(
+  queue: TurnInput[] | undefined,
   history: ChatMessageInput[],
-  pendingInput: TurnInput[] | undefined,
   emit: (event: AgentEvent) => void,
 ): number {
-  if (!pendingInput || pendingInput.length === 0) return 0
+  if (!queue || queue.length === 0) return 0
   let drained = 0
   let index = 0
-  while (index < pendingInput.length) {
-    const item = pendingInput[index]
+  while (index < queue.length) {
+    const item = queue[index]
     if (!item || item.consumed || !item.text?.trim()) {
-      pendingInput.splice(index, 1)
+      queue.splice(index, 1)
       continue
     }
     history.push({
@@ -183,10 +186,42 @@ export function drainPendingInput(
       content: `${TURN_INPUT_PREFIX[item.kind] ?? TURN_INPUT_PREFIX.system_note}\n${item.text.trim()}`,
     })
     emit({ type: 'user_input_consumed', input_id: item.input_id, kind: item.kind })
-    pendingInput.splice(index, 1)
+    queue.splice(index, 1)
     drained += 1
   }
   return drained
+}
+
+/** 从队列里取出未消费条目，渲染成 history 消息（工具 batch 之间是唯一 drain 点） */
+export function drainPendingInput(
+  history: ChatMessageInput[],
+  pendingInput: TurnInput[] | undefined,
+  emit: (event: AgentEvent) => void,
+): number {
+  return drainInputsFromQueue(pendingInput, history, emit)
+}
+
+/**
+ * R3（§4）：`historySeed` 不得包含 system（system 每 turn 由 `buildSystemPrompt` 重建）。
+ * 混入的 system 一律忽略并 warn（宁可丢一条过期 system，也不让模型看到两套指令）。
+ */
+export function sanitizeHistorySeed(seed: ChatMessageInput[] | undefined): ChatMessageInput[] {
+  if (!seed || seed.length === 0) return []
+  const kept: ChatMessageInput[] = []
+  let dropped = 0
+  for (const message of seed) {
+    if (!message || message.role === 'system') {
+      dropped += 1
+      continue
+    }
+    kept.push({ role: message.role, content: message.content ?? '' })
+  }
+  if (dropped > 0) {
+    console.warn(
+      `[agent-loop] historySeed 里有 ${dropped} 条 system 消息已被忽略（system 每 turn 重建）`,
+    )
+  }
+  return kept
 }
 
 export interface PlanStopCheck {
@@ -533,8 +568,10 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
   const temperature = input.temperature ?? role.temperature
   const maxTokens = input.maxTokens ?? role.max_tokens
 
+  const historySeed = sanitizeHistorySeed(input.historySeed)
   const history: ChatMessageInput[] = [
     { role: 'system', content: buildSystemPrompt(role, specs) },
+    ...historySeed,
     { role: 'user', content: buildInstructionMessage(input) },
   ]
 
@@ -563,6 +600,29 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
   const tokenBudget = input.tokenBudget ?? createTokenBudget({ reserve_output: maxTokens ?? 0 })
   let compactions = 0
 
+  /** R3（§4）：seed 超预算时先压缩再进循环（无 seed 时行为逐字节不变） */
+  if (historySeed.length > 0) {
+    compactions = compactByTokenBudget(history, tokenBudget, emit, compactions).compactions
+  }
+
+  /**
+   * R3（§4）：每个返回路径都要带的「会话尾巴」——完整 history 深拷贝 / 用量增量 / 落点状态。
+   * 落点映射：正常结束 `idle`；`blocked`（等人工）`awaiting_input`；`budget`/`aborted` 归 `idle`（可续跑）；
+   * 其余（`llm`/`no_progress`/`invalid_payload`）才是 `failed`。
+   */
+  const turnTail = (
+    next: AgentStepResult['nextState'],
+  ): Pick<AgentStepResult, 'transcript' | 'usageDelta' | 'nextState'> => ({
+    transcript: history.map((message) => ({ ...message })),
+    usageDelta: {
+      input_tokens: Number(usage.input_tokens ?? 0),
+      output_tokens: Number(usage.output_tokens ?? 0),
+      tool_calls: totalToolCalls,
+      wall_ms: Math.max(0, Date.now() - startedAt),
+    },
+    nextState: next,
+  })
+
   const finish = async (
     payload: Record<string, unknown> | null,
     finishReason: AgentFinishReason,
@@ -589,6 +649,7 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       last_text: lastText,
       review_reopens: reviewReopens,
       ...(blockedRequest ? { blocked_request: blockedRequest } : {}),
+      ...turnTail('idle'),
     }
   }
 
@@ -608,6 +669,9 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       last_text: lastText,
       review_reopens: reviewReopens,
       ...(blockedRequest ? { blocked_request: blockedRequest } : {}),
+      ...turnTail(
+        kind === 'blocked' ? 'awaiting_input' : kind === 'budget' || kind === 'aborted' ? 'idle' : 'failed',
+      ),
     }
   }
   /**
@@ -635,6 +699,7 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
       last_text: lastText,
       review_reopens: reviewReopens,
       ...(blockedRequest ? { blocked_request: blockedRequest } : {}),
+      ...turnTail('idle'),
     }
   }
 

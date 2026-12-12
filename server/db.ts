@@ -112,6 +112,60 @@ export interface TerminalSessionDbRow {
   close_reason: string | null
 }
 
+/**
+ * R3（§3）：Agent 会话行（`agent_sessions`）。
+ * `budget_json` / `usage_json` 存 JSON 字符串；运行期视图见 `server/agent/session/types.ts`。
+ */
+export interface AgentSessionDbRow {
+  id: string
+  pipeline_id: string | null
+  project_id: string
+  stage: number
+  role_id: string
+  node_id: string | null
+  scope_key: string | null
+  attempt_no: number | null
+  parent_session_id: string | null
+  /** attached | standalone */
+  mode: string
+  /** created | running | idle | awaiting_input | paused | stopped | failed */
+  status: string
+  execution_mode: string | null
+  runtime_profile: string | null
+  workspace_path: string | null
+  container_id: string | null
+  budget_json: string | null
+  usage_json: string | null
+  turn_count: number
+  created_at: string
+  updated_at: string
+  closed_at: string | null
+}
+
+/** R3（§3）：transcript 的一条消息（`content` 是 `ChatMessageInput` 的 JSON） */
+export interface AgentMessageDbRow {
+  id: string
+  session_id: string
+  seq: number
+  /** system | user | assistant | tool */
+  role: string
+  /** text | tool_call | tool_result | compaction | review_gate */
+  kind: string | null
+  content: string
+  created_at: string
+}
+
+/** R3（§3）：会话收件箱（steer / 多轮输入；被消费前置 `consumed_at`） */
+export interface AgentInboxDbRow {
+  id: string
+  session_id: string
+  /** user_message | system_note | goal_update */
+  kind: string
+  text: string
+  consumed_at: string | null
+  created_at: string
+}
+
 function newLocalId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
 }
@@ -579,6 +633,47 @@ export class PaperFactoryDb {
       `)
     } catch (err) {
       console.error('[Paper Factory] terminal_sessions 建表失败:', err)
+    }
+    // R3（§3）：Agent 会话 / transcript / 收件箱（幂等；不动任何既有表）
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS agent_sessions (
+          id TEXT PRIMARY KEY,
+          pipeline_id TEXT,
+          project_id TEXT NOT NULL,
+          stage INTEGER NOT NULL,
+          role_id TEXT NOT NULL,
+          node_id TEXT, scope_key TEXT,
+          attempt_no INTEGER,
+          parent_session_id TEXT,
+          mode TEXT NOT NULL DEFAULT 'attached',
+          status TEXT NOT NULL DEFAULT 'created',
+          execution_mode TEXT,
+          runtime_profile TEXT,
+          workspace_path TEXT, container_id TEXT,
+          budget_json TEXT, usage_json TEXT,
+          turn_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_sessions_pipeline ON agent_sessions(pipeline_id, status);
+        CREATE INDEX IF NOT EXISTS idx_agent_sessions_project ON agent_sessions(project_id, updated_at);
+        CREATE TABLE IF NOT EXISTS agent_messages (
+          id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+          role TEXT NOT NULL,
+          kind TEXT,
+          content TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_messages_seq ON agent_messages(session_id, seq);
+        CREATE TABLE IF NOT EXISTS agent_inbox (
+          id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+          kind TEXT NOT NULL, text TEXT NOT NULL,
+          consumed_at TEXT, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_inbox_open ON agent_inbox(session_id, consumed_at);
+      `)
+    } catch (err) {
+      console.error('[Paper Factory] agent_sessions 建表失败:', err)
     }
   }
 
@@ -2340,6 +2435,218 @@ export class PaperFactoryDb {
           LIMIT ?`,
       )
       .all(Math.max(1, limit)) as unknown as TerminalSessionDbRow[]
+  }
+  // -------------------------------------------------------------------------
+  // R3（§3）：Agent 会话 / transcript / 收件箱（`agent_sessions` / `agent_messages` / `agent_inbox`）
+  // -------------------------------------------------------------------------
+
+  insertAgentSession(row: AgentSessionDbRow): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO agent_sessions
+         (id, pipeline_id, project_id, stage, role_id, node_id, scope_key, attempt_no, parent_session_id,
+          mode, status, execution_mode, runtime_profile, workspace_path, container_id,
+          budget_json, usage_json, turn_count, created_at, updated_at, closed_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        sqlStr(row.id, newLocalId('ags')),
+        sqlOptStr(row.pipeline_id ?? null),
+        sqlStr(row.project_id, ''),
+        sqlNum(row.stage, 1),
+        sqlStr(row.role_id, ''),
+        sqlOptStr(row.node_id ?? null),
+        sqlOptStr(row.scope_key ?? null),
+        sqlOptNum(row.attempt_no ?? null),
+        sqlOptStr(row.parent_session_id ?? null),
+        sqlStr(row.mode, 'attached'),
+        sqlStr(row.status, 'created'),
+        sqlOptStr(row.execution_mode ?? null),
+        sqlOptStr(row.runtime_profile ?? null),
+        sqlOptStr(row.workspace_path ?? null),
+        sqlOptStr(row.container_id ?? null),
+        sqlOptStr(row.budget_json ?? null),
+        sqlOptStr(row.usage_json ?? null),
+        sqlNum(row.turn_count, 0),
+        sqlStr(row.created_at, new Date().toISOString()),
+        sqlStr(row.updated_at, new Date().toISOString()),
+        sqlOptStr(row.closed_at ?? null),
+      )
+  }
+
+  /** 整行更新（registry 先 load → 合并 → update，避免逐列 COALESCE 的语义黑洞） */
+  updateAgentSession(row: AgentSessionDbRow): void {
+    this.insertAgentSession(row)
+  }
+
+  loadAgentSession(id: string): AgentSessionDbRow | null {
+    const row = this.db.prepare(`SELECT * FROM agent_sessions WHERE id = ?`).get(sqlStr(id)) as
+      | AgentSessionDbRow
+      | undefined
+    return row ?? null
+  }
+
+  listAgentSessions(
+    filter: {
+      pipelineId?: string | null
+      projectId?: string | null
+      status?: string | null
+      limit?: number
+    } = {},
+  ): AgentSessionDbRow[] {
+    const where: string[] = []
+    const params: string[] = []
+    if (filter.pipelineId !== undefined && filter.pipelineId !== null) {
+      where.push('pipeline_id = ?')
+      params.push(sqlStr(filter.pipelineId))
+    }
+    if (filter.projectId !== undefined && filter.projectId !== null) {
+      where.push('project_id = ?')
+      params.push(sqlStr(filter.projectId))
+    }
+    if (filter.status !== undefined && filter.status !== null) {
+      where.push('status = ?')
+      params.push(sqlStr(filter.status))
+    }
+    const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+    const limit = Math.max(1, filter.limit ?? 500)
+    return this.db
+      .prepare(`SELECT * FROM agent_sessions ${clause} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params, limit) as unknown as AgentSessionDbRow[]
+  }
+
+  /** 追加一条 transcript 消息：`seq` 由 `MAX(seq)+1` 分配（同一 session 内唯一） */
+  appendAgentMessage(row: {
+    id?: string
+    session_id: string
+    role: string
+    kind?: string | null
+    content: string
+    created_at?: string
+  }): AgentMessageDbRow {
+    const seqRow = this.db
+      .prepare(`SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM agent_messages WHERE session_id = ?`)
+      .get(sqlStr(row.session_id)) as { next?: number } | undefined
+    const stored: AgentMessageDbRow = {
+      id: row.id ?? newLocalId('msg'),
+      session_id: row.session_id,
+      seq: sqlNum(seqRow?.next, 1),
+      role: row.role,
+      kind: row.kind ?? null,
+      content: row.content ?? '',
+      created_at: row.created_at ?? new Date().toISOString(),
+    }
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO agent_messages (id, session_id, seq, role, kind, content, created_at)
+         VALUES (?,?,?,?,?,?,?)`,
+      )
+      .run(
+        sqlStr(stored.id),
+        sqlStr(stored.session_id),
+        sqlNum(stored.seq, 1),
+        sqlStr(stored.role, 'user'),
+        sqlOptStr(stored.kind),
+        sqlStr(stored.content),
+        sqlStr(stored.created_at, new Date().toISOString()),
+      )
+    return stored
+  }
+
+  /** transcript 分页：取 `seq < beforeSeq` 的**最近** limit 条，返回升序 */
+  listAgentMessages(
+    sessionId: string,
+    options: { beforeSeq?: number | null; limit?: number } = {},
+  ): AgentMessageDbRow[] {
+    const limit = Math.max(1, options.limit ?? 100)
+    const before = options.beforeSeq ?? null
+    const rows =
+      before === null
+        ? (this.db
+            .prepare(`SELECT * FROM agent_messages WHERE session_id = ? ORDER BY seq DESC LIMIT ?`)
+            .all(sqlStr(sessionId), limit) as unknown as AgentMessageDbRow[])
+        : (this.db
+            .prepare(
+              `SELECT * FROM agent_messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`,
+            )
+            .all(sqlStr(sessionId), sqlNum(before, 0), limit) as unknown as AgentMessageDbRow[])
+    return rows.slice().reverse()
+  }
+
+  countAgentMessages(sessionId: string, beforeSeq?: number | null): number {
+    const row =
+      beforeSeq === undefined || beforeSeq === null
+        ? (this.db
+            .prepare(`SELECT COUNT(*) AS c FROM agent_messages WHERE session_id = ?`)
+            .get(sqlStr(sessionId)) as { c?: number } | undefined)
+        : (this.db
+            .prepare(`SELECT COUNT(*) AS c FROM agent_messages WHERE session_id = ? AND seq < ?`)
+            .get(sqlStr(sessionId), sqlNum(beforeSeq, 0)) as { c?: number } | undefined)
+    return sqlNum(row?.c, 0)
+  }
+
+  insertAgentInbox(row: {
+    id?: string
+    session_id: string
+    kind: string
+    text: string
+    consumed_at?: string | null
+    created_at?: string
+  }): AgentInboxDbRow {
+    const stored: AgentInboxDbRow = {
+      id: row.id ?? newLocalId('in'),
+      session_id: row.session_id,
+      kind: row.kind,
+      text: row.text ?? '',
+      consumed_at: row.consumed_at ?? null,
+      created_at: row.created_at ?? new Date().toISOString(),
+    }
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO agent_inbox (id, session_id, kind, text, consumed_at, created_at)
+         VALUES (?,?,?,?,?,?)`,
+      )
+      .run(
+        sqlStr(stored.id),
+        sqlStr(stored.session_id),
+        sqlStr(stored.kind, 'user_message'),
+        sqlStr(stored.text),
+        sqlOptStr(stored.consumed_at),
+        sqlStr(stored.created_at, new Date().toISOString()),
+      )
+    return stored
+  }
+
+  /** 未消费的收件箱条目（升序 = 入队顺序） */
+  listOpenInbox(sessionId: string, limit = 200): AgentInboxDbRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM agent_inbox
+          WHERE session_id = ? AND consumed_at IS NULL
+          ORDER BY created_at ASC
+          LIMIT ?`,
+      )
+      .all(sqlStr(sessionId), Math.max(1, limit)) as unknown as AgentInboxDbRow[]
+  }
+
+  markInboxConsumed(ids: string[], consumedAt = new Date().toISOString()): number {
+    const list = ids.filter((item) => typeof item === 'string' && item.length > 0)
+    if (list.length === 0) return 0
+    const placeholders = list.map(() => '?').join(',')
+    const info = this.db
+      .prepare(
+        `UPDATE agent_inbox SET consumed_at = ? WHERE consumed_at IS NULL AND id IN (${placeholders})`,
+      )
+      .run(sqlStr(consumedAt), ...list)
+    return Number(info?.changes ?? 0)
+  }
+
+  /** 丢弃 `seq > afterSeq` 的消息（restart / 回滚 transcript 用；R3 只提供能力） */
+  deleteAgentMessagesAfter(sessionId: string, afterSeq: number): number {
+    const info = this.db
+      .prepare(`DELETE FROM agent_messages WHERE session_id = ? AND seq > ?`)
+      .run(sqlStr(sessionId), sqlNum(afterSeq, 0))
+    return Number(info?.changes ?? 0)
   }
 
   close(): void {
