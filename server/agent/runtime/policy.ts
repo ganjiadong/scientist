@@ -360,6 +360,16 @@ export function resolveSessionRuntimeProfile(
     if (!loosened.includes('profile')) loosened.push('profile')
   }
 
+  // 档位名要跟着生效来源走：只改维度不改 name，会让 UI 显示 base 的档位名
+  // （真机验收发现：会话覆盖 strict 后 approval/sandbox 已收紧，name 仍是 yolo）
+  // 只允许会话显式指定这三个名字（`legacy` 是 env 级的"退回旧行为"，不该按 agent 设）
+  if (source === 'session' && requested && ['yolo', 'strict', 'readonly'].includes(requested)) {
+    profile.name = requested as RuntimeProfileName
+  } else if (source === 'role') {
+    // 会话与角色叠加收紧后已不对应任何单一预设名
+    profile.name = undefined
+  }
+
   profile.source =
     source === 'session' ? 'session_override' : source === 'role' ? 'role_override' : base.source ?? 'run'
 
