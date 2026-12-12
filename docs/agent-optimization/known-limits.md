@@ -42,3 +42,11 @@
 - `POST /pipelines/:runId/input`、`POST /pipelines/:runId/steps/:stepId/chat`、`PATCH /pipelines/:runId/mode` 三个 run 级入口保留，内部路由到 session。语义上是「对当前 active session 操作」，多会话并行时可能产生歧义。
 - `pipeline_steps.conversation_json` 继续写（`AgentChatTab` 兼容），与 `agent_messages` 双写，存在不一致风险。
 - `AgentChatTab` 与 `GoalCard` 的 steer 输入框保留，与控制台形成三处对话入口。
+
+## 7. 真机验收（192.168.10.11）新增确认的限制
+
+- **standalone 会话没有审阅闸门**：`execution_mode='manual'` 只在 attached（有 pipeline、走 `reviewCheckpoint`）时让会话停在 `awaiting_input`；用 standalone 调试时 manual 模式不生效，turn 结束直接回 `idle`。想要「调试会话也能一步一步放行」，需要 R7 加合成闸门。
+- **终端开关默认关闭**：`PAPER_FACTORY_TERMINAL_ENABLED` 未设置即为关，WS 直接 404。部署后要人工在 `.env` 置 1（服务器上验收时已置 1，原 `.env` 备份为 `.env.bak.20261212173035`）。
+- **异常会话的关闭码不可判别**：未知 session / 开关关闭都表现为 WebSocket `1006`（底层 destroy），前端无法区分「不存在 / 无权限 / 开关关闭」。R7 应改成 `4404` / `4403`。
+- **终端与 exec 共用容器 PID 配额**：真机容器 `--pids-limit 512`，开多个终端并跑训练会互相挤压（未做压力测试）。
+- **验收会话留在库里**：`proj_ab0074208c10` 下 4 个 `ags_*` standalone 会话与消息未清理，不影响 pipeline，但会出现在 Agent 控制台列表里。

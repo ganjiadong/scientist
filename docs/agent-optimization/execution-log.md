@@ -117,3 +117,46 @@
 
 - 规划 v1：清空上一轮 14 份文档（可从 `5b5674a` 取回），建立本轮 12 份文档（README + 00 + 01 + 7 个 round + known-limits + 本文件）。
 - 实施：R1 `def1a04` → R2 `6ac056c` → R3 `5b6ab6e` → R4 `ff52917` → R6 `001626d` → R5 `16c89b3`（R5 与 R6 并行开发，按依赖顺序提交）。测试 344 → 452。
+
+## 真机验收记录（192.168.10.11，`master` = `000a3c3`）
+
+部署路径按用户要求走 GitHub：本地 `git push` → 服务器 `git fetch && git merge --ff-only` → `./deploy.sh install`。验收时把 `.env` 的 `PAPER_FACTORY_TERMINAL_ENABLED` 置 1（原文件备份 `.env.bak.20261212173035`），其余开关用默认值。
+
+### 结果
+
+| 项 | 结果 |
+|---|---|
+| 服务 | `deploy.sh install` 两次均 exit 0；PID 8703 → 14892；health 200 |
+| `/api/v1/agent-sessions` | 200，返回 `{items, total, concurrency:{limit:3}}` |
+| 终端（9 项） | **9/9 PASS**：`ready` 帧 shell=/usr/bin/bash tty=true；初始 100x30；resize 后 120x40；`tty` = /dev/pts；`TERM=xterm` 且 ANSI 透传；`vim=/usr/bin/vim`；同会话连续交互；双终端互不串流；未知 session 被拒 |
+| 终端开关（2 项） | **2/2 PASS**：`PAPER_FACTORY_TERMINAL_ENABLED=0` → 404 且无 ready 帧；置 1 → 正常 ready |
+| Agent 会话（10 项） | **10/10 PASS**：创建 standalone；`input` 202 异步开跑；turn 完成（tokens 5118，turn_count 1）；transcript 落库（5 条，user+assistant）；两会话不串味；单独停止不影响对方；`PATCH profile strict` → `effective=strict source=session`；`PATCH mode manual` 生效；manual 在 standalone 下不产生闸门（已记录） |
+| LLM | 两个 profile 均 enabled（`qwen4-35b-a3b`、`qwen3.8-27b`），真实调用成功 |
+
+### 真机暴露的两个产品缺陷（均已修复并推送）
+
+1. **`/api/v1/agent-sessions` 全部 404**（`e6161ef`）：`app.use('/api/v1', createApiRouter())` 排在 agent-sessions 挂载之前，被 `createApiRouter` 内部的 404 兜底吃掉。本地单测把 router 挂在自己构造的 app 上，所以没发现。新增 `server/__tests__/routeMountOrder.test.ts` 做源码顺序断言。
+2. **`effective_profile.name` 不跟随会话覆盖**（`000a3c3`）：`resolveSessionRuntimeProfile` 只改维度不改 `name`，导致 `PATCH profile strict` 后 approval/sandbox 已收紧、`name` 仍显示 `yolo`。现在会话覆盖生效时写回预设名（只接受 yolo/strict/readonly），角色叠加收紧时置 `undefined`（不对应单一预设）。
+
+### 验收脚本
+
+已固化到 `scripts/acceptance/`：
+
+| 文件 | 用法 |
+|---|---|
+| `acceptance-terminal.mjs` | `node ... <sessionId>`（9 项终端检查） |
+| `acceptance-agent-sessions.mjs` | `PF_PROJECT=<projectId> node ...`（10 项会话检查，会真实调用 LLM） |
+| `acceptance-terminal-switch.mjs` | `PF_SESSION=<sessionId> node ... off\|on`（开关验证，需配合重启服务） |
+
+### 真机反馈决定的 R7 优先级
+
+- **P0（无）**：没有数据丢失、没有安全洞、没有阻塞性缺陷。
+- **P1**：
+  1. **standalone 会话的 manual 闸门**：目前 manual 只在 attached（有 pipeline）时产生 `awaiting_input`，用 standalone 调试时 manual 模式形同虚设 → 与「审阅模式下每个 Agent 都能单独对话」的预期有落差，建议加合成闸门。
+  2. **未知/异常会话的标准关闭码**：当前是 `1006`（底层 destroy），应改为 `4404` 之类可判别码，前端才能区分「没权限 / 不存在 / 开关关闭」。
+  3. **崩溃恢复**（`running` → `paused`）与 **`kill_container_procs` 台账**：真实运行中若进程被杀，会话会停在 `running`。
+- **P2**：transcript 保留上限、`/metrics` 五个指标、终端启动探测与孤儿行对账、`.env.example` 补六个开关、`assistant_delta` 流式帧（前端已就绪但服务端未发）。
+
+### 验收产生的数据
+
+在 `proj_ab0074208c10` 下留下 4 个 standalone 会话（`ags_*`，状态多为 `stopped`/`idle`）与若干 `agent_messages`，累计约 13k input tokens。不需要可直接删库行或忽略（不影响 pipeline）。
