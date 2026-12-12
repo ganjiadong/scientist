@@ -6,6 +6,15 @@
  * - `SessionTurnInput` / `SessionTurnResult`：一次 turn 的输入/输出契约（runtime 只做「状态 + 锁 + 落库 + 续跑」）
  * - `SessionStepFactory`：prompt / tools / policy 仍由调用方（`pipelineEngine`）组装，runtime 不自己拼
  */
+/**
+ * 会话视图 `allowed_actions` 的动作面（`01-target-architecture.md` §4）：
+ * 控制面动作（`lifecycle.ts` 的 `SessionAction`）+ 审阅闸门的两个裁决动作。
+ *
+ * `approve` / `reject` **只在** `mode === 'attached' && status === 'awaiting_input'` 时出现
+ * （standalone 永远没有；其它状态也没有）。真正的定义在 `lifecycle.ts`（动作表的唯一真相），
+ * 这里只做再导出，方便前端 / 测试从类型面一处取值。
+ */
+export type { AgentSessionAction } from './lifecycle'
 import type { AgentFinishReason, AgentStepError, AgentStepInput, AgentStepResult, ChatMessageInput, TurnInput } from '../types'
 
 /** 状态机（`01-target-architecture.md` §2）：created → running → idle/awaiting_input/failed；paused/stopped 由控制面驱动 */
@@ -130,6 +139,10 @@ export interface AgentSessionEvent {
     | 'turn_finished'
     /** R5（§1）：manual 闸门落 checkpoint，等人工放行 */
     | 'awaiting_input'
+    /** R7（Agent 逐个审批）：`POST /:id/approve` 放行该会话的审阅 checkpoint */
+    | 'session_approved'
+    /** R7：`POST /:id/reject` 把该节点重做（派生新会话 + 附言） */
+    | 'session_rejected'
     | 'message_appended'
     | 'error'
   session_id: string

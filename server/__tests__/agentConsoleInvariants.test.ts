@@ -5,10 +5,12 @@
  * `workbenchInvariants.test.ts` 的做法：读源码文本断言结构，拦「挂载点被删 / 硬约束被改回去」。
  *
  * 覆盖：
- * 1. `components/AgentConsole/` 下 7 个组件文件存在且各自 `export default`；
- * 2. `PipelinePage.tsx` 挂载了 `AgentConsolePanel`（并给旧对话页签打了 `(旧)` 标记）；
+ * 1. `components/AgentConsole/` 下 8 个组件文件存在且各自 `export default`；
+ * 2. `PipelinePage.tsx` 挂载了 `AgentConsolePanel`（并给旧对话页签打了 `(旧)` 标记），
+ *    右侧「节点审批台」默认展开、可收起；
  * 3. `ExperimentWorkbenchPage.tsx` 同时挂载 `InteractiveTerminal` 与 `AgentConsolePanel`；
- * 4. `SessionToolbar` 不出现 `localStorage`（按钮态只认后端 `status` + `allowed_actions`）；
+ * 4. `SessionToolbar` / `ApprovalControls` 不出现 `localStorage`（按钮态只认后端 `status` +
+ *    `allowed_actions`），审批门控只有 `approve` / `reject` 两个动作；
  * 5. 交互细节的硬指标：1.2s 轮询 / 最近 200 条 / 3 条 WS LRU / 按 `last_seq` 补拉 / seq 去重。
  */
 import assert from 'node:assert/strict'
@@ -24,6 +26,7 @@ const componentFiles = [
   'Composer.tsx',
   'SessionToolbar.tsx',
   'SessionTerminal.tsx',
+  'ApprovalControls.tsx',
 ] as const
 
 const apiPath = new URL('../../frontend/src/api/agentSessions.ts', import.meta.url)
@@ -42,7 +45,7 @@ function readComponent(name: (typeof componentFiles)[number]): string {
   return read(new URL(name, consoleDir))
 }
 
-test('AgentConsole：7 个组件文件存在且导出默认组件', () => {
+test('AgentConsole：8 个组件文件存在且导出默认组件', () => {
   for (const name of componentFiles) {
     const path = new URL(name, consoleDir)
     assert.equal(existsSync(path), true, `${name} 应存在`)
@@ -114,6 +117,48 @@ test('SessionToolbar：按钮态只认后端 status + allowed_actions，且不�
   )
 })
 
+test('节点审批台：ApprovalControls 只有 approve / reject 两个门控动作', () => {
+  const src = readComponent('ApprovalControls.tsx')
+  assert.equal(src.includes('localStorage'), false, 'ApprovalControls 不得用 localStorage 存状态')
+  assert.equal(src.includes('approveAgentSession'), true, '「通过并继续」应走 POST /:id/approve')
+  assert.equal(src.includes('rejectAgentSession'), true, '「退回重做」应走 POST /:id/reject')
+  assert.equal(src.includes('通过并继续'), true, '应有「通过并继续」主按钮')
+  assert.equal(src.includes('退回重做'), true, '应有「退回重做」次按钮')
+  assert.equal(src.includes('哪里不满意'), true, '退回应在内联输入框里收附言')
+  assert.match(
+    src,
+    /allowed_actions\.includes\('approve'\)/,
+    '按钮出现与否应由 allowed_actions 推导',
+  )
+  assert.equal(src.includes('not_awaiting_input'), true, '409 应给可读文案')
+})
+
+test('节点审批台：工具条与详情横幅都渲染 ApprovalControls', () => {
+  const toolbar = readComponent('SessionToolbar.tsx')
+  assert.equal(toolbar.includes('ApprovalControls'), true, '生命周期工具条应渲染审批按钮')
+  const detail = readComponent('SessionDetail.tsx')
+  assert.equal(detail.includes('ApprovalControls'), true, '详情顶部横幅应复用同一套审批按钮')
+  assert.equal(
+    detail.includes("session.status === 'awaiting_input'"),
+    true,
+    '待审批横幅应在 awaiting_input 时出现',
+  )
+  assert.equal(detail.includes('已完成，等待你审批'), true, '横幅文案应含「已完成，等待你审批」')
+})
+
+test('节点审批台：容器按 approve/reject 响应切会话并给 toast', () => {
+  const src = readComponent('AgentConsolePanel.tsx')
+  assert.equal(src.includes('next_session'), true, 'approve 成功后应按 next_session 切会话')
+  assert.equal(src.includes('已放行，下一节点已就绪'), true, 'approve 有下一节点时的 toast 文案')
+  assert.equal(src.includes('已退回重做'), true, 'reject 成功后的 toast 文案')
+  assert.equal(src.includes('onPendingCountChange'), true, '列表数据应驱动收起按钮的待审批计数')
+  assert.equal(
+    src.includes('当前为自动模式；若要逐个 Agent 审批，请切到手动审阅'),
+    true,
+    '非 manual 模式应给引导文案',
+  )
+})
+
 test('AgentConsole：会话 WS 至多 3 条（LRU）并按 last_seq 补拉', () => {
   const hub = read(new URL('sessionEventHub.ts', consoleDir))
   assert.match(hub, /MAX_OPEN_SESSION_SOCKETS = 3/, '同时保留的会话 WS 上限应为 3')
@@ -141,12 +186,19 @@ test('API：agentSessions 封装全部端点并自带 ws 地址拼装', () => {
     'patchAgentSessionProfile',
     'fetchAgentSessionApprovals',
     'agentSessionEventsSocketUrl',
+    'approveAgentSession',
+    'rejectAgentSession',
   ]) {
     assert.equal(src.includes(`export function ${fn}`), true, `api/agentSessions.ts 应导出 ${fn}`)
   }
   assert.equal(src.includes('events/ws?from_seq='), true, 'WS 地址应带 from_seq')
   assert.equal(src.includes("protocol === 'https:' ? 'wss' : 'ws'"), true, 'ws 地址应自行拼 wss/ws')
   assert.equal(src.includes("'/api/v1/agent-sessions'"), true, '端点前缀应为 /api/v1/agent-sessions')
+  assert.equal(
+    src.includes('AGENT_SESSION_MODE_ENDPOINTS_READY = true'),
+    true,
+    'PATCH /:id/mode 与 PATCH /:id/profile 已就绪，开关应为 true',
+  )
 })
 
 test('API：types.ts 补齐会话视图/事件帧类型', () => {
@@ -158,18 +210,38 @@ test('API：types.ts 补齐会话视图/事件帧类型', () => {
     'AgentSessionInputResponse',
     'AgentSessionSnapshotFrame',
     'AgentSessionEventFrame',
+    'AgentSessionApproveResponse',
+    'AgentSessionRejectResponse',
   ]) {
     assert.equal(src.includes(`interface ${typeName}`), true, `types.ts 应声明 ${typeName}`)
   }
   assert.equal(src.includes('allowed_actions: AgentSessionAction[]'), true, '会话视图应含 allowed_actions')
+  const actionUnion = src.slice(src.indexOf('export type AgentSessionAction ='), src.indexOf('export type AgentSessionInputKind'))
+  for (const action of ["'approve'", "'reject'"]) {
+    assert.equal(actionUnion.includes(action), true, `AgentSessionAction 应含 ${action} 门控动作`)
+  }
 })
 
-test('PipelinePage：挂载 Agent 控制台并给旧对话页签打 (旧) 标记', () => {
+test('PipelinePage：挂载节点审批台（默认展开）并给旧对话页签打 (旧) 标记', () => {
   const src = read(pipelinePagePath)
   assert.equal(src.includes('AgentConsolePanel'), true, 'PipelinePage 应挂载 AgentConsolePanel')
-  assert.match(src, /<AgentConsolePanel pipelineId=/, '挂载时应传 pipelineId')
+  assert.match(src, /<AgentConsolePanel\s+pipelineId=/, '挂载时应传 pipelineId')
   assert.equal(src.includes('Agent 对话与成果精修 (旧)'), true, '旧对话页签应标注 (旧)')
   assert.equal(src.includes('Agent 控制台'), true, '应有「Agent 控制台」折叠面板标题')
+  assert.match(
+    src,
+    /const \[agentConsoleOpen, setAgentConsoleOpen\] = useState\(true\)/,
+    '右侧「节点审批台」应默认展开（仍保留收起按钮）',
+  )
+  assert.equal(src.includes("'w-8'"), true, '收起时应只留 8px 竖条')
+  assert.equal(src.includes('bg-amber-400'), true, '收起按钮上应有待审批的琥珀色徽标')
+})
+
+test('PipelinePage：旧对话页签的放行改为跳转控制台审批', () => {
+  const src = read(pipelinePagePath)
+  assert.equal(src.includes('去控制台审批该 Agent'), true, '旧页签按钮文案应为「去控制台审批该 Agent」')
+  assert.equal(src.includes('onAdvance'), false, '旧页签不应再直接 onAdvance（放行统一走控制台审批）')
+  assert.equal(src.includes('onOpenConsole'), true, '旧页签应通过 onOpenConsole 打开右侧控制台')
 })
 
 test('ExperimentWorkbenchPage：右栏三页签含交互终端与 Agent 控制台', () => {

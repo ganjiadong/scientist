@@ -424,39 +424,67 @@ function StageBar({ progress }: { progress: PipelineProgressView }) {
 // ---------------------------------------------------------------------------
 // R6 · Agent 控制台（右侧栏折叠面板）
 // ---------------------------------------------------------------------------
-function AgentConsoleAside({ runId }: { runId: string }) {
-  const [open, setOpen] = useState(false)
-  if (!open) {
-    return (
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        title="打开「Agent 控制台」（会话列表 / 流式对话 / 工具调用 / 生命周期 / 容器终端）"
-        className="card flex w-8 shrink-0 flex-col items-center justify-center gap-1 px-0 py-2 text-[10px] text-ink-500 transition hover:text-sky-300"
-      >
-        <Bot className="h-3.5 w-3.5" />
-        <span className="tracking-widest [writing-mode:vertical-rl]">Agent 控制台</span>
-      </button>
-    )
-  }
+function AgentConsoleAside({
+  runId,
+  executionMode,
+  open,
+  onOpenChange,
+  toast,
+}: {
+  runId: string
+  executionMode: string | null
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  toast: ToastApi
+}) {
+  /** 待审批会话数（列表 1.2s 轮询驱动；收起时面板仍挂载，所以计数不会过期） */
+  const [pending, setPending] = useState(0)
   return (
-    <div className="flex min-h-0 w-[430px] shrink-0 flex-col gap-2">
-      <div className="card flex items-center gap-1.5 px-2.5 py-1.5">
-        <Bot className="h-3.5 w-3.5 text-violet-400" />
-        <span className="text-[11px] font-medium text-ink-900">Agent 控制台</span>
-        <span className="text-[10px] text-ink-500">会话级控制面（R4）</span>
+    <div className={cx('flex min-h-0 shrink-0 flex-col gap-2', open ? 'w-[430px]' : 'w-8')}>
+      {open ? (
+        <div className="card flex items-center gap-1.5 px-2.5 py-1.5">
+          <Bot className="h-3.5 w-3.5 text-violet-400" />
+          <span className="text-[11px] font-medium text-ink-900">Agent 控制台</span>
+          <span className="text-[10px] text-ink-500">节点审批台</span>
+          <button
+            type="button"
+            className="btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-[10px]"
+            onClick={() => onOpenChange(false)}
+            title="收起（会话 WS 进入 LRU 队列，最多保留 3 条）"
+          >
+            <ChevronRight className="h-3 w-3" />
+            收起
+          </button>
+        </div>
+      ) : (
         <button
           type="button"
-          className="btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-[10px]"
-          onClick={() => setOpen(false)}
-          title="收起（会话 WS 进入 LRU 队列，最多保留 3 条）"
+          onClick={() => onOpenChange(true)}
+          title={`打开「Agent 控制台」：会话列表 / 流式对话 / 节点审批（通过并继续 · 退回重做）/ 生命周期 / 容器终端${
+            pending > 0 ? `（${pending} 个待审批）` : ''
+          }`}
+          className="card relative flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-0 py-2 text-[10px] text-ink-500 transition hover:text-sky-300"
         >
-          <ChevronRight className="h-3 w-3" />
-          收起
+          <Bot className="h-3.5 w-3.5" />
+          <span className="tracking-widest [writing-mode:vertical-rl]">Agent 控制台</span>
+          {/* 琥珀色计数：有会话 status==='awaiting_input' 时提示「这里在等你审批」 */}
+          {pending > 0 && (
+            <span
+              className="absolute right-0.5 top-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-amber-400 px-0.5 font-mono text-[9px] font-semibold text-slate-950"
+              title={`${pending} 个会话等待审批`}
+            >
+              {pending}
+            </span>
+          )}
         </button>
-      </div>
-      <div className="min-h-0 flex-1">
-        <AgentConsolePanel pipelineId={runId} />
+      )}
+      <div className={cx('min-h-0 flex-1', !open && 'hidden')}>
+        <AgentConsolePanel
+          pipelineId={runId}
+          executionMode={executionMode}
+          toast={toast}
+          onPendingCountChange={setPending}
+        />
       </div>
     </div>
   )
@@ -467,17 +495,19 @@ function AgentChatTab({
   selectedStepId,
   onSelectStep,
   onSendChat,
-  onAdvance,
+  onOpenConsole,
   chatBusy,
-  controlBusy,
 }: {
   detail: PipelineDetailResponse
   selectedStepId: string | null
   onSelectStep: (stepId: string) => void
   onSendChat: (stepId: string, message: string, reviseOutput: boolean) => Promise<void>
-  onAdvance: () => void
+  /**
+   * 放行改由「Agent 控制台（节点审批台）」的 `通过并继续` 负责（会话级 `POST /:id/approve`），
+   * 旧页签这里只做入口跳转，避免两个入口的语义打架。
+   */
+  onOpenConsole: () => void
   chatBusy: boolean
-  controlBusy: boolean
 }) {
   const [draftMsg, setDraftMsg] = useState('')
   const [reviseOutput, setReviseOutput] = useState(true)
@@ -730,27 +760,24 @@ function AgentChatTab({
             </details>
           </div>
 
-          {/* 手动等待放行提示条 */}
+          {/* 手动等待放行提示条：放行入口已挪到右侧「Agent 控制台」（节点审批台） */}
           {isAwaitingThis && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5">
               <div className="flex items-center gap-1.5 text-[11px] text-amber-200">
                 <Sparkles className="h-3.5 w-3.5 text-amber-400" />
                 <span>
-                  该 Agent 已完成内部流程，正在等待您审阅。您可以继续对话追问/修订，或确认后放行下一 Agent。
+                  该 Agent 已完成内部流程，正在等待您审阅。您可以继续对话追问/修订，满意后到右侧
+                  「Agent 控制台」点「通过并继续」，不满意就「退回重做」并附言。
                 </span>
               </div>
               <button
                 type="button"
                 className="btn border-emerald-400/40 bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400 !py-1"
-                disabled={controlBusy}
-                onClick={onAdvance}
+                onClick={onOpenConsole}
+                title="打开右侧「Agent 控制台」，在会话级审批里放行该 Agent"
               >
-                {controlBusy ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Check className="h-3 w-3" />
-                )}
-                确认成果，放行下一 Agent
+                <Check className="h-3 w-3" />
+                去控制台审批该 Agent
               </button>
             </div>
           )}
@@ -855,11 +882,11 @@ function AgentChatTab({
                 <button
                   type="button"
                   className="btn border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 !py-1"
-                  disabled={controlBusy}
-                  onClick={onAdvance}
+                  onClick={onOpenConsole}
+                  title="打开右侧「Agent 控制台」，在会话级审批里放行该 Agent"
                 >
                   <Check className="h-3 w-3" />
-                  确认成果，放行下一 Agent
+                  去控制台审批该 Agent
                 </button>
               )}
             </div>
@@ -2000,6 +2027,8 @@ export function PipelinePage({
   const [centerTab, setCenterTab] = useState<CenterTab>('chat')
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  /** 右侧「Agent 控制台（节点审批台）」默认展开；旧对话页签的「去控制台审批」也会把它打开 */
+  const [agentConsoleOpen, setAgentConsoleOpen] = useState(true)
   const [busy, setBusy] = useState(false)
   const [chatBusy, setChatBusy] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -2687,9 +2716,8 @@ export function PipelinePage({
                   selectedStepId={selectedStepId}
                   onSelectStep={setSelectedStepId}
                   onSendChat={handleChat}
-                  onAdvance={() => void runAction('advance')}
+                  onOpenConsole={() => setAgentConsoleOpen(true)}
                   chatBusy={chatBusy}
-                  controlBusy={busy}
                 />
               )}
 
@@ -2742,7 +2770,13 @@ export function PipelinePage({
             />
 
             {/* R6：右侧栏「Agent 控制台」折叠面板（与旧对话页签并列，删这一行即回滚） */}
-            <AgentConsoleAside runId={detail.id} />
+            <AgentConsoleAside
+              runId={detail.id}
+              executionMode={detail.execution_mode ?? null}
+              open={agentConsoleOpen}
+              onOpenChange={setAgentConsoleOpen}
+              toast={toast}
+            />
           </div>
         </>
       ) : (

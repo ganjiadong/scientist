@@ -15,10 +15,10 @@ import type { AgentStepInput, ChatMessageInput, TurnInput } from '../types'
 import { AgentSessionEventBus, type SessionEventFrame } from './events'
 import {
   SessionLifecycleError,
-  allowedActions,
   assertAction,
   isBlockingStatus,
-  type SessionAction,
+  sessionAllowedActions,
+  type AgentSessionAction,
 } from './lifecycle'
 import type { AgentSessionRegistry } from './registry'
 import { AgentSessionRuntime } from './runtime'
@@ -109,8 +109,13 @@ export interface SessionView {
   pause_requested: boolean
   in_flight: boolean
   last_event_seq: number
-  /** 当前状态允许的动作（UI 灰度 / 测试断言用） */
-  allowed_actions: SessionAction[]
+  /**
+   * 当前状态允许的动作（UI 灰度 / 测试断言用）。
+   *
+   * R7：`attached && awaiting_input` 时还会包含 `approve` / `reject`（审阅闸门裁决），
+   * 其它状态与 standalone 一律不含 —— 判定在 `lifecycle.sessionAllowedActions` 一处。
+   */
+  allowed_actions: AgentSessionAction[]
 }
 
 export interface SessionInputResult {
@@ -139,6 +144,32 @@ export interface SessionRestartResult {
   previous_session_id: string
   copied_messages: number
   workspace_reset: boolean
+}
+
+/** run 的轻量投影（响应里的 `run: {id, status}`；宿主没接线 / run 已不存在时为 null） */
+export interface SessionRunRef {
+  id: string
+  status: string
+}
+
+/** R7（Agent 逐个审批）· `POST /api/v1/agent-sessions/:id/approve` 的结果 */
+export interface SessionApproveResult {
+  /** 放行后的会话视图（`idle`，若编排器已开下一 turn 则 `running`） */
+  session: SessionView
+  run: SessionRunRef | null
+  /** 同 run 里下一个 `created|running` 会话（`updated_at ASC` 最早的一个；没有则 null） */
+  next_session: SessionView | null
+}
+
+/** R7（Agent 逐个审批）· `POST /api/v1/agent-sessions/:id/reject` 的结果 */
+export interface SessionRejectResult {
+  /** **新**会话视图（`parent_session_id` 指向被拒的那个） */
+  session: SessionView
+  previous_session_id: string
+  copied_messages: number
+  /** `note` 是否作为 `user_message` 投给了新会话 */
+  note_queued: boolean
+  run: SessionRunRef | null
 }
 
 export interface AgentSessionManagerOptions {
@@ -180,6 +211,17 @@ export interface AgentSessionManagerOptions {
     session: AgentSessionRecord,
     options: { reason?: string },
   ) => boolean | void
+  /**
+   * R7（Agent 逐个审批）· attached 会话 `approve` —— 放行该会话的审阅 checkpoint 并让 run 推进。
+   *
+   * 与 `routeAttachedResume` 分开是因为语义多一步：**先收口该会话的 in-turn 等待者**
+   * （回滚配置下 `waitForReview` 就地挂起的 Promise），再走 `releaseSessionCheckpoint` /
+   * `control('advance')`。返回 `false`（或抛错）= 编排器没推进 → manager 回落为「只把状态
+   * `awaiting_input` 置回 `idle`」。
+   */
+  routeAttachedApprove?: (session: AgentSessionRecord, options: { reason?: string }) => boolean | void
+  /** R7：run 状态投影（响应里的 `run: {id, status}`；缺省 → `run` 为 null） */
+  getRunStatus?: (pipelineId: string) => string | null
   /** R5（§4）：run 级生效档位（`base`；缺省读 `PAPER_FACTORY_RUNTIME_PROFILE`） */
   getBaseRuntimeProfile?: () => RuntimeProfile | null
   /** R5（§1）：会话没设 `execution_mode` 时继承的 run 级值（缺省 `auto`） */
@@ -205,6 +247,26 @@ export interface CreateSessionRequest {
 
 /** queue 里没有输入时的默认指令（standalone `start` 首轮） */
 const DEFAULT_STANDALONE_INSTRUCTION = '（调试会话）请先阅读工作区现状，等待控制台下发具体任务。'
+
+/** R7 · `approve` / `reject` 的 `note` 上限（超长**截断**，不报错） */
+export const MAX_SESSION_NOTE = 2000
+
+/**
+ * R7 · `note` 归一化：`trim` → 空则 `null`（= 只重做，不投消息）；超长截断到 `MAX_SESSION_NOTE`。
+ */
+export function sessionNote(raw: unknown): string | null {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  return text.length > MAX_SESSION_NOTE ? text.slice(0, MAX_SESSION_NOTE) : text
+}
+
+/** R7 · ISO 时间字符串升序比较（`next_session` 的稳定排序用） */
+function compareIso(a: string | null | undefined, b: string | null | undefined): number {
+  const left = String(a ?? '')
+  const right = String(b ?? '')
+  if (left === right) return 0
+  return left < right ? -1 : 1
+}
 
 export class AgentSessionManager {
   readonly registry: AgentSessionRegistry
@@ -293,7 +355,7 @@ export class AgentSessionManager {
       pause_requested: this.pauseRequested.has(record.id),
       in_flight: this.inflight.has(record.id),
       last_event_seq: this.events.lastSeq(record.id),
-      allowed_actions: allowedActions(record.status),
+      allowed_actions: sessionAllowedActions(record.status, record.mode),
     }
   }
 
@@ -632,10 +694,90 @@ export class AgentSessionManager {
       }
     }
     if (record.status !== 'awaiting_input') return this.sessionView(record)
-    const updated = this.registry.setStatus(id, 'idle') ?? record
-    this.events.publish(id, 'session_released', { reason, from: 'awaiting_input', to: 'idle' })
-    this.events.publish(id, 'session_status', { status: 'idle', reason: 'released' })
-    return this.sessionView(updated)
+    return this.forceRelease(id, reason)
+  }
+
+  // ---------------------------------------------------------------------------
+  // R7（Agent 逐个审批）· approve / reject
+  // ---------------------------------------------------------------------------
+
+  /**
+   * R7 · `POST /api/v1/agent-sessions/:id/approve`：放行该会话的审阅 checkpoint，让 pipeline 继续到下一个节点。
+   *
+   * 复用链（不新造推进逻辑）：
+   * 宿主 `routeAttachedApprove` → `pipelineEngine.approveSessionCheckpoint` →
+   * 先 resolve 该会话的 in-turn 等待者（`reviewWaiters`）→ `control('advance')` →
+   * `releaseSessionCheckpoint` → `hooks.releaseSession` → `manager.releaseSession`。
+   *
+   * 幂等：非 `awaiting_input` 一律 409 `not_awaiting_input`（**不**静默成功）。
+   */
+  approveSession(id: string, options: { note?: string; reason?: string } = {}): SessionApproveResult {
+    const record = this.requireAttachedAwaiting(id)
+    const note = sessionNote(options.note)
+    const reason = options.reason ?? 'approve'
+    let advanced = false
+    if (this.options.routeAttachedApprove) {
+      try {
+        advanced = this.options.routeAttachedApprove(record, { reason }) !== false
+      } catch (err) {
+        this.log('[agent-session] approve 交给编排器失败（回退为纯状态放行）', err)
+        advanced = false
+      }
+    }
+    // 宿主没接线 / 明确没推进（run 已终态、会话不属于任何 run）→ 用既有 release 路径兜底
+    if (!advanced) this.releaseSession(id, { reason })
+    // 兜底：编排器推进了但放行的是**别的**会话（`advance` 的兼容路由）→ 这里仍然只收口这一个
+    const latest = this.requireSession(id)
+    const view =
+      latest.status === 'awaiting_input' ? this.forceRelease(id, reason) : this.sessionView(latest)
+    this.events.publish(id, 'session_approved', {
+      ...(note ? { note } : {}),
+      run_id: record.pipeline_id,
+      session_status: view.status,
+      advanced,
+    })
+    return { session: view, run: this.runRefFor(record), next_session: this.nextSessionFor(record) }
+  }
+
+  /**
+   * R7 · `POST /api/v1/agent-sessions/:id/reject`：把这个节点重做。
+   *
+   * 三步，全部复用既有能力（不新增数据表）：
+   * 1. `restartSession({keep_transcript:true, clean_workspace:false})` 派生新会话（`parent_session_id` → 旧 id）；
+   *    宿主 `onAttachedRestart` 顺手调 `pipelineEngine.redoNodeForSession`，把该节点在跑的 attempt 标
+   *    `interrupted`（序号不回退，`node_status` 置回 `pending`），编排器下一轮因此重跑该节点；
+   * 2. `note` 非空 → 作为 `user_message` 投给**新会话**（`sendInput`；attached 走
+   *    `submitSessionInput`，留在新会话的 steer 队列 / `agent_inbox` 里等下一个 turn drain）；
+   * 3. 往**被拒的**会话事件流写 `session_rejected`（payload 带 `note?` 与新会话 id）。
+   */
+  rejectSession(id: string, options: { note?: string } = {}): SessionRejectResult {
+    const record = this.requireAttachedAwaiting(id)
+    const note = sessionNote(options.note)
+    // 该节点重做：restart 派生新会话（保留 transcript，不复位工作区）
+    const restarted = this.restartSession(id, { keepTranscript: true, cleanWorkspace: false })
+    const nextId = restarted.session.id
+    let noteQueued = false
+    if (note) {
+      try {
+        this.sendInput(nextId, { text: note, kind: 'user_message' })
+        noteQueued = true
+      } catch (err) {
+        this.log('[agent-session] reject 附言投递失败（节点已重做，附言丢弃）', err)
+      }
+    }
+    this.events.publish(id, 'session_rejected', {
+      ...(note ? { note } : {}),
+      previous_session_id: id,
+      new_session_id: nextId,
+      note_queued: noteQueued,
+    })
+    return {
+      session: this.sessionView(this.requireSession(nextId)),
+      previous_session_id: id,
+      copied_messages: restarted.copied_messages,
+      note_queued: noteQueued,
+      run: this.runRefFor(record),
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -975,6 +1117,82 @@ export class AgentSessionManager {
 
   async waitForAllIdle(): Promise<void> {
     await Promise.all([...this.inflight.values()].map((task) => task.catch(() => undefined)))
+  }
+
+  /** R7 · `approve` / `reject` 的共同前置校验：404 → 409 `not_attached` → 409 `not_awaiting_input` */
+  private requireAttachedAwaiting(id: string): AgentSessionRecord {
+    const record = this.requireSession(id)
+    if (record.mode !== 'attached') {
+      throw new SessionLifecycleError(
+        409,
+        'not_attached',
+        `会话 ${id} 不是编排驱动的 attached 会话（mode=${record.mode}），不能逐个审批`,
+        { session_id: id, mode: record.mode },
+      )
+    }
+    if (record.status !== 'awaiting_input') {
+      throw new SessionLifecycleError(
+        409,
+        'not_awaiting_input',
+        `会话 ${id} 当前状态为 ${record.status}，不在等人工审阅（只有 awaiting_input 可裁决）`,
+        { session_id: id, status: record.status },
+      )
+    }
+    return record
+  }
+
+  /**
+   * R7 · 纯状态放行：`awaiting_input` → `idle` + 事件，**不碰 run**（`releaseSession` 的尾巴，
+   * 也用于 `approve` 的兜底）。
+   */
+  private forceRelease(id: string, reason: string): SessionView {
+    const current = this.requireSession(id)
+    const updated = this.registry.setStatus(id, 'idle') ?? current
+    this.events.publish(id, 'session_released', { reason, from: 'awaiting_input', to: 'idle' })
+    this.events.publish(id, 'session_status', { status: 'idle', reason: 'released' })
+    return this.sessionView(updated)
+  }
+
+  /** R7 · run 的轻量投影（`getRunStatus` 没接线 / run 已不存在 → `null`） */
+  private runRefFor(record: AgentSessionRecord): SessionRunRef | null {
+    const pipelineId = record.pipeline_id
+    if (!pipelineId) return null
+    let status: string | null = null
+    try {
+      status = this.options.getRunStatus?.(pipelineId) ?? null
+    } catch (err) {
+      this.log('[agent-session] 读取 run 状态失败（响应里 run 置 null）', err)
+      status = null
+    }
+    return status ? { id: pipelineId, status } : null
+  }
+
+  /**
+   * R7 · 同 run 的「下一个」会话：`status ∈ {created, running}`、`id !== 当前`，
+   * 按 `updated_at ASC` 取最早一个（平局再按 `created_at` / `id`，保证跨库顺序稳定）。
+   */
+  private nextSessionFor(record: AgentSessionRecord): SessionView | null {
+    const pipelineId = record.pipeline_id
+    if (!pipelineId) return null
+    let candidates: AgentSessionRecord[]
+    try {
+      candidates = this.registry
+        .list({ pipelineId })
+        .filter(
+          (item) => item.id !== record.id && (item.status === 'created' || item.status === 'running'),
+        )
+    } catch (err) {
+      this.log('[agent-session] 读取同 run 会话失败（next_session 置 null）', err)
+      return null
+    }
+    if (candidates.length === 0) return null
+    const [first] = candidates.sort(
+      (a, b) =>
+        compareIso(a.updated_at, b.updated_at) ||
+        compareIso(a.created_at, b.created_at) ||
+        compareIso(a.id, b.id),
+    )
+    return first ? this.sessionView(first) : null
   }
 
   private ensureInFlightFree(record: AgentSessionRecord): void {

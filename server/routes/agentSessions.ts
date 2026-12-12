@@ -16,8 +16,12 @@
  *   PATCH  /:id/profile                      `{runtime_profile}`（`yolo|strict|legacy|readonly|null`） ← R5
  *   GET    /:id/approvals                    该会话的审批（按 `agent_session_id` 过滤）               ← R5
  *   POST   /:id/approvals/:approvalId/decision  放行/拒绝（内部复用 run 级决策逻辑）                  ← R5
+ *   POST   /:id/approve                      放行该会话的审阅 checkpoint（run 继续到下一节点）        ← R7
+ *   POST   /:id/reject                       该节点重做（派生新会话 + 可选附言）                     ← R7
  *
  * 错误码约定：400 = 请求形状不对；404 = 会话/动作不存在；409 = 状态机不允许；422 = 值域非法；429 = 并发超限。
+ * `approve` / `reject` 额外用 409 `not_attached`（不是 attached 会话）与 409 `not_awaiting_input`
+ * （不在等人工审阅）区分「调用时机不对」；重复 approve 不会静默成功。
  * 档位只允许收紧：`PATCH /:id/profile` 想放宽时返回 200 + `warning: 'profile_cannot_be_loosened'`，
  * 生效值仍是 run 级那一份（改不动安全边界，只能改 env）。
  */
@@ -62,6 +66,12 @@ function optionalString(raw: unknown): string | null {
   return text.length > 0 ? text : null
 }
 
+/** `note` 原样透传（`trim` / 截断在 manager 的 `sessionNote` 里做，路由不改语义） */
+function rawNote(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null
+  const text = String(raw)
+  return text.trim().length > 0 ? text : null
+}
 /** 错误 → HTTP（`SessionLifecycleError` / `SessionOverloadError` 自带 status） */
 function sendError(res: Response, err: unknown, next: NextFunction): void {
   if (err instanceof SessionLifecycleError) {
@@ -190,6 +200,61 @@ export function createAgentSessionsRouter(manager: AgentSessionManager): express
         sendError(res, err, next)
       }
     })()
+  })
+
+  // ---------------------------------------------------------------------------
+  // R7（Agent 逐个审批）· approve / reject
+  //
+  // 必须注册在 `POST /:id/:action` **之前**：否则 `/:id/approve` 会先命中动作白名单
+  // 并被判成 `unknown_action` 404。
+  // ---------------------------------------------------------------------------
+
+  /**
+   * `POST /:id/approve`（body 可选 `{note?}`）
+   *
+   * 200 `{ok, approved:true, session, run, next_session}`；
+   * 404 `session_not_found` / 409 `not_attached` / 409 `not_awaiting_input`（重复 approve 走这条）。
+   */
+  router.post('/:id/approve', (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const note = rawNote(body.note)
+      const result = manager.approveSession(req.params.id, note ? { note } : {})
+      res.status(200).json({
+        ok: true,
+        approved: true,
+        session: result.session,
+        run: result.run,
+        next_session: result.next_session,
+      })
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  /**
+   * `POST /:id/reject`（body `{note?}`，超长截断到 `MAX_SESSION_NOTE`）
+   *
+   * 200 `{ok, rejected:true, previous_session_id, session(新), run}`；
+   * 404 / 409 同上；`note` 为空 → 只重做，不投消息。
+   */
+  router.post('/:id/reject', (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const note = rawNote(body.note)
+      const result = manager.rejectSession(req.params.id, note ? { note } : {})
+      res.status(200).json({
+        ok: true,
+        rejected: true,
+        previous_session_id: result.previous_session_id,
+        session: result.session,
+        run: result.run,
+        copied_messages: result.copied_messages,
+        note_queued: result.note_queued,
+      })
+    } catch (err) {
+      sendError(res, err, next)
+    }
   })
 
   // ---------------------------------------------------------------------------

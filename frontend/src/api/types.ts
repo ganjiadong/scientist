@@ -1209,8 +1209,19 @@ export type AgentSessionStatus =
 /** attached = 编排驱动；standalone = 脱离编排单独驱动 */
 export type AgentSessionMode = 'attached' | 'standalone'
 
-/** 控制面动作（`POST /:id/<action>`；与 `lifecycle.ts` 的 `SessionAction` 同集合） */
-export type AgentSessionAction = 'start' | 'resume' | 'pause' | 'stop' | 'restart' | 'input'
+/**
+ * 控制面动作（`POST /:id/<action>`；`start/resume/pause/stop/restart/input` 与 `lifecycle.ts`
+ * 的 `SessionAction` 同集合，`approve/reject` 是「节点审批台」新增的两个门控动作）。
+ */
+export type AgentSessionAction =
+  | 'start'
+  | 'resume'
+  | 'pause'
+  | 'stop'
+  | 'restart'
+  | 'input'
+  | 'approve'
+  | 'reject'
 
 export type AgentSessionInputKind = 'user_message' | 'system_note' | 'goal_update'
 
@@ -1345,6 +1356,40 @@ export interface AgentSessionRestartResponse {
   workspace_reset: boolean
   action: 'restart'
 }
+
+/** `POST /:id/approve` 里回传的 run 摘要（只有 id + status，够刷新顶部状态条） */
+export interface AgentSessionRunRef {
+  id: string
+  status: string
+}
+
+/**
+ * `POST /:id/approve`（body `{}`）的返回。
+ *
+ * 409 = `not_attached`（会话没挂在编排上）/ `not_awaiting_input`（当前不在等待审批），404 = 会话不存在。
+ * `next_session` 非空表示下一节点会话已经就绪，前端可直接切过去。
+ */
+export interface AgentSessionApproveResponse {
+  ok: boolean
+  approved: boolean
+  session: AgentSessionView
+  run: AgentSessionRunRef
+  next_session: AgentSessionView | null
+}
+
+/**
+ * `POST /:id/reject`（body `{note?}`）的返回。
+ *
+ * `session` 是退回后新建（或复用）的重做会话，`previous_session_id` 指向被退回的那个。
+ */
+export interface AgentSessionRejectResponse {
+  ok: boolean
+  rejected: boolean
+  previous_session_id: string
+  session: AgentSessionView
+  run: AgentSessionRunRef
+}
+
 
 /** R5 才把审批归属到会话；当前服务端固定返回空数组 + `pending:0` */
 export interface AgentSessionApprovalsResponse {

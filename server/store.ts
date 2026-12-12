@@ -505,6 +505,11 @@ export class ScientistStore {
       // R5（§1）：attached 会话的 `resume` = 放行审阅 checkpoint（下一 turn 由编排器装配）
       routeAttachedResume: (session, options) =>
         this.pipelines.resumeSessionReview(session.id, options),
+      // R7（Agent 逐个审批）：approve = 先收口该会话的 in-turn 等待者，再走 advance / releaseSessionCheckpoint
+      routeAttachedApprove: (session) =>
+        this.pipelines.approveSessionCheckpoint(session.id, { reason: 'approve' }),
+      // R7：响应里的 `run: {id, status}` 投影（run 不存在 → null）
+      getRunStatus: (pipelineId) => this.pipelines.get(pipelineId)?.status ?? null,
       // R5（§4）：档位的 run 级 base（与 `pipelineEngine` 构造时同一份档位）
       getBaseRuntimeProfile: () => this.pipelines.runtimeProfile,
       // R5（§1）：会话没设 `execution_mode` 时继承 run 的

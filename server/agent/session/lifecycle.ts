@@ -10,10 +10,22 @@
  * - 非法动作一律 409（`illegal_transition`），**不是** 422：请求本身没毛病，是状态不对；
  * - `pause` / `stop` 幂等：`paused` 再 pause、`stopped` 再 stop 都放行（上层返回 200 且不改状态）。
  */
-import type { SessionStatus } from './types'
+import type { SessionMode, SessionStatus } from './types'
 
 /** 控制面动作（`POST /api/v1/agent-sessions/:id/<action>`） */
 export type SessionAction = 'start' | 'resume' | 'pause' | 'stop' | 'restart' | 'input'
+
+/**
+ * 会话视图 `allowed_actions` 的动作面 = 控制面动作 + **审阅闸门裁决**。
+ *
+ * R7（Agent 逐个审批）新增 `approve` / `reject`：它们不是「状态机动作」（不写在 `ALLOWED` 表里，
+ * 也不走 `POST /:id/:action`），而是审阅 checkpoint 的两种裁决，只有
+ * `mode === 'attached' && status === 'awaiting_input'` 才允许 —— 见 `sessionAllowedActions`。
+ */
+export type AgentSessionAction = SessionAction | 'approve' | 'reject'
+
+/** 审阅闸门的两个裁决动作（顺序 = UI 展示顺序） */
+export const GATE_ACTIONS: readonly AgentSessionAction[] = ['approve', 'reject']
 
 export const SESSION_ACTIONS: readonly SessionAction[] = [
   'start',
@@ -88,6 +100,23 @@ export function allowedActions(status: SessionStatus): SessionAction[] {
     const statuses = ALLOWED[actionKey(action)] ?? []
     return statuses.includes(status)
   })
+}
+
+/**
+ * R7（Agent 逐个审批）· 会话视图的 `allowed_actions`。
+ *
+ * 判定条件（对前端是唯一真相，不允许 UI 自己猜）：
+ * - 其余动作仍由状态机表（`allowedActions`）决定；
+ * - `approve` / `reject` **当且仅当** `mode === 'attached' && status === 'awaiting_input'`。
+ *   standalone 会话永远没有（脱离编排就没有「放行 checkpoint」可言）。
+ */
+export function sessionAllowedActions(
+  status: SessionStatus,
+  mode: SessionMode,
+): AgentSessionAction[] {
+  const actions: AgentSessionAction[] = [...allowedActions(status)]
+  if (mode === 'attached' && status === 'awaiting_input') actions.push(...GATE_ACTIONS)
+  return actions
 }
 
 export function canPerform(

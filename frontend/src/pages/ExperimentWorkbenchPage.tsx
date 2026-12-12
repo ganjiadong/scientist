@@ -714,6 +714,7 @@ export function ExperimentWorkbenchPage({
             <AgentConsolePanel
               projectId={projectId}
               containerSessionId={activeSessionId}
+              toast={toast}
               className="min-h-0 flex-1"
             />
           )}

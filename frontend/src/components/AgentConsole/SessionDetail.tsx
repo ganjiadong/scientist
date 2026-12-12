@@ -1,14 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, Loader2, MessageSquare, RefreshCw, Terminal as TerminalIcon, Wrench } from 'lucide-react'
+import {
+  Activity,
+  Hourglass,
+  Loader2,
+  MessageSquare,
+  RefreshCw,
+  Terminal as TerminalIcon,
+  Wrench,
+} from 'lucide-react'
 
 import { fetchAgentSessionApprovals, getAgentSession } from '../../api/agentSessions'
 import { errorText } from '../../api/client'
 import type {
   AgentSessionApprovalsResponse,
+  AgentSessionApproveResponse,
   AgentSessionEventFrame,
+  AgentSessionRejectResponse,
   AgentSessionView,
 } from '../../api/types'
 import { cx, formatTime } from '../../lib/format'
+import ApprovalControls from './ApprovalControls'
 import Composer from './Composer'
 import SessionTerminal from './SessionTerminal'
 import SessionToolbar from './SessionToolbar'
@@ -19,6 +30,10 @@ export interface SessionDetailProps {
   sessionId: string
   /** 已知的容器会话 id（工作台传），终端页签省一次查表 */
   containerSessionId?: string | null
+  /** 「通过并继续」成功：容器层按 `next_session` 切会话 + toast */
+  onApproved?: (result: AgentSessionApproveResponse) => void
+  /** 「退回重做」成功：容器层按 `result.session.session_id` 切会话 + toast */
+  onRejected?: (result: AgentSessionRejectResponse) => void
 }
 
 type DetailTab = 'transcript' | 'tools' | 'context' | 'terminal' | 'events'
@@ -52,9 +67,15 @@ function ContextRow({ label, value }: { label: string; value: string | number | 
  * - `session`：先 `GET /:id`，之后 WS `snapshot` / `session_status` / `turn_finished` 触发**重新拉取**
  *   （永远以后端为准，前端不做乐观状态改写）；
  * - 消息：交给 `Transcript`（首次 REST + WS 增量 + `assistant_delta` 直写 DOM）；
- * - 审批：`GET /:id/approvals`（R4 固定返回空数组，R5 才有内容）。
+ * - 审批：`GET /:id/approvals`；门控动作走 `POST /:id/approve` / `POST /:id/reject`
+ *   （见 `ApprovalControls`，本组件只负责顶部横幅与把结果回传给容器层）。
  */
-export function SessionDetail({ sessionId, containerSessionId }: SessionDetailProps) {
+export function SessionDetail({
+  sessionId,
+  containerSessionId,
+  onApproved,
+  onRejected,
+}: SessionDetailProps) {
   const [session, setSession] = useState<AgentSessionView | null>(null)
   const [tab, setTab] = useState<DetailTab>('transcript')
   const [events, setEvents] = useState<AgentSessionEventFrame[]>([])
@@ -204,11 +225,32 @@ export function SessionDetail({ sessionId, containerSessionId }: SessionDetailPr
         </span>
       </div>
 
+      {/* 待审批横幅：只要选中会话在 awaiting_input 就顶在最上面，避免用户找不到审批入口 */}
+      {session.status === 'awaiting_input' && (
+        <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5">
+          <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-amber-200">
+            <Hourglass className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="truncate">
+              S{session.stage} · {session.role_id} 已完成，等待你审批
+            </span>
+          </div>
+          <ApprovalControls
+            session={session}
+            variant="banner"
+            onSessionUpdated={setSession}
+            onApproved={onApproved}
+            onRejected={onRejected}
+          />
+        </div>
+      )}
+
       <SessionToolbar
         session={session}
         onSessionUpdated={setSession}
         approvals={approvals}
         onRefreshApprovals={() => void loadApprovals()}
+        onApproved={onApproved}
+        onRejected={onRejected}
       />
 
       {error && (

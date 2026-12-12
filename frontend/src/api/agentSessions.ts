@@ -11,12 +11,14 @@ import { request } from './client'
 import type {
   AgentSessionActionResponse,
   AgentSessionApprovalsResponse,
+  AgentSessionApproveResponse,
   AgentSessionCreatePayload,
   AgentSessionCreateResponse,
   AgentSessionInputKind,
   AgentSessionInputResponse,
   AgentSessionListResponse,
   AgentSessionMessagesResponse,
+  AgentSessionRejectResponse,
   AgentSessionRestartResponse,
   AgentSessionStopResponse,
   AgentSessionView,
@@ -25,12 +27,11 @@ import type {
 export const AGENT_SESSIONS_BASE = '/api/v1/agent-sessions'
 
 /**
- * R5 的 `PATCH /:id/mode` 与 `PATCH /:id/profile` 尚未在
- * `server/routes/agentSessions.ts` 落地（该文件当前只注册了 `/:id/:action` 的 POST 动作）。
- * 端点就绪后把这里改成 `true` 即可让 `SessionToolbar` 的「模式 / 档位」下拉出现，
- * 无需改动组件逻辑（组件侧只做 `AGENT_SESSION_MODE_ENDPOINTS_READY && ...` 判断）。
+ * R5 的 `PATCH /:id/mode` 与 `PATCH /:id/profile` 已在 `server/routes/agentSessions.ts` 落地，
+ * 因此这里置为 `true`，`SessionToolbar` 的「模式 / 档位」下拉会随之出现（组件侧只做
+ * `AGENT_SESSION_MODE_ENDPOINTS_READY && ...` 判断，无需其它改动）。
  */
-export const AGENT_SESSION_MODE_ENDPOINTS_READY = false
+export const AGENT_SESSION_MODE_ENDPOINTS_READY = true
 
 export interface AgentSessionListParams {
   pipelineId?: string | null
@@ -130,6 +131,33 @@ export function restartAgentSession(
     keep_transcript: options.keepTranscript ?? false,
     clean_workspace: options.cleanWorkspace ?? false,
   })
+}
+
+/**
+ * `POST /:id/approve`（body `{}`）——「通过并继续」：放行当前节点，推进 pipeline。
+ *
+ * 返回里 `next_session` 非空表示下一节点会话已就绪（前端可直接切过去）。
+ * 409 = `not_attached` / `not_awaiting_input`，404 = 会话不存在。
+ */
+export function approveAgentSession(sessionId: string): Promise<AgentSessionApproveResponse> {
+  return postAction<AgentSessionApproveResponse>(sessionId, 'approve', {})
+}
+
+/**
+ * `POST /:id/reject`（body `{note?}`）——「退回重做」：退回当前节点并附上不满意的地方。
+ *
+ * 返回里的 `session.session_id` 是重做会话，可直接切过去；错误码同 {@link approveAgentSession}。
+ */
+export function rejectAgentSession(
+  sessionId: string,
+  note?: string,
+): Promise<AgentSessionRejectResponse> {
+  const trimmed = note?.trim()
+  return postAction<AgentSessionRejectResponse>(
+    sessionId,
+    'reject',
+    trimmed ? { note: trimmed } : {},
+  )
 }
 
 /** `POST /:id/input`（多轮 / 运行中插话，`kind` 缺省 `user_message`） */

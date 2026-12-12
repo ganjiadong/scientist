@@ -1897,6 +1897,39 @@ export class PipelineEngine {
     }
   }
 
+  /**
+   * R7（Agent 逐个审批）· `POST /api/v1/agent-sessions/:id/approve` 的宿主侧实现。
+   *
+   * 与 `resumeSessionReview` 的差别只有两点：
+   * 1. **先收口该会话的 in-turn 等待者**（回滚配置下 `waitForReview` 就地挂起的那个 Promise），
+   *    决策用 `finish` —— approve 就是「结束本 attempt、进入下一节点」，与 `control('advance')`
+   *    的 waiter 分支同一套语义；
+   * 2. 放行的是**显式指定的会话**：`control('advance')` 会经 `releaseSessionCheckpoint` →
+   *    `hooks.releaseSession` → `manager.releaseSession` 收口会话状态；如果它的兼容路由把
+   *    目标解析成了别的会话，本会话仍由 manager 兜底收口（这里不擅自改别人的状态）。
+   *
+   * 返回 `false` = 没有可推进的 run（run 不存在 / 已终态），manager 回落为纯状态放行。
+   */
+  approveSessionCheckpoint(sessionId: string, options: { reason?: string } = {}): boolean {
+    const run = this.findRunBySessionId(sessionId)
+    if (!run) return false
+    // ① in-turn 等待者先收口（不留永久挂住的 Promise）
+    const waiter = this.reviewWaiterFor(run, sessionId)
+    if (waiter) waiter.resolve('finish')
+    if (TERMINAL_STATUSES.has(run.status)) return false
+    // ② 走既有 advance：`releaseSessionCheckpoint`（含 `hooks.releaseSession`）+ `deferred_goto` + `scheduleLoop`
+    try {
+      this.control(run.id, 'advance')
+      return true
+    } catch (err) {
+      // 409（当前状态无需放行）不算失败：会话状态该由 manager 收口
+      const status = (err as { status?: number })?.status
+      if (status === 409) return true
+      this.warnSession(`approve 会话 ${sessionId}（${options.reason ?? 'approve'}）推进 run 失败`, err)
+      return false
+    }
+  }
+
   pushLog(
     run: PipelineRecord,
     stage: number,

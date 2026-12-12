@@ -24,9 +24,12 @@ import { errorText } from '../../api/client'
 import type {
   AgentSessionAction,
   AgentSessionApprovalsResponse,
+  AgentSessionApproveResponse,
+  AgentSessionRejectResponse,
   AgentSessionView,
 } from '../../api/types'
 import { cx } from '../../lib/format'
+import ApprovalControls from './ApprovalControls'
 
 export interface SessionToolbarProps {
   session: AgentSessionView
@@ -34,6 +37,10 @@ export interface SessionToolbarProps {
   onSessionUpdated: (session: AgentSessionView) => void
   approvals: AgentSessionApprovalsResponse | null
   onRefreshApprovals?: () => void
+  /** 「通过并继续」成功（上层按 `next_session` 切会话 + toast） */
+  onApproved?: (result: AgentSessionApproveResponse) => void
+  /** 「退回重做」成功（上层按 `result.session.session_id` 切会话 + toast） */
+  onRejected?: (result: AgentSessionRejectResponse) => void
 }
 
 const STATUS_STYLE: Record<string, string> = {
@@ -56,14 +63,19 @@ const RUNTIME_PROFILES = ['default', 'fast', 'careful']
  *    （动作返回的 `session` 是后端真值，直接覆盖即可；失败就保持原样）；
  * 2. 不把任何状态持久化到浏览器本地存储 —— 状态漂移的根源就是「本地记住了后端没记住的东西」。
  *
- * 模式 / 档位下拉依赖 R5 的 `PATCH /:id/mode` 与 `PATCH /:id/profile`，端点未就绪时
- * 整体隐藏（见 `api/agentSessions.ts` 的 `AGENT_SESSION_MODE_ENDPOINTS_READY`）。
+ * 模式 / 档位下拉依赖 `PATCH /:id/mode` 与 `PATCH /:id/profile`，未见就绪开关时整体隐藏
+ * （见 `api/agentSessions.ts` 的 `AGENT_SESSION_MODE_ENDPOINTS_READY`）。
+ *
+ * 节点审批台的「通过并继续 / 退回重做」由 {@link ApprovalControls} 渲染在最前面：
+ * 主按钮绿色、视觉最重，只有后端在 `allowed_actions` 里下发 `approve` / `reject` 时才出现。
  */
 export function SessionToolbar({
   session,
   onSessionUpdated,
   approvals,
   onRefreshApprovals,
+  onApproved,
+  onRejected,
 }: SessionToolbarProps) {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -116,6 +128,14 @@ export function SessionToolbar({
             turn 进行中 #{session.turn_count}
           </span>
         )}
+
+        {/* 节点审批台：主按钮「通过并继续」放最前（绿色最重），「退回重做」展开内联附言 */}
+        <ApprovalControls
+          session={session}
+          onSessionUpdated={onSessionUpdated}
+          onApproved={onApproved}
+          onRejected={onRejected}
+        />
 
         <button
           type="button"
