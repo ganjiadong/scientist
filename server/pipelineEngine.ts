@@ -707,14 +707,19 @@ export class PipelineEngine {
    * 3. `PAPER_FACTORY_AGENT_SESSIONS_DB` 指定的 sqlite 文件（R3 自举路径，测试/验证用）。
    */
   private agentSessions(): AgentSessionRuntime | null {
-    if (this.sessionsResolved) return this.sessionsRuntime
-    this.sessionsResolved = true
+    if (this.sessionsRuntime) return this.sessionsRuntime
     if (process.env.PAPER_FACTORY_AGENT_SESSIONS === '0') return null
+    // 关键：hook 返回 null 时**不缓存**。store 里 `PipelineEngine` 先于 `AgentSessionManager`
+    // 构造，构造期若有任何一次 `sessionOverrideFor()` 之类的调用，就会把 null 缓存成永久
+    // 「旧路径」——真机上的表现正是「run 停在 awaiting_review 但会话从不进 awaiting_input」。
     const injected = this.hooks.getAgentSessions?.()
     if (injected) {
       this.sessionsRuntime = injected
       return injected
     }
+    // 自举只尝试一次（要建 DB 句柄，不能每次重试）
+    if (this.sessionsResolved) return null
+    this.sessionsResolved = true
     const dbPath = (process.env.PAPER_FACTORY_AGENT_SESSIONS_DB ?? '').trim()
     if (!dbPath) return null
     try {
