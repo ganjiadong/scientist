@@ -874,6 +874,33 @@ export class PipelineEngine {
   }
 
   /** 当前运行档位（只读；前端/日志用） */
+  /**
+   * R7（逐个审批）· manual 节点跑完后，把该节点的会话停在 `awaiting_input`。
+   *
+   * 为什么需要：`allowed_actions` 里 approve/reject 的判定条件是
+   * `attached && status==='awaiting_input'`；只改 run 状态而不动会话，UI 就没有审批按钮。
+   * 会话运行时缺席（`PAPER_FACTORY_AGENT_SESSIONS=0` 或未接线）时静默跳过。
+   */
+  private markSessionAwaiting(
+    run: PipelineRecord,
+    nodeId: string,
+    scopeKey?: string | null,
+  ): void {
+    const sessions = this.agentSessions()
+    if (!sessions) return
+    try {
+      const record = sessions.registry.findAttached({
+        pipelineId: run.id,
+        nodeId,
+        scopeKey: scopeKey ?? run.state.current_scope_key ?? RUN_SCOPE_KEY,
+      })
+      if (!record || record.status === 'awaiting_input') return
+      sessions.registry.setStatus(record.id, 'awaiting_input')
+    } catch (err) {
+      this.warnSession('标记会话 awaiting_input 失败（不影响编排）', err)
+    }
+  }
+
   get runtimeProfile(): RuntimeProfile {
     return { ...this.runtime }
   }
@@ -5174,6 +5201,10 @@ export class PipelineEngine {
           run.status = 'awaiting_review'
           run.state.status = 'awaiting_review'
           run.awaiting_step_id = run.steps[run.steps.length - 1]?.step_id ?? null
+          // 真机验收发现：这里只改 run 状态时，会话仍是 idle，控制台的「通过并继续」
+          // 按钮永远不出现（allowed_actions 靠 status==='awaiting_input' 判定）。
+          // 手动模式下节点跑完，必须把该节点的会话也停在 awaiting_input，审批才有落点。
+          this.markSessionAwaiting(run, ready.node_id, ready.scope_key)
           this.pushEvent(run, 'awaiting_review', {
             step_id: run.awaiting_step_id,
             stage: run.current_stage,
