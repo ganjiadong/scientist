@@ -1,181 +1,128 @@
-# Paper Factory Agent 架构优化方案（总览）
+# Agent 独立化 + 容器交互终端（新一轮修改规划）
 
-> 面向对象：后续将在独立会话中逐轮执行优化的开发者 / Agent。
-> 参考基线：`codex/`（OpenAI Codex 源码快照）。
-> 结论先行：当前 scientist 的「26 子 Agent 流水线」本质是**单轮 prompt 链 + 硬编码 FIFO 调度**，与"优秀 Agent 设计"的差距不在 prompt，而在**执行模型、运行形态、控制面、证据链**四处结构性缺失。
+> 状态：**规划稿（未实施）**。代码改动为零，本轮只定契约、改动面、测试与验收。
+> 上一轮 8 个 round 的文档已按要求清空，可从 git 取回：`git show 5b5674a:docs/agent-optimization/README.md`。
 
----
+## 1. 一句话目标
 
-## 1. 一句话诊断
+把 S1–S6 里每一次 Agent 调用从「流水线内部的一次性函数调用」升级为**拥有独立身份、独立上下文、独立生命周期、独立对话通道的会话对象**，并让用户在浏览器里直接对任务容器开**实时交互式 bash**，从而可以像调试一个独立 Codex 那样，单独启动/暂停/停止/重启某个 Agent，并在任务推进过程中持续与它对话。
 
-| 维度 | 当前 scientist | Codex |
-| --- | --- | --- |
-| 执行单元 | 一次 `callLlmChat` → 输出 JSON → 事后批量执行 `patches`/`commands` | `run_turn` 循环：模型 → tool call → 观察结果 → 再采样，直到模型自行收敛 |
-| 观察回路 | **无**。模型看不到 stdout / exit code | 每个 tool 结果作为消息回灌，失败可自修复 |
-| 文件编辑 | 全文件覆盖写（`search_block` 恒为空串） | 上下文锚定的 `apply_patch`，带变更追踪 |
-| 调度 | `INITIAL_QUEUE` + `switch` 里手写分支 | `TaskKind` + 显式授权/审批状态机 |
-| 门禁 | 判决只是记录，不阻断（Failed/Refine/NotBetter 多数不生效） | 审批决策 + 隔离评审器强制执行 |
-| 数字来源 | LLM 自报 `primary_metric_value` | 真实 exec 输出 + 截断策略 + 结构化记录 |
-| 上下文 | 6 个文件前 25 行 + 上 4 步 600 字符 | 分层 world state + token 预算 + 自动压缩 |
-| 可靠性 | 无重试、无退避、无取消、无 token 计量 | 重试策略、Retry-After、CancellationToken、usage 记账 |
-| 运行形态 | 每步必须交一份 JSON；模型不能自停；无 goal 状态机；"多轮交互"是旁路聊天（无工具/无工作区） | goal 驱动 + 模型自停（无 tool call 即结束）+ turn 内 steer；yolo 档（`never` + `danger_full_access`） |
+## 2. 三条硬需求到轮次的映射
 
-**最致命的四条**：
+| 需求 | 目标形态 | 轮次 |
+|---|---|---|
+| A. 实验工作台不要「执行时间线」 | 该 tab 与渲染逻辑整体移除；项目事件时间线（ProjectsPage）与审计写入保留 | R1 |
+| B. 远程在任务容器内实时交互 bash | 浏览器 Web Terminal，多会话、支持 resize、可跑 `vim`/`top`，绑定到 `sessions/:id` 的容器 | R2（UI 挂载在 R6） |
+| C. 每个 Agent 可单独调用、独立生命周期、持续对话 | `AgentSession`（= micro-Codex）：独立 transcript、独立 inbox、独立锁、独立预算、独立档位 | R3 → R4 → R5 |
+| D. 理想态：每个 Agent 像一个独立 Codex | 概念对齐表见 `01-target-architecture.md` §9 | R3–R6 合力达成 |
 
-1. **D02**：编码 Agent 无法读取工作区内容，只能靠猜着重写整个文件。
-2. **D18**：论文里的数字由 LLM 自己写在 JSON 里，没有任何东西校验它来自真实实验。
-3. **D03**：全文件覆盖写 + `max_tokens=4096` 截断 = 静默破坏已有代码。
-4. **D49**：没有 goal 层与自停语义——Agent 不会"做到达成为止"，只会"吐完一份 JSON 就交差"，所以形态上与 Codex 完全不同。
+## 3. 现状核对（三处与「印象」不同，规划以实测为准）
 
----
+1. **没有「S1–S6 单阶段启动/停止/重启」这个能力。** 现有控制面只有 run 级：`POST /api/v1/pipelines/:runId/:action`（`server.ts:743`，白名单 `start|pause|resume|step|advance|cancel|retry`）+ `POST /pipelines/:runId/restart`（`server.ts:548`，重置整条 run）。阶段只是 `run.current_stage` 这一个游标 + 派生视图 `state.stage_status`（`interpreter.ts:499/507`），不是可独立调度的实体。本轮要新建的正是这一层。
+2. **Agent 调用的边界是一次性函数**：`runAgentStep(input)`（`server/agent/agentLoop.ts:513`）内部 `const history: ChatMessageInput[]`（`:536`）函数返回即销毁，没有 transcript 表，进程重启无法续跑。已有的是 run 级 steer（`run.pendingInput`，`pipelineEngine.ts:388`）与「对某个已产出 step 提问」（`chatWithStep`，`pipelineEngine.ts:5005`）。因此「多轮持续对话」在**同一次调用内**成立，**跨调用不成立**。
+3. **审阅模式是进程级/整轮级**：`PAPER_FACTORY_RUNTIME_PROFILE` 在 `PipelineEngine` 构造函数读一次（`pipelineEngine.ts:605`），`toDetail` 只暴露一个 `runtime_profile`（`:1191-1195`），没有任何按 agent 设档位的字段或端点。
 
-## 2. 文档清单与阅读顺序
+这三条不是反驳，而是把「要建什么」钉死：C 需求不是「打开一个开关」，而是要新增会话实体、状态机、持久化与端点。
 
-| 文件 | 内容 | 何时读 |
-| --- | --- | --- |
-| [00-architecture-diff-and-defect-register.md](./00-architecture-diff-and-defect-register.md) | 双架构逐层对照、D01–D48 缺陷台账（含证据行号）、优先级矩阵 | **先读**，全局定位 |
-| [round-01-llm-client-foundation.md](./round-01-llm-client-foundation.md) | LLM 客户端底座：重试退避、结构化输出、取消、usage 记账、后端类型检查 | 第 1 轮 |
-| [round-02-agentic-tool-loop.md](./round-02-agentic-tool-loop.md) | **真 Agent 循环**：工具集、观察反馈、自修复、工具输出截断、策略接缝 | 第 2 轮（核心） |
-| [round-02b-agent-runtime-parity.md](./round-02b-agent-runtime-parity.md) | **运行形态对齐 Codex**：goal 状态机、yolo 档位（never + full access）、模型自停、turn 内 steer、双模式状态机 | 第 2.5 轮（紧跟 R2） |
-| [round-03-evidence-grounding.md](./round-03-evidence-grounding.md) | 证据链：指标台账、血缘、数字对齐、引用 fail-closed | 第 3 轮 |
-| [round-04-control-plane.md](./round-04-control-plane.md) | 控制面：声明式 DAG、门禁真阻断、循环作用域、attempt 记录、回滚 | 第 4 轮 |
-| [round-05-context-and-budget.md](./round-05-context-and-budget.md) | 上下文装配、自动压缩、指令分层、成本预算 | 第 5 轮 |
-| [round-06-sandbox-and-policy.md](./round-06-sandbox-and-policy.md) | 命令策略引擎、角色权限档位、网络白名单、HITL 审批 | 第 6 轮 |
-| [round-07-observability-and-durability.md](./round-07-observability-and-durability.md) | 事件溯源、工具调用记录、diff 追踪、断点续跑、回放 | 第 7 轮 |
-| [round-08-multi-agent-topology.md](./round-08-multi-agent-topology.md) | 动态派生、并行想法分支、角色能力契约、隔离评审、项目记忆 | 第 8 轮 |
-| [appendix-codex-patterns.md](./appendix-codex-patterns.md) | Codex 机制 → 源码路径 → 采纳/改造/拒绝 对照表 | 任一时刻查阅 |
-| [execution-log.md](./execution-log.md) | **执行台账**：每轮 commit / 我实际跑过的复核命令与证据 / 明确未做项 / 人工验收清单（23 条） | 想知道"到底做成了什么"时读 |
-| [known-limits.md](./known-limits.md) | 反作弊边界：`[PF_METRIC]` 可被硬编码伪造、`aligned:true` ≠ 数学核对、引用通过的真实含义 | 对外承诺能力前必读 |
+## 4. 范围与非目标
 
----
+**本轮做**
 
-## 3. 轮次路线图
+- 删除工作台的执行时间线（前端）与其独占的 state/渲染函数。
+- 新增容器交互终端（后端 Docker Engine API over unix socket + WS + 前端 xterm）。
+- 新增 `AgentSession` 数据模型、运行时、状态机、REST/WS 端点。
+- 把 `runAgentStep` 会话化（seed history 入参 / transcript 出参 / 可恢复 checkpoint）。
+- 把 run 级 steer 队列与审阅闸门下沉到 session 级（保留 run 级兼容入口）。
+- 前端「Agent 控制台」：会话列表 + 对话流 + 内嵌终端 + 生命周期按钮。
+- 硬化：并发上限、重启恢复、审计、metrics、验收脚本。
 
-```
-R1 客户端底座 ──► R2 工具循环 ──► R2B 运行形态 ──► R3 证据链 ──► R4 控制面
-                                                                       │
-                                          R5 上下文/成本 ◄────────────┤
-                                          R6 沙箱/策略   ◄────────────┤
-                                          R7 可观测/持久化 ◄──────────┤
-                                          R8 多智能体拓扑 ◄───────────┘
-```
+**本轮不做（明确写进 `known-limits.md`）**
 
-依赖关系（硬约束）：
+- 多用户 / RBAC / 登录态。鉴权仍是 IP 白名单（`server/security.ts:196`，默认 `enabled:false`）。
+- 分布式部署：会话注册表仍是单进程内存 + SQLite，不支持多实例共享。
+- 多租户容器隔离强化（仍是一个 project 一个容器，`dockerRuntime.ts:325`）。
+- 不再新增前端测试框架；前端改动由 typecheck + build + 少量源码不变量断言守护（见 §7）。
+- 不重写 `pipelineEngine.ts`（5000+ 行）；只做**收口式**改造：把「执行一个节点」这个动作抽出来交给 session 运行时。
 
-- **R2 依赖 R1**：工具循环需要 tool-calling、AbortSignal、usage、结构化校验。
-- **R2B 依赖 R1+R2**：goal、自停、steer 全部长在工具循环与 usage 记账之上；它同时**反向修订 R4/R6/R8**（见该文 §8），执行 R2B 时必须同步改这三份文档的默认行为。
-- **R3 依赖 R2**：指标要从 artifact 里读，前提是 Agent 能读文件、能跑命令并看到结果。
-- **R4 依赖 R2+R3**：门禁判定要用 schema 化的判决与可核对证据，而不是 prose。
-- **R5 依赖 R1**：压缩需要真实 usage 数据做阈值判断（实际收益在 R2 引入工具循环、上下文体量上来之后才显现）。
-- **R6 依赖 R2**：策略引擎挂在工具路由的 policy seam 上（R2 预留接口）。
-- **R7 依赖 R4**：attempt/event 模型是 R4 引入的。
-- **R8 依赖 R4+R5+R6**：派生需要作用域与预算；并行需要权限隔离。
+## 5. 轮次总览
 
-允许并行：R5 与 R6 可并行；R7 可与 R8 前半段并行。
+| 轮 | 主题 | 主要产出 | 依赖 | 风险 |
+|---|---|---|---|---|
+| R1 | 工作台清场 | 删时间线 tab / `renderEvent` / 相关 state；回滚入口迁移 | 无 | 低 |
+| R2 | 容器交互终端 | `server/terminal/*`、WS 路由、`InteractiveTerminal.tsx`、审计表 | 无（R6 复用） | 中（docker socket 可用性、TTY 语义） |
+| R3 | 会话运行时 | `agent_sessions/agent_messages/agent_inbox` 表、`AgentSessionRegistry`、loop 会话化 | R1 | 高（触及核心执行链路） |
+| R4 | 生命周期与单独调用 | start/pause/resume/stop/restart/input 端点、standalone 模式、session 级锁 | R3 | 高 |
+| R5 | 审阅模式按 agent | 闸门下沉、`awaiting_input` checkpoint、审批归属、per-agent 档位 | R4 | 中高 |
+| R6 | Agent 控制台 UI | 会话列表/对话流/内嵌终端/工具栏 | R2+R4 | 中 |
+| R7 | 硬化与验收 | 并发上限、重启恢复、限流、metrics、验收脚本 | R4+R5 | 中 |
 
----
+执行顺序建议：R1 可立即做（独立、当天可交付）；R2 与 R3 可并行（一个碰 docker/WS，一个碰 agent 内核）；R4 依赖 R3 的模型稳定后再动。
 
-## 4. 执行每一轮的统一约定
+## 6. 关键决策（ADR 摘要）
 
-后续会话拿到单轮文档时，请遵守以下契约，避免轮次之间互相踩踏。
+| 编号 | 决策 | 理由 | 备选与否决原因 |
+|---|---|---|---|
+| D-01 | 只删**工作台**里的执行时间线，后端 `timeline_events` 与 `GET /projects/:id/timeline` 保留 | `ProjectsPage.tsx:516` 的「最近事件」、`share_pull/share_push` 审计（`store.ts:2009/2062`）都在用；`replay.test.ts` 依赖 `listPipelineTimeline` | 全量下线会连带破坏审计链与既有测试 |
+| D-02 | 交互终端走 **Docker Engine API over `/var/run/docker.sock`**，不自研 PTY 于 `docker exec` | 现有 `execInContainer`（`dockerRuntime.ts:454`）是 `stdio:['ignore','pipe','pipe']`、无 `-t`，无法注入 stdin；`docker exec -it` 在 stdin 为 pipe 时报 "input device is not a TTY"；`docker attach` 会打到 keepalive PID1（`dockerRuntime.ts:418`） | 方案 B：新增 `node-pty` + `docker exec -it`（需原生编译，服务器上不可控）；方案 C：只读日志上叠输入（无 TUI，`vim` 不可用） |
+| D-03 | 终端零新依赖：`node:http` + `net` + 手写 UDS HTTP | `ws`、`@xterm/xterm`、`@xterm/addon-fit` 已是现有依赖（`package.json:18-25`） | 引 `dockerode` 可行但为一个功能引入新依赖，先不引；若手写实现超 400 行再重新评估 |
+| D-04 | 会话 transcript 落 `agent_messages` 表，不复用 `pipeline_steps.conversation_json` | 后者只存 UI 气泡（`db.ts:320`），没有 tool_calls 结构，无法作为模型续跑输入 | 复用会导致「对话能看不能续」 |
+| D-05 | `AgentSession` 是**新实体**，不借用 `pipeline_attempts` | attempt 是「节点第几次尝试」（`db.ts:413`），生命周期由节点语义驱动；session 是「与某个 Agent 的一段会话」，可跨 attempt、可 standalone | 混用会让「重启会话」变成「伪造一次 attempt」 |
+| D-06 | run 级 steer（`POST /pipelines/:runId/input`）保留为**兼容入口**，内部路由到当前 active session | 前端 `PipelinePage.tsx:2124-2145` 在用，且 `steer.test.ts` 锁定了 4 条语义 | 直接删除会破坏既有测试与 UI |
+| D-07 | 前端不加测试框架，改用 `server/__tests__/*Invariants.test.ts` 做源码级断言 | `package.json:test` 只匹配 `server/**/*.test.ts`；`frontend/package.json` 无测试脚本 | 引入 vitest 是另一个工程，超出本轮范围；源码断言脆弱但能防「删了又长回来」 |
 
-### 4.1 不做破坏性重写
+## 7. 质量门（每轮必须全绿）
 
-- 不删除现有 REST 路径、不改已有响应字段名（只增字段）。前端允许在同一轮内必要改动。
-- `PipelineStepArtifact`、`PipelineStateSnapshot` 等对外类型**只增不改**；语义变更走 `schema_version` 字段。
-- 数据库迁移一律 `ALTER TABLE ... ADD COLUMN`，不 `DROP`、不重建；每轮结尾执行一次迁移幂等验证（连续启动两次服务不报错）。
-- 已有历史 run 必须仍能加载与展示；若新解释器不兼容旧记录，走 `workflow_version` 分流（R4 引入）。
-
-### 4.2 每轮必须交付
-
-1. 代码改动（含新增模块）。
-2. **测试**：随代码新增 `*.test.ts`；本仓库当前无测试框架，R1 负责搭建（见 R1 §3.6）。R2 之后每轮至少新增一组表驱动测试。
-3. **验收脚本**：每轮文档末尾的「验收清单」逐条给出手动或自动验证命令，并记录实际输出。
-4. **回滚点**：为每轮独立提交（或独立分支），提交信息前缀 `agent-opt/rN:`。
-5. **文档更新**：改动到 README 的架构描述时同步更新 `README.md`（项目根）与本文档对应轮次的"已落地"标记。
-
-### 4.3 新增模块的目录约定
-
-```
-server/
-  llm/            # R1  transport / retry / usage / structured output
-  agent/          # R2  agentLoop / tools / truncate / policy seam
-  evidence/       # R3  metric ledger / evidence ledger / coe
-  pipeline/       # R4  workflow spec / interpreter / gates / attempts
-  context/        # R5  assembly / compaction / instructions / prompts
-  policy/         # R6  exec policy / permission profiles / network
-  telemetry/      # R7  event store / projections / replay
-  roles/          # R5/R8 角色 manifest 与 prompt 文件
+```bash
+npm.cmd run typecheck     # 前后端一起
+npm.cmd run test          # 344 个基线测试（node --test --test-concurrency=1 "server/**/*.test.ts"）
+npm.cmd run build         # tsc + vite build（注意：deploy.sh:225 已改用 -p tsconfig.server.json）
 ```
 
-旧文件保留兼容：`server/pipelineEngine.ts` 在 R2 之后逐步退化为**适配层**（把旧记录喂给新循环），R4 完成后只保留 legacy 读取路径与 legacy 测试。
+约束：
 
-### 4.4 关键接口契约（跨轮共享，先定名后实现）
+- 不得削弱/跳过既有断言；新增行为必须新增测试，不改旧断言。
+- 数据库迁移必须幂等（`db.ts` 里 `CREATE TABLE IF NOT EXISTS` 风格 + `ALTER TABLE` 前查 `pragma_table_info`）。
+- 每个 round 结束时 `npm.cmd run test` 的通过数只增不减（基线 344）。
+- 前端改动额外要求 `/` 与 `/metrics` 在本地 `npm.cmd run dev` 下 200。
 
-```ts
-// R1
-export interface LlmUsage { input_tokens: number; output_tokens: number; cached_input_tokens: number; reasoning_tokens?: number }
-export interface LlmResult { text: string; tool_calls: ToolCallRequest[]; usage: LlmUsage; finish_reason: string; model: string }
-export interface LlmCallOptions { signal?: AbortSignal; tools?: ToolSpec[]; responseSchema?: JsonSchema; temperature?: number; maxTokens?: number; onToken?: (t: string) => void }
-export type LlmErrorKind = 'retryable' | 'terminal' | 'aborted' | 'budget'
+## 8. 待确认问题（已给默认取值，未回复则按默认实施）
 
-// R2
-export interface ToolSpec { name: string; description: string; parameters: JsonSchema; parallelSafe: boolean }
-export interface ToolCallRequest { id: string; name: string; arguments: Record<string, unknown> }
-export interface ToolResult { call_id: string; ok: boolean; content: string; truncated?: TruncationMeta; policy?: PolicyDecision; duration_ms: number }
-export interface AgentStepResult { finished: boolean; finalPayload: Record<string, unknown> | null; toolCalls: ToolCallRecord[]; usage: LlmUsage; turns: number; error?: string }
+| # | 问题 | 默认取值 |
+|---|---|---|
+| Q1 | 任务镜像里是否保证有 `bash`？ | 运行时探测 `command -v bash`，无则回退 `/bin/sh` |
+| Q2 | 交互终端是否允许任意命令（绕过 `server/policy/execPolicy.ts:542` 的命令策略）？ | 允许（这是人工通道，非模型通道），但**默认关闭**开关 `PAPER_FACTORY_TERMINAL_ENABLED=0`，且全部输入落审计表 |
+| Q3 | 是否允许「脱离 pipeline 单独跑一个 Agent」？ | 允许，但仅 `standalone` 模式且不推进 `run.status`；写工作区仍受 policy 约束 |
+| Q4 | transcript 保留上限？ | 单 session 保留最近 2000 条消息或 8 MB（先到为准），超出丢弃最旧的 tool 消息（保留 user/assistant 摘要） |
+| Q5 | 多 Agent 同时对话的并发上限？ | `PAPER_FACTORY_MAX_CONCURRENT_SESSIONS=3`（与现有 `concurrency.ts` 的 CPU/GPU 门共用配额） |
 
-// R2B
-export type ApprovalPolicy = 'never' | 'granular' | 'untrusted'          // 默认 never（yolo）
-export type SandboxMode = 'danger_full_access' | 'workspace_write' | 'read_only'  // 默认 danger_full_access
-export interface RuntimeProfile { approval_policy: ApprovalPolicy; sandbox_mode: SandboxMode }
-export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usage_limited' | 'budget_limited' | 'complete'
-export interface TurnInput { input_id: string; kind: 'user_message' | 'system_note' | 'goal_update'; text: string; consumed: boolean }
+## 9. 文档索引
 
-// R3
-export interface MetricRecord { metric_id: string; name: string; value: number; split: string; seed: number | null; config_hash: string; code_git_sha: string; produced_by_attempt_id: string; source_path: string; created_at: string }
+| 文件 | 内容 |
+|---|---|
+| `00-baseline-and-gap.md` | 现状事实（带锚点）+ 差距台账 G01–G26 + 不可动清单 |
+| `01-target-architecture.md` | 目标架构、数据模型 DDL、REST/WS 契约、终端通道、与 Codex 概念对齐 |
+| `round-01-workbench-cleanup.md` | 删除工作台执行时间线 |
+| `round-02-container-terminal.md` | 容器内交互式 bash（WS + Docker API） |
+| `round-03-agent-session-runtime.md` | AgentSession 数据模型与 loop 会话化 |
+| `round-04-per-agent-lifecycle.md` | 单 Agent 启动/暂停/停止/重启 + 单独调用 + 多轮对话 |
+| `round-05-review-mode-per-agent.md` | 审阅模式按 agent 生效 + 跨请求 checkpoint + 审批归属 |
+| `round-06-agent-console-ui.md` | Agent 控制台前端 |
+| `round-07-hardening-and-acceptance.md` | 并发/恢复/审计/metrics/验收脚本 |
+| `known-limits.md` | 本轮之后仍然存在的限制 |
+| `execution-log.md` | 实施台账（当前全部 pending） |
 
-// R6
-export type PolicyDecision = { decision: 'allow' } | { decision: 'prompt'; justification: string } | { decision: 'forbidden'; justification: string }
-// 注意：默认档位 never，此时 prompt/forbidden 一律转为 tool error 回灌模型，不产生人审（R2B §4.1）
-```
+## 10. 验收总清单（全部可判定）
 
-> 实现时以各轮文档为准；此处只保证**命名不冲突**，后续轮次可以依赖这些类型名。
-
-### 4.5 参考 Codex 源码的正确姿势
-
-- 抄**机制**，不抄**实现**：Codex 是 Rust + Tokio + Responses API；scientist 是 Node/TS + OpenAI 兼容接口。结构思想可迁移，代码不可。
-- 每轮文档里给了 `codex-rs/...` 路径，**只读必要片段**（通常前 100 行够用），不要陷入 160KB 级大文件（`client.rs`、`session/mod.rs`、`turn.rs` 这种）。
-- 明确"不采纳"清单见 [appendix-codex-patterns.md](./appendix-codex-patterns.md) §5，避免被 Codex 的巨型配置面拖下水。
-
----
-
-## 5. 全局风险与红线
-
-| 风险 | 说明 | 对策 |
-| --- | --- | --- |
-| 范围失控 | Codex 有 150+ crate，容易越抄越大 | 每轮文档有「不做什么」章节，超出一律另开轮次 |
-| 成本上升 | 工具循环把 1 次调用变成 5–15 次 | R1 就上 usage 记账，R5 上成本硬上限；R2 起每角色设 `maxTurns` |
-| 破坏可复现性 | 重构期间新旧 run 混跑 | `workflow_version` + legacy 只读路径 |
-| 破坏现有部署 | `deploy.sh` 依赖 `npm run build` | R1 把 `typecheck:server` 接进 build，失败即阻断部署 |
-| 安全回退 | R2/R2B 让模型获得更多执行能力（默认 yolo：不打断、full access） | 三个补偿：① 每次调用都必须过 `ToolPolicy.check`（yolo 只是"拒绝即回灌"，不是"不检查"）② 容器 + git 快照可回滚 ③ `policy_decisions` 全量审计；需要保守时切 `PAPER_FACTORY_RUNTIME_PROFILE=strict` |
-
-**红线**：任何一轮都不允许"让 LLM 的输出成为指标真值"（D18）和"未经策略检查直通 exec"（D36）这两件事变得更糟。注意 yolo 的语义是"检查通过就自动放行、检查不过就回灌模型"，**不是**"不检查"。
-
----
-
-## 6. 进度登记表
-
-执行者完成一轮后在此打勾，便于跨会话交接。
-
-| 轮次 | 主题 | 状态 | 完成日期 | 备注 |
-| --- | --- | --- | --- | --- |
-| R1 | LLM 客户端与结构化输出底座 | ✅ 完成 | 2026-12-11 | commit `76b5add`；复核：typecheck 0 error / test 23 pass / build exit 0；schema 覆盖旧 hint 54 字段 0 缺失 |
-| R2 | 真 Agent 工具循环 | ✅ 完成 | 2026-12-11 | A 波 `0459056` + B 波 `6f4b16f`；复核：typecheck 0 error / test **70 pass** / build exit 0；`applyLiveOutputToState` 未改；前端 diff 纯新增（95 行 0 删除） |
-| R2B | 运行形态对齐 Codex（goal + yolo + 自停 + steer） | ✅ 完成 | 2026-12-11 | commit `f1468e0`；复核：typecheck 0 error / test **114 pass** / build exit 0；`chatWithStep` 已无直连 LLM 与 3500 截断；`Omit` 已同步 `pendingInput`/`reviewWaiter`；前端 diff 纯新增（266 行 0 删除） |
-| R3 | 证据链与指标落地 | ✅ 完成 | 2026-12-11 | commit `dfaa52f`；复核：typecheck 0 / test **149 pass** / build 0；红线 grep 通过（无 LLM 数字直赋，唯一写入 `primary_metric_value: bestMetric.value`；`state.integrity` 仅来自计算式 `buildCoeReport`；引用判定为 `verified===true && evidence.ref`）；前端纯新增 162 行 0 删除 |
-| R4 | 控制面状态机与门禁 | ✅ 完成 | 2026-12-11 | commit `62ac21e`；复核：typecheck 0 / test **173 pass** / build 0；**§3.3 表 48 行 → 逐行断言 48 行**（断言 kind/nodes/status/scope，非仅计数）；legacy/v2 双重分流（env + `workflow_version`）；`pipelineEngineAdapter.test.ts` 未改（0 行变更）；事故核查：全仓 0 个 U+FFFD，24 行删除全部为预期（Omit/loops 作用域化/branchQueueInsert→deferTransitions/stepOnce） |
-| R5 | 上下文与成本预算 | ✅ 完成 | 2026-12-11 | commit `4ecb261`（59 文件 +4866/−390，删除主要是 `roles.ts` 383→68 行搬迁）；复核：typecheck 0 / test **207 pass** / build 0 / node 扫 U+FFFD 全 false；`registry: 26 个 default_system_prompt 与 git HEAD 的 roles.ts 逐字相同` **PASS**；goal 预算已接上（`goalBudgetsFromConfig` L167 → create L829 / restart L939；`usage_limited`/`budget_limited` L2544-2547） |
-| R6 | 沙箱与命令策略 | ✅ 完成 | 2026-12-11 | 核心 `a348a8a` + 收尾 `cd59186`；复核：typecheck 0 / test **263 pass** / build 0 / 0 U+FFFD；规则单一真相已验（63 条，`runtime/policy.ts` 0 条规则定义）；**我另修一处真实缺陷**：`dnsFilterEnabled` 原默认 `true` 而解析器从未启动 → 新容器会拿到没人监听的 `--dns`（DNS 全废），已改为显式 `1/on` 才启用并同步测试与 `.env.example` |
-| R7 | 可观测性与持久化 | ✅ 完成 | 2026-12-11 | commit `881a53d`（25 文件 +4910/−272）；复核：typecheck 0 / test **291 pass** / build 0 / 0 U+FFFD；**病根已修**：`DELETE FROM pipeline_events` 已消失（原 250ms 整块持久化会清空事件流），`state_json` 双写保留、读路径由 `PAPER_FACTORY_STATE_SOURCE` 灰度；不变量 `200 组随机序列 从零重放 === 增量维护（含 computeReady）` PASS，且有反向用例（抹掉 `gate_evaluated.transition` 必被检出）；`resumeReconcile` 显式断言**不出现** `pipeline_resumed/pipeline_started/attempt_started`；前端为搬移（PipelinePage +4/−259，新增 4 个 <400 行组件） |
-| R8 | 多智能体拓扑 | ✅ 完成 | 2026-12-11 | 核心 `3115f90` + 接线 `bc5b58b`；复核：typecheck 0 / test **344 pass（连跑两次）** / build 0 / 0 U+FFFD；隔离评审已接线（`reviewIsolation` 断言 prompt 不含作者 summary、无 `evidence_refs` 的意见丢弃）；评审团真扇出（中位数/并集/争议 + usage 求和）；子 Agent 装机（摘要无 transcript、usage 合并、事件带子 `scope_key`）；按 scope 分支（legacy 不受影响）；并发闸门包住 LLM/exec/subagent（默认 8/2/4 未改）；`applyLiveOutputToState` 内仅 +2 行（分支合并）。**遗留**：GPU 租约 / 项目记忆 / 三处 UI / `arbitrate` 接解释器 —— 见 [execution-log.md](./execution-log.md) §4 |
+- [ ] 工作台左栏只剩「工作区 / 共享缓存（+ 终端）」，源码中不再出现 `执行时间线`、`listTimeline(`、`renderEvent(`。
+- [ ] 打开工作台，右栏可开交互终端，`ls -la` 有颜色、`vim` 能进能退、窗口改变后 `tput cols` 跟随。
+- [ ] 同容器开 2 个终端互不影响；关闭一个不影响另一个与任务本身的 exec。
+- [ ] 关闭 `PAPER_FACTORY_TERMINAL_ENABLED` 后该 WS 路由返回 404。
+- [ ] `GET /api/v1/agent-sessions?pipeline_id=X` 能列出该 run 下每个节点的会话（stage/role/node/scope/status/budget）。
+- [ ] 对任一 session `POST /input` 传一句话后，该 session 的 transcript 出现该 user 消息，且**其他 session 的 transcript 不变**。
+- [ ] 对同一 session 连续 3 轮对话，每轮都能看到工具调用与最终答复，`usage` 单调递增。
+- [ ] `stop` 后 `status=stopped`，容器内该 session 的子进程组被清理；`start` 能续跑（transcript 完整）。
+- [ ] `restart {keep_transcript:false}` 产生新 session、旧 session 保留为历史；`{keep_transcript:true}` 保留历史但预算重置。
+- [ ] manual 模式下两个 session 同时进入审阅挂起，各自独立放行互不覆盖。
+- [ ] 进程重启后 `running` 的 session 变为 `paused`（不自动续跑），人工 `resume` 后 transcript 完整。
+- [ ] 3 个 session 并发对话 5 轮，无消息串味、无锁死、无内存泄漏（`/metrics` 会话计数回落）。
+- [ ] `npm.cmd run typecheck && npm.cmd run test && npm.cmd run build` 全绿，测试数 ≥ 344 + 本轮新增。

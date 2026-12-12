@@ -1,73 +1,44 @@
-# 已知限制与反作弊边界
+# 已知限制（本轮规划完成后仍然存在）
 
-> 本文件对应 [round-03-evidence-grounding.md](./round-03-evidence-grounding.md) §3.9 与任务 4.12。
-> 目的：**不要让任何人把"完整性审计通过"误解为"实验结果一定真实"。**
+> 写清「不做什么」比写「做什么」更重要。以下每一条都对应代码事实或明确的取舍。
 
----
+## 1. 安全边界
 
-## 1. 证据链现在能保证什么
+- **唯一门禁是 IP 白名单**（`server/security.ts:196`，默认 `enabled:false`）。没有登录态、没有 token、没有 RBAC；`GET /auth/me` 恒返回 `authenticated:true`（`server.ts:88-97`）。任何能访问端口的人都能开交互终端与操控 Agent。
+- **交互终端绕过命令策略**：模型工具走 `server/policy/execPolicy.ts`（挂在 `server/policy/index.ts:100`），而 REST `/sessions/:id/exec`（`server.ts:424-441`）与新增终端 WS 都不走。这是刻意取舍（人工通道），代价是「一旦能连上就等于 root 级容器权限」。缓解手段只有开关 + 审计 + IP 白名单。
+- 容器基线仍是 `--cap-drop=ALL --pids-limit=512 --security-opt=no-new-privileges`（`dockerRuntime.ts:64-78`），所以终端里 `sudo`/`mount`/改内核参数不可行；但**读写 `/workspace` 与访问网络是完整的**。
+- 交互终端不做输入过滤与命令黑白名单；审计只记「谁在何时开了会话、传了多少字节」，不记完整输入流（记全文会引入大量敏感数据）。需要「输入回放」必须单独设计。
 
-已完成（R3，commit `dfaa52f`）：
+## 2. 架构限制
 
-| 保证 | 机制 | 可核验方式 |
-| --- | --- | --- |
-| 状态里的指标来自真实进程输出或产物文件 | 宿主在 exec 边界解析完整日志的 `[PF_METRIC]` 行，或扫 `artifacts/**/metrics.json` | `pipeline_metrics` 表，每行带 `source_ref`（task_id / 文件路径） |
-| 模型不能用自己的数字覆盖台账 | `submit_result` 的声明与台账比对，不一致即回灌错误；连续 2 次失败步骤失败 | `claim_rejected` 事件 + `run.error_message` |
-| 严格比较不可被"两个不同协议的数字"骗过 | `protocol_hash`（split/seed/eval_script_sha/dataset_id/metric_def）不一致直接判 `Invalid` | `compareMetrics()` 返回值 |
-| 论文正文数字要对上台账 | `buildCoeReport` 计算式：`extractNumbers(draft)` 逐条对齐，未对齐进 `issues` | `state.coe_audit.unmatched_numbers` |
-| 引用默认不通过 | `verified === true && evidence.ref` 才算核验 | `state.coe_audit.citation_checks` |
-| 指标可复现 | `artifacts/<step_id>/repro.json`（command / code_git_sha / config_hash / seed / image / gpu） | 直接拿该文件重跑 |
+- **单进程**：会话注册表是内存 + SQLite（`store.ts` 同款）。不支持多实例共享，无法水平扩展；`node --test` 也是单进程跑（`--test-concurrency=1`）。
+- **一个 project 一个容器**（`store.ts:1165`、`dockerRuntime.ts:325`）。per-agent 的沙箱隔离只到「工作区分支」（`server/agent/branches/isolation.ts`），不是 per-agent 容器。若将来需要真隔离，要改容器模型，不在本轮。
+- **子 agent 仍是一次性 spawn**（`server/agent/subagents/runtime.ts:103`）：有独立上下文与预算（≤ 父剩余 50%、depth ≤ 2），但不能跨 turn 继续对话。本轮把**主 Agent** 会话化，子 agent 留待后续。
+- `pipelineEngine.ts` 不重写（5000+ 行）。改造是接缝式的：`executeNode` 委托、`pendingInput` 分桶、`reviewWaiter` 分桶。历史遗留的 legacy 路径（`runOneStep:3811`）与 v2 路径（`runStepV2:4214`）都要改，两处必须保持一致，容易漂移。
+- `PAPER_FACTORY_STATE_SOURCE`（`store.ts:264-267`）只影响启动加载，不影响运行期；session 状态与人无关，本轮不做事件溯源回放。
 
-## 2. 仍然防不住什么（必须承认）
+## 3. 终端限制
 
-### 2.1 硬编码指标
+- 依赖宿主机的 `/var/run/docker.sock`。若 docker 走远程 `DOCKER_HOST`，交互终端降级为「无 TUI 的行模式」（`docker exec -i`），`vim`/`top` 不可用。
+- 无 TUI 时 `Ctrl-C`、`resize`、颜色协商都不可靠；UI 必须显式标注「降级模式」。
+- PTY 流**不可回放**：断线重连会丢失断线期间的输出（对比 `TerminalLogViewer` 的 offset 续传是文件日志语义）。需要「可回看」请用任务日志终端，不是交互终端。
+- 交互终端与模型工具共享同一容器的 `--pids-limit 512` 配额；开 5 个终端 + 重负载训练会互相挤压。
 
-Agent 完全可以在自己写的训练脚本里打印：
+## 4. 前端限制
 
-```python
-print('[PF_METRIC] {"name":"val_score","value":0.99,"split":"test"}')
-```
+- **没有前端测试框架**（`frontend/package.json` 无测试脚本）。前端正确性靠 `typecheck` + `vite build` + `server/__tests__/*Invariants.test.ts` 的源码级断言 + 手工验收清单。源码断言是脆弱的（改个变量名就可能误报），但它能拦住「删掉的东西又长回来」这类回归。
+- 无路由库（`App.tsx:41` 的状态机）。控制台不做深链，刷新即回默认视图；多标签页无法定位到同一会话。
+- 流式渲染为性能绕过了 React（直接写 DOM），因此「历史消息」与「流式片段」的边界需要小心处理，否则会出现重复或丢失（验收清单里有对应项）。
 
-宿主会忠实地把它记成"真实指标"。**这一条无法靠技术根治**，因为"什么算真实评测"取决于实验代码本身，而实验代码是 Agent 写的。
+## 5. 运维限制
 
-现有的**成本抬高**手段（不是免疫）：
+- 重启后 `running` 会话一律降级为 `paused`，**不自动续跑**（与现有 `store.ts:874` 策略一致）。想自动恢复需要额外设计「重启风暴保护」，本轮不做。
+- transcript 有上限（默认 2000 条 / 8 MB），超出裁剪最旧 tool 消息；裁剪后模型看到的是摘要，不是原文。
+- 会话并发默认 3。想更多需要调 `PAPER_FACTORY_MAX_CONCURRENT_SESSIONS`，但模型配额与 GPU 是真正的瓶颈。
+- 没有「会话归档/导出」能力；要留档只能翻 SQLite。
 
-1. `protocol_hash` 含 `eval_script_sha`：换评测脚本就必须重跑 baseline，不能悄悄换口径。
-2. `spec_auditor` 的检查清单要求审查评测协议（是否用 test split、是否 `torch.no_grad()`、是否在 test 上调参）。
-3. CoE 会比对"训练/评测代码是否被审计器实际读过"；没读过则所有 method-code 对齐强制 `aligned=false`。
-4. R8 的隔离评审器只看台账 + code diff，不看作者叙述。
-5. 长期方案：平台提供**只读评测入口** `/opt/pf/eval_entry.py`（`:ro` 挂载），所有 metric 必须经它打印，其 sha 进 `protocol_hash`。这是产品级功能，尚未实现（见 round-03 §3.8 v2）。
+## 6. 兼容性遗留（刻意保留，一个版本周期后评估）
 
-### 2.2 方法-代码一致性只到"读过没读过"
-
-当前判定是：审计器的 `tool_calls` 里是否有读取代码文件的行为；没有 → 所有 alignment 强制 `aligned=false`。
-**没有做符号级比对**（例如"论文公式 (3) 的 $\lambda$ 是否等于 `config.wd`"）。因此 `aligned: true` 只表示"审计器读过代码并声称一致"，不等于数学上逐项核对过。
-
-### 2.3 引用核验依赖可用来源
-
-- 现在只支持 `kind: 'db'`（本地库文件）与留空。
-- 联网核验（DOI / arXiv / Semantic Scholar）依赖 R6 的网络白名单与外部 API 可用性，尚未接通。
-- 因此"引用通过"的强含义是"作者提供了可核验的引用标识"，而非"我们独立确认了该文献存在且内容相符"。
-
-### 2.4 数字提取有误报/漏报
-
-`extractNumbers` 用正则 + 白名单（年份/表号/章节号/参数量）。已知边界：
-
-- 区间写法（`0.81–0.83`）会被拆成两个数字，可能只对齐一半。
-- 公式里的符号常量（`1e-4`）不在台账范围，会被记为 unmatched。
-- 中文数字、"约 0.8"这类模糊表述不做归一化。
-
-因此 `integrity_passed=false` **可能**是误报（需人工看 `unmatched_numbers` 的上下文），但 `integrity_passed=true` 不会因此变松（fail-closed）。
-
-## 3. 建议的运维姿态
-
-1. **把 `integrity_passed` 当"必要条件"，不当"充分条件"。** 交付论文前仍应人工抽查 2–3 个关键数字的 `repro.json`。
-2. **看 `llm_verdict_ignored` 事件的频率**：如果模型判断与计算判断经常不一致，说明该角色的 prompt 或模型不适合做这件事。
-3. **看 `policy_unmatched` 与 `claim_rejected` 的分布**：前者告诉你命令策略覆盖不足，后者告诉你模型在编数字。
-4. **复现抽检**：任选一个 `repro.json`，用它的 `command` + `code_git_sha` + `config_hash` 手跑一次，指标应在噪声范围内一致。
-
-## 4. 与其他轮次的关系
-
-- **R6** 提供网络白名单后，可把 `evidence.kind='doi'` 接通（§2.3）。
-- **R8** 的隔离评审是"降低偏差"，不是"证明真实"；它和本文件说的是两件事。
-- 如果未来做"固定只读评测入口"（§2.1 第 5 条），届时可以更新本文件，把 §2.1 的结论从"防不住"降级为"成本很高"，**但永远不要写成"已经防住"**。
+- `POST /pipelines/:runId/input`、`POST /pipelines/:runId/steps/:stepId/chat`、`PATCH /pipelines/:runId/mode` 三个 run 级入口保留，内部路由到 session。语义上是「对当前 active session 操作」，多会话并行时可能产生歧义。
+- `pipeline_steps.conversation_json` 继续写（`AgentChatTab` 兼容），与 `agent_messages` 双写，存在不一致风险。
+- `AgentChatTab` 与 `GoalCard` 的 steer 输入框保留，与控制台形成三处对话入口。
