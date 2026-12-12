@@ -28,7 +28,7 @@ import {
   isStructuredOutputError,
 } from './llm'
 import { AGENT_ROLES, ALL_STAGES, ROLE_MAP, STAGE_LABELS } from './roles'
-import { runAgentStep } from './agent/agentLoop'
+import { enableReviewCheckpoint, isAwaitingReview, runAgentStep } from './agent/agentLoop'
 import { AgentSessionRegistry } from './agent/session/registry'
 import { AgentSessionRuntime } from './agent/session/runtime'
 import type { AgentSessionRecord } from './agent/session/types'
@@ -37,11 +37,13 @@ import { allowAllPolicy } from './agent/policy'
 import {
   createRuntimeToolPolicy,
   describeRuntimeProfile,
+  describeSessionProfile,
   isLegacyRuntime,
   resolveRuntimeProfile,
-  runtimeProfileForRole,
+  resolveSessionRuntimeProfile,
   type PolicyAuditEvent,
   type RuntimeProfile,
+  type SessionRuntimeResolution,
 } from './agent/runtime/policy'
 import { createToolPolicy, type PolicyAuditSink } from './policy'
 import type { ApprovalStore } from './policy/approvals'
@@ -359,12 +361,32 @@ export interface PipelineEngineHooks {
    * 两者都没有时保持「节点直接调 `runAgentStep`」的旧路径，行为逐字节等价）。
    */
   getAgentSessions?: () => AgentSessionRuntime | null
+  /**
+   * R5（§1）· 会话闸门放行（`store` 注入 → `AgentSessionManager.releaseSession`）。
+   *
+   * 有了它，`advance` 才能「只放行当前 active session」而不是整条 run：
+   * 会话状态从 `awaiting_input` 回到 `idle`，而 run 级状态由调用方继续推进。
+   */
+  releaseSession?: (sessionId: string, options?: { reason?: string }) => boolean | void
+  /** R5（§3）· 审批事件写进会话事件流（`approval_requested|approval_decided`） */
+  notifySessionApproval?: (
+    sessionId: string,
+    type: 'approval_requested' | 'approval_decided',
+    payload: Record<string, unknown>,
+  ) => void
 }
 
-/** R2B：手动模式审阅闸门的运行时句柄（不参与序列化） */
+/**
+ * R2B / R5 · 手动模式审阅闸门的运行时句柄（不参与序列化）。
+ * R5 起**每个会话一个**（`PipelineRecord.reviewWaiters`），`session_id` 仅用于审计 / 调试。
+ */
 export interface ReviewWaiterHandle {
   resolve: (decision: 'continue' | 'finish') => void
+  session_id?: string | null
 }
+
+/** 没有 active session 时句柄表的兜底 key（等价于 R2B 的 run 级单句柄） */
+export const RUN_REVIEW_KEY = '__run__'
 
 export interface PipelineRecord {
   id: string
@@ -404,8 +426,14 @@ export interface PipelineRecord {
   activeSessionId: string | null
   /** R2B：steer 队列（= `pendingInputBySession` 的兼容只读视图，由 `attachPendingInputView` 挂 getter） */
   pendingInput: TurnInput[]
-  /** R2B：手动模式审阅闸门运行时句柄（不参与序列化） */
-  reviewWaiter: ReviewWaiterHandle | null
+  /**
+   * R5（§1）· 手动模式审阅闸门：**每个会话一个句柄**（key = `agent_sessions.id`），不参与序列化。
+   *
+   * 为什么还要它：跨 turn 的闸门已经改成 checkpoint（`awaiting_input` + `agent_messages`），
+   * 但「同一次调用内的就地等待」（`PAPER_FACTORY_PER_SESSION_GATE=0` 的回滚路径、以及一次工具批里
+   * 多点审批）仍然需要挂起句柄。按会话分桶后两个 agent 同时挂审阅不会互相覆盖。
+   */
+  reviewWaiters: Map<string, ReviewWaiterHandle>
   generation: number
   isExecuting: boolean
   timer: ReturnType<typeof setTimeout> | null
@@ -429,7 +457,8 @@ export type SerializedPipelineRecord = Omit<
   | 'pendingInputBySession'
   | 'fallbackPendingInput'
   | 'activeSessionId'
-  | 'reviewWaiter'
+  /** R5：per-session 句柄表（不参与序列化） */
+  | 'reviewWaiters'
   | 'attempts'
 > & { generation?: number }
 
@@ -774,6 +803,58 @@ export class PipelineEngine {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // R5（§1 / §4）· 会话级闸门与档位（解析顺序：session → role → run，只允许收紧）
+  // ---------------------------------------------------------------------------
+
+  /** 回滚开关：`PAPER_FACTORY_PER_SESSION_GATE=0` → 退回 run 级单句柄 + 函数内挂起（R2B 行为） */
+  private perSessionGateEnabled(): boolean {
+    const raw = (process.env.PAPER_FACTORY_PER_SESSION_GATE ?? '').trim().toLowerCase()
+    return raw !== '0' && raw !== 'false' && raw !== 'off'
+  }
+
+  /** 该节点当前的会话（读 `execution_mode` / `runtime_profile` 覆盖用；没有则 null） */
+  private sessionOverrideFor(run: PipelineRecord, roleId: string): AgentSessionRecord | null {
+    const sessions = this.agentSessions()
+    if (!sessions) return null
+    try {
+      return sessions.registry.findAttached({
+        pipelineId: run.id,
+        nodeId: roleId,
+        scopeKey: run.state.current_scope_key ?? RUN_SCOPE_KEY,
+      })
+    } catch (err) {
+      this.warnSession('读取节点会话覆盖失败（按继承处理）', err)
+      return null
+    }
+  }
+
+  /** R5（§4）：该节点会话的**生效档位**（`session.runtime_profile` → 角色收紧 → run 级） */
+  private profileForNode(run: PipelineRecord, roleId: string): SessionRuntimeResolution {
+    const session = this.sessionOverrideFor(run, roleId)
+    return resolveSessionRuntimeProfile(this.runtime, roleId, session?.runtime_profile ?? null)
+  }
+
+  /** R5（§1）：该节点会话的**生效执行模式**（`session.execution_mode` → run 级） */
+  private executionModeForNode(
+    run: PipelineRecord,
+    session: AgentSessionRecord | null,
+  ): { mode: 'auto' | 'manual'; source: 'session' | 'run' } {
+    const own = session?.execution_mode
+    if (own === 'manual' || own === 'auto') return { mode: own, source: 'session' }
+    return { mode: run.execution_mode === 'manual' ? 'manual' : 'auto', source: 'run' }
+  }
+
+  /**
+   * R5（§2）：跨 turn checkpoint 是否启用。
+   *
+   * 三个条件缺一不可：开关没关 + 会话运行时已接线 + `manual` 模式（由调用方再判）。
+   * 会话运行时缺席时没有 `awaiting_input` 可落，只能退回 R2B 的「函数内挂起」。
+   */
+  private reviewCheckpointEnabled(): boolean {
+    return this.perSessionGateEnabled() && this.agentSessions() !== null
+  }
+
   constructor(hooks: PipelineEngineHooks, runtime?: RuntimeProfile) {
     this.hooks = hooks
     this.runtime = runtime ?? resolveRuntimeProfile(process.env)
@@ -803,6 +884,13 @@ export class PipelineEngine {
   }
 
   /** 把档位审计落成事件（只记未命中/拒绝，避免刷屏） */
+
+  /** R5（§1）：该节点是否要人工放行（`session.execution_mode` → run 级；legacy 档永远 false） */
+  private manualGateFor(run: PipelineRecord, nodeId: string | null): boolean {
+    if (this.legacy) return false
+    const session = nodeId ? this.sessionOverrideFor(run, nodeId) : null
+    return this.executionModeForNode(run, session).mode === 'manual'
+  }
   private flushPolicyAudits(run: PipelineRecord, stage: number, roleId: string): void {
     if (this.policyAudits.length === 0) return
     const audits = this.policyAudits
@@ -878,7 +966,7 @@ export class PipelineEngine {
         fallbackPendingInput: [],
         activeSessionId: null,
         pendingInput: [],
-        reviewWaiter: null,
+        reviewWaiters: new Map<string, ReviewWaiterHandle>(),
         isExecuting: false,
         timer: null,
         abort: null,
@@ -913,7 +1001,7 @@ export class PipelineEngine {
       pendingInputBySession: _pbs,
       fallbackPendingInput: _fp,
       activeSessionId: _as,
-      reviewWaiter: _w,
+      reviewWaiters: _rw,
       attempts: _at,
       ...rest
     } = r
@@ -935,7 +1023,7 @@ export class PipelineEngine {
         pendingInputBySession: _pbs,
         fallbackPendingInput: _fp,
         activeSessionId: _as,
-        reviewWaiter: _w,
+        reviewWaiters: _rw,
         attempts: _at,
         ...rest
       } = r
@@ -1062,7 +1150,7 @@ export class PipelineEngine {
       fallbackPendingInput: [],
       activeSessionId: null,
       pendingInput: [],
-      reviewWaiter: null,
+      reviewWaiters: new Map<string, ReviewWaiterHandle>(),
       isExecuting: false,
       timer: null,
       abort: null,
@@ -1193,7 +1281,8 @@ export class PipelineEngine {
     // R2B：重启即换一个新 goal（旧的 tool 历史/steer 队列一并清空）
     // R3（§8）：清空全部 session 队列 + run 级兜底队列（getter 视图随之回到兜底）
     clearPendingInputs(run)
-    run.reviewWaiter = null
+    // R5（§1）：per-session 句柄表一并清空（挂起的等待者由 abort/pause 收口，这里只清引用）
+    run.reviewWaiters.clear()
     try {
       run.state.goal = createGoalFromRun({
         pipeline_id: run.id,
@@ -1652,20 +1741,27 @@ export class PipelineEngine {
   }
 
   /**
-   * 手动模式：在节点边界等用户（advance / user_message / cancel）：
-   * - resolve('continue') → 同一 attempt 继续采样（tool 历史与 plan 不丢）
-   * - resolve('finish')   → 提交本 attempt，进入下一节点
+   * R5（§1）· 手动模式审阅闸门：**按会话取句柄**（`reviewWaiters: Map<sessionId, handle>`）。
+   *
+   * - `resolve('continue')` → 同一 attempt 继续采样（tool 历史与 plan 不丢）
+   * - `resolve('finish')`   → 提交本 attempt，进入下一节点
+   *
+   * 默认（`PAPER_FACTORY_PER_SESSION_GATE!=0` + 会话运行时已接线）**不走这里**：turn 结束即落
+   * checkpoint（`awaiting_input`），跨 turn 的放行由 `resumeSessionReview` / `input` 驱动。
+   * 保留它是为了两条真需求：① 回滚开关；② 同一次调用内的多点审批就地等待。
    */
-  private waitForReview(run: PipelineRecord): Promise<'continue' | 'finish'> {
+  private waitForReview(run: PipelineRecord, sessionId?: string | null): Promise<'continue' | 'finish'> {
+    const key = sessionId ?? run.activeSessionId ?? RUN_REVIEW_KEY
     return new Promise<'continue' | 'finish'>((resolve) => {
       let settled = false
       const done = (decision: 'continue' | 'finish'): void => {
         if (settled) return
         settled = true
-        run.reviewWaiter = null
+        if (run.reviewWaiters.get(key) === handle) run.reviewWaiters.delete(key)
         resolve(decision)
       }
-      run.reviewWaiter = { resolve: done }
+      const handle: ReviewWaiterHandle = { resolve: done, session_id: sessionId ?? null }
+      run.reviewWaiters.set(key, handle)
       const signal = run.abort?.signal
       if (signal) {
         if (signal.aborted) {
@@ -1675,6 +1771,130 @@ export class PipelineEngine {
         signal.addEventListener('abort', () => done('finish'), { once: true })
       }
     })
+  }
+
+  /** run 级兼容视图：当前 active session 的句柄（老的「单句柄」调用点等价于这个） */
+  private reviewWaiterFor(run: PipelineRecord, sessionId?: string | null): ReviewWaiterHandle | null {
+    const key = sessionId ?? run.activeSessionId ?? RUN_REVIEW_KEY
+    const direct = run.reviewWaiters.get(key)
+    if (direct) return direct
+    // 会话归属解析不到时（turn 之间的空档）退化为「表里只有一个等待者」的那一个
+    return run.reviewWaiters.size === 1 ? ([...run.reviewWaiters.values()][0] ?? null) : null
+  }
+
+  /** 放行**某一个**会话的闸门（不动其它会话；返回是否真的命中了等待者） */
+  private resolveReviewWaiter(
+    run: PipelineRecord,
+    decision: 'continue' | 'finish',
+    sessionId?: string | null,
+  ): boolean {
+    const waiter = this.reviewWaiterFor(run, sessionId)
+    if (!waiter) return false
+    waiter.resolve(decision)
+    return true
+  }
+
+  /** 放行**全部**等待者（`pause` / `cancel` 收口用；不会因为漏掉某个会话而永久挂住 Promise） */
+  private resolveAllReviewWaiters(run: PipelineRecord, decision: 'continue' | 'finish'): number {
+    const waiters = [...run.reviewWaiters.values()]
+    run.reviewWaiters.clear()
+    for (const waiter of waiters) waiter.resolve(decision)
+    return waiters.length
+  }
+
+  // ---------------------------------------------------------------------------
+  // R5（§1 / §5）· checkpoint 放行与 advance 的会话路由
+  // ---------------------------------------------------------------------------
+
+  /**
+   * R5（§5）· `advance` / `resume` 要放行的是**哪个**会话：
+   * `awaiting_input` 的节点会话 → `run.activeSessionId` → 最近可投递会话。
+   */
+  private awaitingSessionIdFor(run: PipelineRecord): string | null {
+    const sessions = this.agentSessions()
+    if (!sessions) return run.activeSessionId ?? null
+    const nodeId = run.current_role ?? null
+    const scopeKey = run.state.current_scope_key ?? RUN_SCOPE_KEY
+    try {
+      const record = sessions.registry.findAttached({ pipelineId: run.id, nodeId, scopeKey })
+      if (record) return record.id
+    } catch (err) {
+      this.warnSession('解析待放行会话失败（回退 activeSessionId）', err)
+    }
+    return run.activeSessionId ?? this.activeSessionIdFor(run)
+  }
+
+  /**
+   * R5（§1）· 放行**一个**会话的 checkpoint（`awaiting_input` → `idle`）。
+   *
+   * 只处理 checkpoint；in-turn 等待者由调用方用 `resolveReviewWaiter` 收口 —— 两者分开，
+   * 才不会出现「一次 advance 顺手放行了别的 agent」。
+   */
+  private releaseSessionCheckpoint(
+    run: PipelineRecord,
+    sessionId: string | null,
+    reason: string,
+  ): boolean {
+    if (!sessionId) return false
+    const sessions = this.agentSessions()
+    let record: AgentSessionRecord | null = null
+    try {
+      record = sessions?.registry.load(sessionId) ?? null
+    } catch (err) {
+      this.warnSession('读取待放行会话失败', err)
+      return false
+    }
+    if (!record || record.status !== 'awaiting_input') return false
+    let released = false
+    try {
+      released = this.hooks.releaseSession?.(sessionId, { reason }) !== false
+    } catch (err) {
+      this.warnSession('会话放行失败（回退直接改状态）', err)
+      released = false
+    }
+    if (!released) {
+      try {
+        released = Boolean(sessions?.registry.setStatus(sessionId, 'idle'))
+      } catch (err) {
+        this.warnSession('会话放行兜底失败', err)
+        return false
+      }
+    }
+    if (released) {
+      this.pushEvent(run, 'session_released', { session_id: sessionId, reason })
+      this.pushLog(
+        run,
+        run.current_stage,
+        run.current_role,
+        'info',
+        `[会话闸门] 放行会话 ${sessionId}（${reason}）`,
+      )
+    }
+    return released
+  }
+
+  /**
+   * R5（§2 / §4）· 宿主侧「放行会话的审阅 checkpoint」（`AgentSessionManager.releaseSession`
+   * 经 `routeAttachedResume` 调进来）。
+   *
+   * 只做 run 级推进，**不改会话状态**（那是 manager 的职责，避免两边互相覆盖）。
+   * `reason === 'advance'` 直接返回 true：`control('advance')` 自己会推进 run，不能重复应用 `deferred_goto`。
+   */
+  resumeSessionReview(sessionId: string, options: { reason?: string } = {}): boolean {
+    const run = this.findRunBySessionId(sessionId)
+    if (!run) return false
+    if (options.reason === 'advance') return true
+    if (TERMINAL_STATUSES.has(run.status)) return false
+    try {
+      this.control(run.id, 'advance')
+      return true
+    } catch (err) {
+      // 409（当前状态无需放行）不算失败：会话状态该由 manager 收口
+      const status = (err as { status?: number })?.status
+      if (status === 409) return true
+      this.warnSession('放行会话时推进 run 失败（会话状态仍会置 idle）', err)
+      return false
+    }
   }
 
   pushLog(
@@ -2441,6 +2661,8 @@ export class PipelineEngine {
     plan?: PlanItem[]
     /** R2B：手动模式下本 attempt 已经过审阅闸门（runOneStep 不再重复置 awaiting_review） */
     reviewHandled?: boolean
+    /** R5（§2）：本步停在 checkpoint（`awaiting_input`），等人工放行（与 in-turn 等待区分） */
+    reviewPending?: boolean
     /** R2B：同一 attempt 被重开的次数 */
     reviewReopens?: number
     /** R2B：宿主接受（或触顶等价）的阻塞声明 */
@@ -2495,7 +2717,7 @@ export class PipelineEngine {
         ' · group=' +
         binding.group +
         ' · 档位 ' +
-        describeRuntimeProfile(runtimeProfileForRole(this.runtime, roleId)),
+        describeSessionProfile(this.profileForNode(run, roleId)),
     )
 
     let tokenBuf = ''
@@ -2752,7 +2974,29 @@ export class PipelineEngine {
     }
 
     // ---- R2B：档位（角色级只允许收紧）/ goal 注入 / steer 队列 / 手动审阅闸门
-    const roleProfile = runtimeProfileForRole(this.runtime, roleId)
+    // R5（§4）：档位按会话解析 —— `agent_sessions.runtime_profile` → 角色收紧 → run 级（只允许收紧）
+    const nodeSession = this.sessionOverrideFor(run, roleId)
+    const profileResolution = this.profileForNode(run, roleId)
+    const roleProfile = profileResolution.profile
+    if (profileResolution.warning) {
+      this.pushLog(
+        run,
+        stage,
+        roleId,
+        'warn',
+        `[档位] 会话覆盖想放宽档位，已拒绝（生效：${describeSessionProfile(profileResolution)}）`,
+      )
+      this.pushEvent(run, 'session_profile_loosen_rejected', {
+        stage,
+        role_id: roleId,
+        session_id: nodeSession?.id ?? null,
+        requested: profileResolution.requested,
+        loosened: profileResolution.loosened,
+        effective: { ...roleProfile },
+      })
+    }
+    /** 本步的审批归属会话（策略层事件同时进 run 事件流与会话事件流） */
+    const approvalSessionId = nodeSession?.id ?? run.activeSessionId ?? null
     const stepPolicy: ToolPolicy = this.legacy
       ? this.toolPolicy
       : createToolPolicy({
@@ -2772,6 +3016,17 @@ export class PipelineEngine {
               payload: request.payload,
               expires_at: request.expires_at,
             })
+            // R5（§3）：审批事件同时写进会话事件总线（控制台可见）
+            if (approvalSessionId) {
+              this.hooks.notifySessionApproval?.(approvalSessionId, 'approval_requested', {
+                approval_id: request.approval_id,
+                kind: request.kind,
+                justification: request.justification,
+                payload: request.payload,
+                expires_at: request.expires_at,
+                node_id: roleId,
+              })
+            }
           },
           onApprovalResolved: (request, decision, decidedBy) => {
             this.pushEvent(run, 'approval_resolved', {
@@ -2779,6 +3034,14 @@ export class PipelineEngine {
               decision,
               decided_by: decidedBy,
             })
+            if (approvalSessionId) {
+              this.hooks.notifySessionApproval?.(approvalSessionId, 'approval_decided', {
+                approval_id: request.approval_id,
+                decision,
+                decided_by: decidedBy,
+                node_id: roleId,
+              })
+            }
           },
         })
     const goalContext = this.renderGoalForAttempt(run)
@@ -2788,51 +3051,62 @@ export class PipelineEngine {
     // - 或剩余验收条件里点名了当前角色（node_succeeded: <roleId>）
     // 否则中间节点会因为 pipeline 级 goal 未满足而空转 continuation（子目标 scope 化在 R4/R8）。
     const goalGateArmed = this.shouldArmGoalGate(run, roleId)
-    const manualReview = run.execution_mode === 'manual' && !this.legacy
+    // R5（§1）：manual 闸门按**会话**判定（`session.execution_mode` → run 的）
+    const executionMode = this.executionModeForNode(run, nodeSession)
+    const manualReview = executionMode.mode === 'manual' && !this.legacy
+    /**
+     * R5（§2）：跨 turn checkpoint —— manual 且会话运行时在运行时，自停**不就地挂起**，
+     * 而是返回 `finish_reason='awaiting_review'` / `nextState='awaiting_input'`，
+     * 由会话落 `awaiting_input` + transcript。`reviewGate` 只保留给「同一次调用内的多点审批」。
+     */
+    const reviewCheckpoint = manualReview && this.reviewCheckpointEnabled()
     let reviewWaitMs = 0
     let reviewHandled = false
-    const reviewGate: AgentReviewGate | undefined = manualReview
-      ? async (snapshot) => {
-          reviewHandled = true
-          const openedAt = Date.now()
-          run.status = 'awaiting_review'
-          run.state.status = 'awaiting_review'
-          this.pushEvent(run, 'awaiting_review', {
-            stage,
-            role_id: roleId,
-            turns: snapshot.turns,
-            tool_calls: snapshot.tool_calls.length,
-            attempt_pending: true,
-          })
-          this.pushLog(
-            run,
-            stage,
-            roleId,
-            'info',
-            '[手动模式] 节点自停：可继续追问（同一 attempt 内继续执行，保留 tool 历史与 plan），点「放行」才提交本节点',
-          )
-          this.hooks.onDirty?.(run.id)
-          const decision = await this.waitForReview(run)
-          reviewWaitMs += Date.now() - openedAt
-          run.status = 'running'
-          run.state.status = 'running'
-          if (decision === 'continue') {
-            run.awaiting_step_id = null
-            this.pushEvent(run, 'attempt_reopened', {
+    const reviewGate: AgentReviewGate | undefined =
+      manualReview && !reviewCheckpoint
+        ? async (snapshot) => {
+            reviewHandled = true
+            const openedAt = Date.now()
+            run.status = 'awaiting_review'
+            run.state.status = 'awaiting_review'
+            this.pushEvent(run, 'awaiting_review', {
               stage,
               role_id: roleId,
-              queued_inputs: run.pendingInput.length,
+              session_id: approvalSessionId,
               turns: snapshot.turns,
               tool_calls: snapshot.tool_calls.length,
+              attempt_pending: true,
             })
-            this.pushLog(run, stage, roleId, 'info', '[手动模式] 收到用户输入，重开同一 attempt 继续执行')
-          } else {
-            this.pushLog(run, stage, roleId, 'info', '[手动模式] 用户放行，提交本节点产出')
+            this.pushLog(
+              run,
+              stage,
+              roleId,
+              'info',
+              '[手动模式] 节点自停：可继续追问（同一 attempt 内继续执行，保留 tool 历史与 plan），点「放行」才提交本节点',
+            )
+            this.hooks.onDirty?.(run.id)
+            const decision = await this.waitForReview(run, approvalSessionId)
+            reviewWaitMs += Date.now() - openedAt
+            run.status = 'running'
+            run.state.status = 'running'
+            if (decision === 'continue') {
+              run.awaiting_step_id = null
+              this.pushEvent(run, 'attempt_reopened', {
+                stage,
+                role_id: roleId,
+                session_id: approvalSessionId,
+                queued_inputs: run.pendingInput.length,
+                turns: snapshot.turns,
+                tool_calls: snapshot.tool_calls.length,
+              })
+              this.pushLog(run, stage, roleId, 'info', '[手动模式] 收到用户输入，重开同一 attempt 继续执行')
+            } else {
+              this.pushLog(run, stage, roleId, 'info', '[手动模式] 用户放行，提交本节点产出')
+            }
+            this.hooks.onDirty?.(run.id)
+            return decision
           }
-          this.hooks.onDirty?.(run.id)
-          return decision
-        }
-      : undefined
+        : undefined
     // R8b（§3.3）：派生运行时 —— 只有 `can_spawn` 非空的角色才真正装上（其余角色连工具都看不到）
     const childUsages: LlmUsage[] = []
     const subagents = this.buildSubagentRuntime({
@@ -2940,6 +3214,9 @@ export class PipelineEngine {
       onFinish: (payload) => cleanup(payload),
     }
 
+    // R5（§2）：manual + 会话运行时在 → 自停落 checkpoint（跨 turn），不在函数内挂起
+    if (reviewCheckpoint) enableReviewCheckpoint(agentInput)
+
     let agentResult: AgentStepResult
     let blockedRequest: { reason: string; needs: string } | null = null
     try {
@@ -2983,6 +3260,28 @@ export class PipelineEngine {
     }
 
     if (agentResult.blocked_request) blockedRequest = agentResult.blocked_request
+
+    // R5（§2）：本步停在「等人工放行」的 checkpoint —— 产出照常落库，run 状态由调用方置 awaiting_review
+    if (isAwaitingReview(agentResult)) {
+      this.pushEvent(run, 'awaiting_review', {
+        stage,
+        role_id: roleId,
+        session_id: approvalSessionId,
+        scope_key: stepScopeKey,
+        attempt_pending: true,
+        turns: agentResult.turns,
+        tool_calls: agentResult.toolCalls.length,
+        checkpoint: true,
+      })
+      this.pushLog(
+        run,
+        stage,
+        roleId,
+        'info',
+        '[手动模式] 节点自停：已落 checkpoint（会话 awaiting_input，transcript 完整保留），' +
+          '点「放行」推进下一节点，或用 `/agent-sessions/:id/input` 附言继续',
+      )
+    }
 
     /** R5（§3.8）：本轮命中成本 / token / 墙钟预算 → 优雅结束本步（不抛异常） */
     let budgetStop: BudgetStop | null = null
@@ -3174,6 +3473,9 @@ export class PipelineEngine {
       turns: agentResult.turns,
       plan: agentResult.plan ?? [],
       reviewHandled,
+      // R5（§2）：本步停在 checkpoint（会话 `awaiting_input`）—— 与 R2B 的「就地等待」区分开：
+      // 前者不结算 goal（等人工放行），后者由 `reviewGate` 的返回值决定。
+      reviewPending: isAwaitingReview(agentResult),
       reviewReopens: agentResult.review_reopens ?? 0,
       stepId,
       cost,
@@ -3488,7 +3790,7 @@ export class PipelineEngine {
           budget: verdict.budget?.allocated ?? input.parentBudget,
           depth: 2,
           // R2B §8.3：子 Agent 继承父 run 的档位（不允许提档）
-          runtime_profile_name: describeRuntimeProfile(runtimeProfileForRole(this.runtime, input.roleId)),
+          runtime_profile_name: describeSessionProfile(this.profileForNode(input.run, input.roleId)),
         }
         return { ok: true, errors: [], plan }
       },
@@ -3587,8 +3889,8 @@ export class PipelineEngine {
     const childPolicy: ToolPolicy = this.legacy
       ? allowAllPolicy
       : createToolPolicy({
-          // 继承父档位（R2B §8.3：子 Agent 只能同档或更严）
-          runtime: runtimeProfileForRole(this.runtime, input.parentRoleId),
+          // 继承父档位（R2B §8.3：子 Agent 只能同档或更严；R5 起走 per-session 解析的同一套收紧规则）
+          runtime: resolveSessionRuntimeProfile(this.runtime, input.parentRoleId).profile,
           role_id: childRoleId,
           run_id: run.id,
           pipeline_id: run.id,
@@ -4240,7 +4542,7 @@ export class PipelineEngine {
         return false
       }
 
-      if (run.execution_mode === 'manual' && !stepRes.reviewHandled) {
+      if (this.manualGateFor(run, roleId) && !stepRes.reviewHandled) {
         run.status = 'awaiting_review'
         run.state.status = 'awaiting_review'
         run.awaiting_step_id = stepId
@@ -4737,7 +5039,7 @@ export class PipelineEngine {
         // goal 结算（acceptance 只由宿主证据判定；模型自述不作数）
         if (stepRes.blockedRequest) {
           this.setGoalStatus(run, 'blocked', stepRes.blockedRequest.reason)
-        } else if (!stepRes.reviewHandled) {
+        } else if (!stepRes.reviewHandled && !stepRes.reviewPending) {
           this.settleGoalForRun(run)
         }
         if (stepRes.plan && stepRes.plan.length > 0) run.state.plan = stepRes.plan
@@ -4829,7 +5131,8 @@ export class PipelineEngine {
           this.hooks.onAttemptCommitted?.(run, attemptSlot.current)
         }
         // 手动模式：审阅中不结束 attempt（§3.12 与 attempt 的关系）
-        if (run.execution_mode === 'manual') {
+        // R5（§1）：判定改成**按会话**（`session.execution_mode` → run 级），否则 per-agent manual 不生效
+        if (this.manualGateFor(run, ready.node_id)) {
           run.status = 'awaiting_review'
           run.state.status = 'awaiting_review'
           run.awaiting_step_id = run.steps[run.steps.length - 1]?.step_id ?? null
@@ -4862,7 +5165,7 @@ export class PipelineEngine {
         })
         return { key: stop.key, limit: stop.limit }
       },
-      deferGoto: () => run.execution_mode === 'manual',
+      deferGoto: () => this.manualGateFor(run, flow.currentRole),
       onBlocked: (reason, needs) => {
         persistFlow()
         this.setGoalStatus(run, 'blocked', reason)
@@ -5026,6 +5329,8 @@ export class PipelineEngine {
       // 先中断在飞请求（不再重试、不再新增 docker exec），再落终态
       run.abort?.abort(new Error('用户手动取消流水线'))
       run.abort = null
+      // R5（§1）：取消时把 per-session 审阅等待者全部收口（不留下永久挂起的 Promise）
+      this.resolveAllReviewWaiters(run, 'finish')
       if (!TERMINAL_STATUSES.has(run.status)) {
         this.finish(run, 'cancelled', '用户手动取消流水线')
       }
@@ -5119,8 +5424,16 @@ export class PipelineEngine {
 
     if (action === 'pause') {
       this.clearTimer(run)
-      // R2B：手动审阅闸门挂起时，先放行（提交本 attempt）再暂停，避免 promise 永久挂住
-      run.reviewWaiter?.resolve('finish')
+      // R2B / R5（§1）：挂起中的审阅闸门先全部收口（per-session 句柄一个都不留），
+      // 避免「暂停后还有 Promise 永久挂住」。checkpoint 会话保持 `awaiting_input`
+      // （paused 之后 `resume` 仍要求它被放行，语义与 R4 的会话闸门一致）。
+      const releasedWaiters = this.resolveAllReviewWaiters(run, 'finish')
+      if (releasedWaiters > 0) {
+        this.pushEvent(run, 'review_waiters_released', {
+          count: releasedWaiters,
+          reason: 'pause',
+        })
+      }
       if (run.status === 'running' || run.status === 'awaiting_review') {
         run.status = 'paused'
         run.state.status = 'paused'
@@ -5135,10 +5448,22 @@ export class PipelineEngine {
     }
 
     if (action === 'advance') {
-      const waiter = run.reviewWaiter
-      if (!waiter && run.status !== 'awaiting_review' && run.status !== 'paused') {
+      /**
+       * R5（§5）· `advance` 从「放行整条 run」收窄为「**放行当前 active session**」：
+       *
+       * 1. `awaitingSessionIdFor(run)` 找到当前节点在等的会话（`awaiting_input` 优先）；
+       * 2. 有 in-turn 等待者 → 只 resolve **那一个**（同 run 下别的会话的闸门原样保留）；
+       * 3. 没有等待者（checkpoint 模式）→ `releaseSession` 把该会话 `awaiting_input → idle`；
+       * 4. run 级推进（`deferred_goto` / 旧路径）保持不变。
+       */
+      const targetSessionId = this.awaitingSessionIdFor(run)
+      const waiter = this.reviewWaiterFor(run, targetSessionId)
+      if (!waiter && !targetSessionId && run.status !== 'awaiting_review' && run.status !== 'paused') {
         throw Object.assign(new Error(`当前状态为 ${run.status}，无需手动放行`), { status: 409 })
       }
+      const sessionReleased = targetSessionId
+        ? this.releaseSessionCheckpoint(run, targetSessionId, 'advance')
+        : false
       // R4（§3.12）：手动模式把 `goto` 延后到这里；`loop_back`/`eliminate_scope` 已即时生效
       if (this.useInterpreter(run) && run.state.deferred_goto) {
         const flow = flowFromRun(run)
@@ -5159,6 +5484,8 @@ export class PipelineEngine {
           step_id: run.steps[run.steps.length - 1]?.step_id ?? null,
           stage: run.current_stage,
           role_id: run.current_role,
+          session_id: targetSessionId,
+          session_released: sessionReleased,
           deferred_nodes: applied?.activated ?? [],
         })
         this.pushLog(
@@ -5189,6 +5516,8 @@ export class PipelineEngine {
         step_id: approvedStepId,
         stage: run.current_stage,
         role_id: run.current_role,
+        session_id: targetSessionId,
+        session_released: sessionReleased,
         attempt_pending: Boolean(waiter),
       })
       this.pushLog(run, run.current_stage, run.current_role, 'info', '用户确认当前成果，放行下一 Agent')
@@ -5266,6 +5595,21 @@ export class PipelineEngine {
       )
     }
 
+    // R5（§1）：切回 auto → 把该 run 的挂着 checkpoint 的会话全部放行（否则会话闸门会把 run 顶回
+    // `awaiting_review`）；只放行本 run 里 `awaiting_input` 的会话，别的 run 一概不动。
+    if (mode === 'auto') {
+      const sessions = this.agentSessions()
+      if (sessions) {
+        try {
+          for (const record of sessions.registry.list({ pipelineId: run.id })) {
+            if (record.status !== 'awaiting_input') continue
+            this.releaseSessionCheckpoint(run, record.id, 'mode_auto')
+          }
+        } catch (err) {
+          this.warnSession('切换 auto 时放行会话失败（忽略）', err)
+        }
+      }
+    }
     if (mode === 'auto' && run.status === 'awaiting_review') {
       run.awaiting_step_id = null
       run.step_mode = false
@@ -5314,7 +5658,8 @@ export class PipelineEngine {
       if (!run.isExecuting && !run.timer) this.scheduleLoop(run)
     }
 
-    const waiter = run.reviewWaiter
+    // R5（§1）：按会话取等待者（run 级兼容入口：active session → 唯一等待者）
+    const waiter = this.reviewWaiterFor(run)
     const reopened = Boolean(waiter)
     if (waiter) {
       // 手动模式：重开同一 attempt（保留 tool 历史与 plan）
@@ -5352,9 +5697,25 @@ export class PipelineEngine {
     const kind: TurnInput['kind'] =
       payload.kind === 'system_note' || payload.kind === 'goal_update' ? payload.kind : 'user_message'
     const input = this.enqueueTurnInput(run, kind, text, sessionId)
-    const waiter = run.reviewWaiter
+    // R5（§1 / §2）：「继续 + 附言」——
+    //   · 同一次调用内的就地等待者 → `continue`（R2B 语义，tool 历史与 plan 不丢）；
+    //   · 跨 turn checkpoint（`awaiting_input`）→ 解除该会话的闸门，附言留在它的 steer 队列 /
+    //     收件箱里，下一个 turn 用 `historySeed = transcript` 续跑时被 drain 进去。
+    const waiter = this.reviewWaiterFor(run, sessionId)
     const reopened = Boolean(waiter)
-    if (waiter) waiter.resolve('continue')
+    if (waiter) {
+      waiter.resolve('continue')
+    } else {
+      const released = this.releaseSessionCheckpoint(run, sessionId, 'input')
+      // 旧路径（v1 manual）没有 `deferred_goto`：解除闸门后直接把 run 拉起来继续同一节点
+      if (released && !this.useInterpreter(run) && !TERMINAL_STATUSES.has(run.status)) {
+        if (run.status === 'awaiting_review' || run.status === 'paused') {
+          run.status = 'running'
+          run.state.status = 'running'
+        }
+        if (!run.isExecuting && !run.timer) this.scheduleLoop(run)
+      }
+    }
     this.queueGoalSnapshotIfChanged(run)
     run.updated_at = nowIso()
     this.hooks.onDirty?.(run.id)

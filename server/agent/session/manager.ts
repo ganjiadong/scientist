@@ -30,6 +30,20 @@ import {
   type SessionStatus,
   type SessionTurnResult,
 } from './types'
+import {
+  isSessionApprovalChoice,
+  type SessionApprovalChoice,
+  type SessionApprovalDecision,
+  type SessionApprovalItem,
+  type SessionApprovalPort,
+} from './approvals'
+import {
+  resolveSessionRuntimeProfile,
+  resolveRuntimeProfile,
+  isRuntimeProfileName,
+  type RuntimeProfile,
+  type SessionRuntimeResolution,
+} from '../runtime/policy'
 
 /** `buildStep` 的入参（宿主据此组装 `AgentStepInput`；runtime 不碰 prompt） */
 export interface SessionStepBuildContext {
@@ -66,6 +80,23 @@ export interface SessionView {
   status: SessionStatus
   execution_mode: string | null
   runtime_profile: string | null
+  /**
+   * R5（§4）· 生效档位 + 来源。
+   * `runtime_profile` 是**会话上的原始覆盖值**（null = 继承），这里给的是**生效值**（session → role → run）。
+   */
+  effective_profile: {
+    approval_policy: string
+    sandbox_mode: string
+    name: string | null
+    source: 'session' | 'role' | 'run'
+    /** 会话覆盖值（原样回显；null = 继承 run） */
+    override: string | null
+    /** `profile_cannot_be_loosened`：请求想放宽、被拒绝 */
+    warning?: string
+  }
+  /** R5（§1）· 生效执行模式（`manual` = 该会话需要人工放行） */
+  effective_execution_mode: 'auto' | 'manual'
+  execution_mode_source: 'session' | 'run'
   workspace_path: string | null
   container_id: string | null
   budget: AgentSessionRecord['budget']
@@ -138,6 +169,23 @@ export interface AgentSessionManagerOptions {
     projectId: string
     pipelineId: string | null
   }) => { workspacePath?: string | null; containerId?: string | null }
+  /**
+   * R5（§1）· attached 会话 `resume` —— 放行该会话的审阅 checkpoint。
+   *
+   * attached 会话的下一 turn 必须由**编排器**装配（prompt / 工具表 / policy 都在 `pipelineEngine`），
+   * 所以这里只把「放行」交给宿主，不在会话层自己起 turn（standalone 仍然由 `buildStep` 起）。
+   * 返回 `false`（或抛错）时回落为「只把状态从 `awaiting_input` 置回 `idle`」。
+   */
+  routeAttachedResume?: (
+    session: AgentSessionRecord,
+    options: { reason?: string },
+  ) => boolean | void
+  /** R5（§4）：run 级生效档位（`base`；缺省读 `PAPER_FACTORY_RUNTIME_PROFILE`） */
+  getBaseRuntimeProfile?: () => RuntimeProfile | null
+  /** R5（§1）：会话没设 `execution_mode` 时继承的 run 级值（缺省 `auto`） */
+  getRunExecutionMode?: (session: AgentSessionRecord) => string | null
+  /** R5（§3）：审批归属（`store` 注入；缺省 → 空列表 + 404） */
+  approvals?: SessionApprovalPort
 }
 
 export interface CreateSessionRequest {
@@ -180,13 +228,15 @@ export class AgentSessionManager {
   constructor(options: AgentSessionManagerOptions) {
     this.options = options
     this.registry = options.registry
+    // 事件总线先建：runtime 的 `emit` 要往它上面发（否则 `turn_*` / `awaiting_input` 都进不了事件流）
+    this.events = options.events ?? new AgentSessionEventBus()
     this.runtime =
       options.runtime ??
       new AgentSessionRuntime({
         registry: options.registry,
         log: options.log,
+        emit: (event) => this.events.publishRuntimeEvent(event),
       })
-    this.events = options.events ?? new AgentSessionEventBus()
     this.limiter = options.limiter ?? new SessionConcurrencyLimiter()
     this.log = options.log ?? (() => undefined)
   }
@@ -205,6 +255,8 @@ export class AgentSessionManager {
   }
 
   sessionView(record: AgentSessionRecord): SessionView {
+    const profile = this.sessionProfile(record)
+    const mode = this.effectiveExecutionMode(record)
     return {
       session_id: record.id,
       id: record.id,
@@ -220,6 +272,16 @@ export class AgentSessionManager {
       status: record.status,
       execution_mode: record.execution_mode,
       runtime_profile: record.runtime_profile,
+      effective_profile: {
+        approval_policy: profile.profile.approval_policy,
+        sandbox_mode: profile.profile.sandbox_mode,
+        name: profile.profile.name ?? null,
+        source: profile.source,
+        override: record.runtime_profile,
+        ...(profile.warning ? { warning: profile.warning } : {}),
+      },
+      effective_execution_mode: mode.mode,
+      execution_mode_source: mode.source,
       workspace_path: record.workspace_path,
       container_id: record.container_id,
       budget: record.budget,
@@ -232,6 +294,98 @@ export class AgentSessionManager {
       in_flight: this.inflight.has(record.id),
       last_event_seq: this.events.lastSeq(record.id),
       allowed_actions: allowedActions(record.status),
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // R5（§1 / §4）· 会话级执行模式与档位
+  // ---------------------------------------------------------------------------
+
+  /** run 级 base 档位（宿主注入；缺省读 env，与 `pipelineEngine` 构造时同源） */
+  baseRuntimeProfile(): RuntimeProfile {
+    return this.options.getBaseRuntimeProfile?.() ?? resolveRuntimeProfile(process.env)
+  }
+
+  /** 该会话的**生效档位**（session 覆盖 → 角色收紧 → run 级；只允许收紧） */
+  sessionProfile(record: AgentSessionRecord): SessionRuntimeResolution {
+    return resolveSessionRuntimeProfile(
+      this.baseRuntimeProfile(),
+      record.role_id,
+      record.runtime_profile,
+    )
+  }
+
+  /** 该会话的**生效执行模式**（`session.execution_mode` → run 级 → `auto`） */
+  effectiveExecutionMode(record: AgentSessionRecord): {
+    mode: 'auto' | 'manual'
+    source: 'session' | 'run'
+  } {
+    const own = record.execution_mode
+    if (own === 'manual' || own === 'auto') return { mode: own, source: 'session' }
+    const inherited = this.options.getRunExecutionMode?.(record) ?? null
+    return { mode: inherited === 'manual' ? 'manual' : 'auto', source: 'run' }
+  }
+
+  /**
+   * R5（§1）· `PATCH /:id/mode`：写 `agent_sessions.execution_mode`（`null` = 继承 run）。
+   */
+  setExecutionMode(id: string, mode: string | null): SessionView {
+    const record = this.requireSession(id)
+    const normalized =
+      mode === null || mode === undefined || String(mode).trim() === ''
+        ? null
+        : String(mode).trim().toLowerCase()
+    if (normalized !== null && normalized !== 'auto' && normalized !== 'manual') {
+      throw new SessionLifecycleError(
+        422,
+        'invalid_request',
+        `非法的 execution_mode: ${String(mode)}（允许 auto / manual / null=继承 run）`,
+      )
+    }
+    const updated = this.registry.patch(id, { executionMode: normalized }) ?? record
+    const effective = this.effectiveExecutionMode(updated)
+    this.events.publish(id, 'session_updated', {
+      execution_mode: normalized,
+      effective_execution_mode: effective.mode,
+      execution_mode_source: effective.source,
+    })
+    return this.sessionView(updated)
+  }
+
+  /**
+   * R5（§4）· `PATCH /:id/profile`：写 `agent_sessions.runtime_profile`（`null` = 继承 run）。
+   *
+   * **放宽会被静默收紧**：值照写（用户的意图留档），但生效值仍是 `base`，并在响应里给
+   * `warning: 'profile_cannot_be_loosened'`。改不动的安全边界只能靠 env 改，不能按 agent 改。
+   */
+  setRuntimeProfile(id: string, name: string | null): { session: SessionView; warning?: string } {
+    const record = this.requireSession(id)
+    const normalized =
+      name === null || name === undefined || String(name).trim() === ''
+        ? null
+        : String(name).trim().toLowerCase()
+    if (normalized !== null && !isRuntimeProfileName(normalized)) {
+      throw new SessionLifecycleError(
+        422,
+        'invalid_request',
+        `非法的 runtime_profile: ${String(name)}（允许 yolo / strict / legacy / readonly / null=继承 run）`,
+      )
+    }
+    const updated = this.registry.patch(id, { runtimeProfile: normalized }) ?? record
+    const resolution = this.sessionProfile(updated)
+    this.events.publish(id, 'session_updated', {
+      runtime_profile: normalized,
+      effective_profile: {
+        approval_policy: resolution.profile.approval_policy,
+        sandbox_mode: resolution.profile.sandbox_mode,
+        name: resolution.profile.name ?? null,
+        source: resolution.source,
+      },
+      ...(resolution.warning ? { warning: resolution.warning } : {}),
+    })
+    return {
+      session: this.sessionView(updated),
+      ...(resolution.warning ? { warning: resolution.warning } : {}),
     }
   }
 
@@ -429,16 +583,134 @@ export class AgentSessionManager {
     return this.sessionView(updated ?? record)
   }
 
-  /** `resume`：`paused` / `awaiting_input` → 新 turn */
+  /**
+   * `resume`：`paused` / `awaiting_input` → 新 turn。
+   *
+   * R5（§2）：attached 会话的审阅 checkpoint **必须由编排器放行**（prompt / 工具表 / policy 在
+   * `pipelineEngine` 手里，会话层自己拼不出下一 turn）。所以：
+   * - attached → 交给 `releaseSession`（宿主 `routeAttachedResume` 决定是否立刻推进节点）；
+   * - standalone（或没有宿主）→ 走原来 `launchTurn` 的 standalone 路径。
+   */
   resumeSession(id: string): SessionView {
     const record = this.requireSession(id)
     assertAction(record.status, 'resume')
     this.ensureInFlightFree(record)
+    if (record.mode === 'attached') {
+      return this.releaseSession(id, { reason: 'resume' })
+    }
     this.ensureStandaloneRunnable(record)
     this.pauseRequested.delete(id)
     this.settleAfterTurn.delete(id)
     this.launchTurn(record, 'resume')
     return this.sessionView(this.requireSession(id))
+  }
+
+  /**
+   * R5（§1 / §2）· **放行 checkpoint**：`awaiting_input` → `idle`。
+   *
+   * 这是「每个 Agent 会话一个闸门」的放行原语：只动**这一个**会话的状态（另一个会话的
+   * `awaiting_input` 不受影响），并广播 `session_released` 事件。幂等（非 `awaiting_input` 不动）。
+   *
+   * attached 会话会先请宿主放行（`routeAttachedResume`：应用 `deferred_goto` / 踢一次调度）；
+   * 宿主没接线或拒绝时退化为纯状态放行。
+   */
+  releaseSession(id: string, options: { reason?: string } = {}): SessionView {
+    const record = this.requireSession(id)
+    const reason = options.reason ?? 'manual_review_released'
+    if (record.mode === 'attached' && this.options.routeAttachedResume) {
+      let routed: boolean | void
+      try {
+        routed = this.options.routeAttachedResume(record, { reason })
+      } catch (err) {
+        this.log('[agent-session] attached resume 交给编排器失败（回退为纯状态放行）', err)
+        routed = false
+      }
+      if (routed !== false) {
+        // 编排器可能已经推进了状态（它自己开了下一 turn）：按最新记录回显
+        const latest = this.requireSession(id)
+        if (latest.status !== 'awaiting_input') return this.sessionView(latest)
+      }
+    }
+    if (record.status !== 'awaiting_input') return this.sessionView(record)
+    const updated = this.registry.setStatus(id, 'idle') ?? record
+    this.events.publish(id, 'session_released', { reason, from: 'awaiting_input', to: 'idle' })
+    this.events.publish(id, 'session_status', { status: 'idle', reason: 'released' })
+    return this.sessionView(updated)
+  }
+
+  // ---------------------------------------------------------------------------
+  // R5（§3）· 审批归属到会话
+  // ---------------------------------------------------------------------------
+
+  /** `GET /:id/approvals`：按 `agent_session_id` 过滤（旧数据 `NULL` 只在 run 级端点出现） */
+  listApprovals(
+    id: string,
+    options: { status?: 'pending' | 'all' } = {},
+  ): { session_id: string; items: SessionApprovalItem[]; pending: number } {
+    this.requireSession(id)
+    const port = this.options.approvals
+    if (!port) return { session_id: id, items: [], pending: 0 }
+    const listed = port.list(id)
+    const items =
+      options.status === 'pending'
+        ? listed.items.filter((item) => item.status === 'pending')
+        : listed.items
+    return { session_id: id, items, pending: listed.pending }
+  }
+
+  /**
+   * `POST /:id/approvals/:approvalId/decision`：内部复用 run 级决策逻辑（`store.decideApproval`），
+   * 这里只加「这条审批必须属于本会话（或旧数据 `NULL`）」的归属校验与事件广播。
+   */
+  decideApproval(
+    id: string,
+    approvalId: string,
+    choice: unknown,
+    note?: string,
+  ): { session_id: string; approval: SessionApprovalItem; routed_to: 'session' | 'run' } {
+    this.requireSession(id)
+    const port = this.options.approvals
+    if (!port) {
+      throw new SessionLifecycleError(
+        404,
+        'approvals_unavailable',
+        '审批归属未接线（宿主没有注入 approvals 端口）',
+      )
+    }
+    if (!isSessionApprovalChoice(choice)) {
+      throw new SessionLifecycleError(
+        422,
+        'invalid_request',
+        `非法的 choice: ${String(choice)}（允许 allow_once / allow_for_run / allow_rule / deny）`,
+      )
+    }
+    const decided: SessionApprovalDecision = port.decide({
+      sessionId: id,
+      approvalId,
+      choice,
+      ...(note ? { note } : {}),
+    })
+    this.notifyApproval(id, 'approval_decided', {
+      approval_id: approvalId,
+      decision: decided.approval.decision,
+      scope: decided.approval.scope,
+      decided_by: decided.approval.decided_by,
+      routed_to: decided.routed_to,
+    })
+    return { session_id: id, approval: decided.approval, routed_to: decided.routed_to }
+  }
+
+  /** 审批事件写入会话事件流（宿主在策略层发起审批时调用：`approval_requested|approval_decided`） */
+  notifyApproval(
+    sessionId: string,
+    type: 'approval_requested' | 'approval_decided',
+    payload: Record<string, unknown>,
+  ): void {
+    try {
+      this.events.publish(sessionId, type, payload)
+    } catch (err) {
+      this.log('[agent-session] 审批事件广播失败（忽略）', err)
+    }
   }
 
   /** `stop`：abort 当前 turn → `stopped`；幂等 */

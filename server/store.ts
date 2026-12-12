@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { ApprovalStore, decidePersistedApproval, type ApprovalChoice, type ApprovalRequest } from './policy/approvals'
 import type { ApprovalRow } from './db'
+import type { SessionApprovalDecision, SessionApprovalItem } from './agent/session/approvals'
 import type { ApprovalView, PolicyDecisionView } from '../frontend/src/api/types'
 import type { AgentShareCapability } from './agent/types'
 import { resolveRuntimeProfile } from './agent/runtime/policy'
@@ -288,6 +289,8 @@ export class ScientistStore {
             this.db.insertApproval({
               approval_id: request.approval_id,
               pipeline_id: request.pipeline_id,
+              // R5（§3）：审批归属 —— 策略层只认识 (pipeline_id, node_id)，这里反查该节点的会话
+              agent_session_id: this.sessionIdForApproval(request.pipeline_id, request.node_id),
               node_id: request.node_id,
               step_id: request.step_id ?? null,
               tool_call_id: request.tool_call_id,
@@ -316,6 +319,18 @@ export class ScientistStore {
     this.pipelines = new PipelineEngine({
       // R4（§1）：会话运行时**真实接线**（R3 的可选 hook 位点，此处填上）
       getAgentSessions: () => this.agentSessions?.runtime ?? null,
+      // R5（§1 / §3）：会话闸门放行 + 审批事件进会话事件流（都必须经过 manager，不能直连 registry）
+      releaseSession: (sessionId, options) => {
+        try {
+          this.agentSessions.releaseSession(sessionId, options ?? {})
+          return true
+        } catch (err) {
+          console.error('[Paper Factory] 会话放行失败（继续按 run 级推进）:', err)
+          return false
+        }
+      },
+      notifySessionApproval: (sessionId, type, payload) =>
+        this.agentSessions.notifyApproval(sessionId, type, payload),
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
         this.resolveRoleExecution(roleId, overrides, promptOverrides),
       onContainerAction: (sessionId, action) => this.handlePipelineContainerAction(sessionId, action),
@@ -487,6 +502,20 @@ export class ScientistStore {
       killContainerProcs: (session) => this.killSessionContainerProcs(session),
       isContainerRunning: (sessionId) => this.isSessionContainerRunning(sessionId),
       resolveSessionEnv: (input) => this.resolveSessionEnvForProject(input.projectId),
+      // R5（§1）：attached 会话的 `resume` = 放行审阅 checkpoint（下一 turn 由编排器装配）
+      routeAttachedResume: (session, options) =>
+        this.pipelines.resumeSessionReview(session.id, options),
+      // R5（§4）：档位的 run 级 base（与 `pipelineEngine` 构造时同一份档位）
+      getBaseRuntimeProfile: () => this.pipelines.runtimeProfile,
+      // R5（§1）：会话没设 `execution_mode` 时继承 run 的
+      getRunExecutionMode: (session) =>
+        session.pipeline_id ? (this.pipelines.get(session.pipeline_id)?.execution_mode ?? null) : null,
+      // R5（§3）：审批归属到会话（内部复用 run 级决策逻辑）
+      approvals: {
+        list: (sessionId) => this.listSessionApprovals(sessionId),
+        decide: (input) =>
+          this.decideSessionApproval(input.sessionId, input.approvalId, input.choice, input.note),
+      },
     })
 
     if (this.db.isEmpty()) {
@@ -1998,6 +2027,85 @@ export class ScientistStore {
     }
     const fresh = this.db.listApprovals(runId, 500).find((item) => item.approval_id === source.approval_id)
     return { ok: true, approval: fresh ? this.toApprovalView(fresh) : this.toApprovalView(source) }
+  }
+
+  // -------------------------------------------------------------------------
+  // R5（§3）· 审批归属到会话（保留上面的 run 级方法，不动签名）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 策略层只认识 `(pipeline_id, node_id)`，这里按节点反查它的会话。
+   *
+   * 为什么放在 store：`server/policy/**` 不在本轮写权限内，而且审批归属属于「宿主接线」的职责
+   * （与 `getAgentSessions` / `routeAttachedInput` 同一层）。查不到 → `null`（旧数据语义不变）。
+   */
+  private sessionIdForApproval(
+    pipelineId: string | null | undefined,
+    nodeId: string | null | undefined,
+  ): string | null {
+    if (!pipelineId || !nodeId) return null
+    try {
+      return this.agentSessions?.registry.findAttached({ pipelineId, nodeId })?.id ?? null
+    } catch (err) {
+      console.error('[Paper Factory] 审批归属解析失败（按 NULL 落库）:', err)
+      return null
+    }
+  }
+
+  /** `ApprovalRow` → 会话级视图（多一个 `agent_session_id`，其余与 run 级同源） */
+  private toSessionApprovalView(row: ApprovalRow): SessionApprovalItem {
+    return { ...this.toApprovalView(row), agent_session_id: row.agent_session_id ?? null }
+  }
+
+  /**
+   * `GET /api/v1/agent-sessions/:id/approvals` 的数据源。
+   *
+   * 只返回**归属到该会话**的行（`agent_session_id = id`）；旧数据（`NULL`）留在 run 级端点。
+   * 另外补上「刚发起、还只在进程内」的请求（与 `listRunApprovals` 同语义）。
+   */
+  listSessionApprovals(sessionId: string): { items: SessionApprovalItem[]; pending: number } {
+    const rows = this.db.listApprovalsBySession(sessionId, 200)
+    const items = rows.map((row) => this.toSessionApprovalView(row))
+    const known = new Set(items.map((item) => item.approval_id))
+    const session = this.agentSessions?.registry.load(sessionId) ?? null
+    const pipelineId = session?.pipeline_id ?? null
+    if (pipelineId) {
+      for (const request of this.approvals.pending(pipelineId)) {
+        if (known.has(request.approval_id)) continue
+        // 进程内请求还没落库时按节点归属兜底（同一 pipeline 下别的节点的审批不算本会话的）
+        if (session?.node_id && request.node_id && request.node_id !== session.node_id) continue
+        items.push({ ...this.toApprovalView(request), agent_session_id: sessionId })
+      }
+    }
+    items.sort((a, b) => (a.created_at === b.created_at ? 0 : a.created_at < b.created_at ? -1 : 1))
+    return { items, pending: items.filter((item) => item.status === 'pending').length }
+  }
+
+  /**
+   * `POST /api/v1/agent-sessions/:id/approvals/:approvalId/decision`。
+   *
+   * 归属校验：行已归属**别的**会话 → 404（不泄露别人的审批）。
+   * 决策本身复用 run 级 `decideApproval`（进程内等待者优先，库里遗留行结案），不重写一套。
+   */
+  decideSessionApproval(
+    sessionId: string,
+    approvalId: string,
+    choice: ApprovalChoice,
+    note?: string,
+  ): SessionApprovalDecision {
+    const row = this.db.getApproval(approvalId)
+    if (row?.agent_session_id && row.agent_session_id !== sessionId) {
+      throw new HttpError(404, `审批不存在: ${approvalId}`)
+    }
+    const session = this.agentSessions?.registry.load(sessionId) ?? null
+    const pipelineId = row?.pipeline_id ?? session?.pipeline_id ?? null
+    if (!pipelineId) throw new HttpError(404, `审批不存在: ${approvalId}`)
+    const decided = this.decideApproval(pipelineId, approvalId, choice, note)
+    return {
+      ok: true,
+      approval: { ...decided.approval, agent_session_id: row?.agent_session_id ?? null },
+      routed_to: row?.agent_session_id ? 'session' : 'run',
+    }
   }
 
   /** 项目工作区根（`/share` 搬运的落点；容器内 `/workspace`） */

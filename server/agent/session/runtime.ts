@@ -237,6 +237,22 @@ export class AgentSessionRuntime {
         error: result.error?.kind ?? null,
       },
     })
+    // R5（§1 / §2）：manual 闸门的 checkpoint —— transcript 已完整落库、状态已是 `awaiting_input`，
+    // 这里只补一条事件，让控制台/编排器知道「等人工放行」而不是「跑完了」。
+    if (nextState === 'awaiting_input') {
+      this.emit({
+        type: 'awaiting_input',
+        session_id: sessionId,
+        at: this.now(),
+        payload: {
+          turns: result.turns,
+          appended_messages: appended,
+          // 宿主据此判定「继续（附言）」还是「放行」；`awaiting_review` = 跨 turn 闸门
+          finish_reason: String(result.finish_reason ?? '') || null,
+          transcript_messages: transcript.filter((message) => message.role !== 'system').length,
+        },
+      })
+    }
     this.log('[agent-session] turn 结束', {
       session_id: sessionId,
       status,

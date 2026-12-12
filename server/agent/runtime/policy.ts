@@ -198,6 +198,186 @@ export function runtimeProfileForRole(profile: RuntimeProfile, roleId: string): 
   return next
 }
 
+// ---------------------------------------------------------------------------
+// R5（§4）· 按会话解析档位：`session.runtime_profile` → 角色覆盖 → run 级
+// ---------------------------------------------------------------------------
+
+/** 档位生效来源（会话视图回显用；与 `RuntimeProfile.source` 的自由字符串分开） */
+export type RuntimeProfileSource = 'session' | 'role' | 'run'
+
+/** 放宽被拒时的告警码（响应体原样回给前端，便于 UI 提示） */
+export const PROFILE_CANNOT_BE_LOOSENED = 'profile_cannot_be_loosened' as const
+
+export interface SessionRuntimeResolution {
+  /** 生效档位（**保证不比 `base` 更宽松**） */
+  profile: RuntimeProfile
+  /** 生效值的来源：会话覆盖 / 角色收紧 / run 级 */
+  source: RuntimeProfileSource
+  /** 请求想放宽档位时为 `profile_cannot_be_loosened`（此时生效值仍是 base 的那一维） */
+  warning?: typeof PROFILE_CANNOT_BE_LOOSENED
+  /** 原样回显请求的覆盖名（未设 / 非法时为 null） */
+  requested: string | null
+  /** 被拒绝的具体维度（审计 / 测试断言用） */
+  loosened: string[]
+}
+
+/** 会话覆盖值域（与 `PAPER_FACTORY_RUNTIME_PROFILE` 同名字面量） */
+export const RUNTIME_PROFILE_NAMES: readonly RuntimeProfileName[] = [
+  'yolo',
+  'strict',
+  'legacy',
+  'readonly',
+]
+
+/** 会话覆盖值合法吗（路由层 422 判定与解析共用一份值域） */
+export function isRuntimeProfileName(value: unknown): value is RuntimeProfileName {
+  return typeof value === 'string' && (RUNTIME_PROFILE_NAMES as readonly string[]).includes(value)
+}
+
+/** 覆盖名 → 预设档（大小写不敏感；未知返回 null，绝不回退到 yolo） */
+export function runtimeProfilePreset(name: string | null | undefined): RuntimeProfile | null {
+  if (!name) return null
+  const key = String(name).trim().toLowerCase()
+  if (!key) return null
+  const preset = RUNTIME_PROFILE_PRESETS[key]
+  if (!preset) return null
+  return { ...preset, ...(preset.granular ? { granular: { ...preset.granular } } : {}) }
+}
+
+function cloneProfile(profile: RuntimeProfile): RuntimeProfile {
+  return { ...profile, ...(profile.granular ? { granular: { ...profile.granular } } : {}) }
+}
+
+/**
+ * 覆盖 → 候选档位。
+ *
+ * 两种形态：预设名（`strict` / `readonly` / …）与显式维度覆盖（`{approval_policy}`）。
+ * 显式覆盖是**相对 base 的增量**（没给的维度沿用 base），所以「放宽」只能由给出的维度表达。
+ */
+function candidateOf(
+  base: RuntimeProfile,
+  override: string | RuntimeProfileOverride | null | undefined,
+): RuntimeProfile | null {
+  if (override === null || override === undefined) return null
+  if (typeof override === 'string') return runtimeProfilePreset(override)
+  const candidate = cloneProfile(base)
+  if (override.approval_policy) candidate.approval_policy = override.approval_policy
+  if (override.sandbox_mode) candidate.sandbox_mode = override.sandbox_mode
+  if (override.granular) candidate.granular = { ...override.granular }
+  return candidate
+}
+
+/** 候选维度是否比 base 更宽松（沙箱更开放 / 审批更松） */
+function sandboxLoosens(base: SandboxMode, candidate: SandboxMode): boolean {
+  return SANDBOX_OPENNESS[candidate] > SANDBOX_OPENNESS[base]
+}
+
+function approvalLoosens(base: ApprovalPolicy, candidate: ApprovalPolicy): boolean {
+  return APPROVAL_STRICTNESS[candidate] < APPROVAL_STRICTNESS[base]
+}
+
+/**
+ * R5（§4）· 按会话解析档位。**只允许收紧，不允许放宽**。
+ *
+ * 解析顺序（后一步只能在前一步基础上更严）：
+ * 1. `base` = run 级档位（`pipelineEngine.runtime`：进程 env + run 级覆盖的结果）；
+ * 2. `override` = `agent_sessions.runtime_profile`（会话级；逐维收紧，放宽的那一维被丢弃并记 warning）；
+ * 3. `ROLE_RUNTIME_OVERRIDES[roleId]`（保留 R2B 现状：评审类角色只读）。
+ *
+ * 返回的 `profile` 恒满足「不比 base 宽松」：即使将来加了新的覆盖来源，最后一道守卫也会回退到 base。
+ */
+export function resolveSessionRuntimeProfile(
+  base: RuntimeProfile,
+  roleId: string,
+  override?: string | RuntimeProfileOverride | null,
+): SessionRuntimeResolution {
+  const requested = typeof override === 'string' && override.trim() ? String(override).trim() : null
+  const loosened: string[] = []
+  let profile = cloneProfile(base)
+  let source: RuntimeProfileSource = 'run'
+
+  const candidate = candidateOf(base, override)
+  if (candidate) {
+    let applied = false
+    if (sandboxLoosens(profile.sandbox_mode, candidate.sandbox_mode)) {
+      loosened.push('sandbox_mode')
+    } else if (SANDBOX_OPENNESS[candidate.sandbox_mode] < SANDBOX_OPENNESS[profile.sandbox_mode]) {
+      profile.sandbox_mode = candidate.sandbox_mode
+      applied = true
+    }
+    if (approvalLoosens(profile.approval_policy, candidate.approval_policy)) {
+      loosened.push('approval_policy')
+    } else if (
+      APPROVAL_STRICTNESS[candidate.approval_policy] > APPROVAL_STRICTNESS[profile.approval_policy]
+    ) {
+      profile.approval_policy = candidate.approval_policy
+      // granular 只对 granular 档有意义：换到 granular 才带上它的配置，离开就丢掉
+      if (candidate.approval_policy === 'granular' && candidate.granular) {
+        profile.granular = { ...candidate.granular }
+      } else {
+        delete profile.granular
+      }
+      applied = true
+    } else if (
+      candidate.granular &&
+      profile.approval_policy === 'granular' &&
+      candidate.approval_policy === 'granular'
+    ) {
+      // 同档位：granular 的每一维 true = 保留人审，只有 true → false 才算收紧
+      const next = {
+        ...(profile.granular ?? { rules: false, sandbox_approval: false, request_permissions: false }),
+      }
+      for (const key of ['rules', 'sandbox_approval', 'request_permissions'] as const) {
+        const wanted = candidate.granular[key]
+        if (wanted === undefined) continue
+        if (wanted === false && next[key] === true) {
+          next[key] = false
+          applied = true
+        } else if (wanted === true && next[key] === false) {
+          loosened.push(`granular.${key}`)
+        }
+      }
+      profile.granular = next
+    }
+    if (applied) source = 'session'
+  }
+
+  // 角色级收紧（R2B 现状：`runtimeProfileForRole` 只会更严）
+  const roleProfile = runtimeProfileForRole(profile, roleId)
+  const roleChanged =
+    roleProfile.sandbox_mode !== profile.sandbox_mode ||
+    roleProfile.approval_policy !== profile.approval_policy
+  profile = roleProfile
+  if (source !== 'session' && roleChanged) source = 'role'
+
+  // 最后一道守卫：任何来源都不许把生效档位放到 base 之外
+  if (
+    sandboxLoosens(base.sandbox_mode, profile.sandbox_mode) ||
+    approvalLoosens(base.approval_policy, profile.approval_policy)
+  ) {
+    profile = cloneProfile(base)
+    source = 'run'
+    if (!loosened.includes('profile')) loosened.push('profile')
+  }
+
+  profile.source =
+    source === 'session' ? 'session_override' : source === 'role' ? 'role_override' : base.source ?? 'run'
+
+  return {
+    profile,
+    source,
+    ...(loosened.length > 0 ? { warning: PROFILE_CANNOT_BE_LOOSENED } : {}),
+    requested,
+    loosened,
+  }
+}
+
+/** 会话视图回显用的紧凑描述（档位名 + 来源） */
+export function describeSessionProfile(resolution: SessionRuntimeResolution): string {
+  const name = resolution.profile.name ?? resolution.profile.approval_policy
+  return `${name} · source=${resolution.source}`
+}
+
 /** 回滚开关：`PAPER_FACTORY_RUNTIME_PROFILE=legacy` */
 export function isLegacyRuntime(profile: RuntimeProfile): boolean {
   return profile.name === 'legacy'

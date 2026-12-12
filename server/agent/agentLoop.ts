@@ -69,6 +69,42 @@ export const REVIEW_REOPEN_NOTE =
   '[review] 用户审阅了本节点，并在同一 attempt 内补充了输入（见后续消息）。' +
   '请据此继续：可以继续调用工具修改工作区、更新 plan，直到再次自停。'
 
+/**
+ * R5（§2）· 「需要人工放行」的 `finish_reason` 取值。
+ *
+ * `AgentFinishReason` 的既有取值语义一字未动（`self_stop` / `submit_result` / `finish` /
+ * `report_blocked`），这里只**追加**一个跨 turn 的落点：本 turn 产出已完整（transcript 交回宿主），
+ * 但节点需要人工放行，因此不再在函数内挂起，而是由宿主持久化成 checkpoint。
+ */
+export const AWAITING_REVIEW = 'awaiting_review' as const
+
+export type AwaitingReviewReason = typeof AWAITING_REVIEW
+
+/** `AgentStepInput` 上的 R5 扩展位（`types.ts` 属于本轮写权限边界之外，故用显式接缝） */
+export interface ReviewCheckpointSeam {
+  /**
+   * true = 自停且需要人工放行时**落 checkpoint 返回**（不在函数内 `await reviewGate`）。
+   * 跨 turn 一律走它；同一次调用内的多点审批仍由 `reviewGate` 就地等待。
+   */
+  reviewCheckpoint?: boolean
+}
+
+/** 打开「跨 turn checkpoint 审阅」（宿主侧调用；幂等） */
+export function enableReviewCheckpoint(input: AgentStepInput): AgentStepInput {
+  ;(input as AgentStepInput & ReviewCheckpointSeam).reviewCheckpoint = true
+  return input
+}
+
+/** 该 step 是否走 checkpoint 审阅 */
+export function reviewCheckpointOf(input: AgentStepInput): boolean {
+  return (input as AgentStepInput & ReviewCheckpointSeam).reviewCheckpoint === true
+}
+
+/** `finish_reason` 是否为 R5 的 checkpoint 落点（宿主统一用它判定，避免散落的字面量比较） */
+export function isAwaitingReview(result: { finish_reason?: unknown }): boolean {
+  return String(result.finish_reason ?? '') === AWAITING_REVIEW
+}
+
 /** 按键排序的稳定 JSON（no-progress 判定用，对齐 Codex 的 command_canonicalization） */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null)
@@ -703,6 +739,37 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
     }
   }
 
+  /**
+   * R5（§2）· 需要人工放行 → **落 checkpoint 返回**（替代 R2B 的「函数内 `await reviewGate`」）。
+   *
+   * 语义：
+   * - `finish_reason = 'awaiting_review'`（新增取值，其它取值语义不变）；
+   * - `nextState = 'awaiting_input'`（会话落到 `awaiting_input`，等 `resume` / `input` 开下一 turn）；
+   * - `transcript` 完整交回（宿主据此落 `agent_messages`，下一 turn 用 `historySeed = transcript` 续跑）；
+   * - `finished: false`（本 step 尚未定稿：人工放行后由宿主继续推进节点）。
+   */
+  const awaitingReviewCheckpoint = (payload: Record<string, unknown> | null): AgentStepResult => {
+    emit({
+      type: 'agent_step_finished',
+      finish_reason: AWAITING_REVIEW as unknown as AgentFinishReason,
+      turns,
+      tool_calls: totalToolCalls,
+    })
+    return {
+      finished: false,
+      finalPayload: payload,
+      toolCalls: records,
+      usage,
+      turns,
+      finish_reason: AWAITING_REVIEW as unknown as AgentFinishReason,
+      plan: state.plan,
+      last_text: lastText,
+      review_reopens: reviewReopens,
+      ...(blockedRequest ? { blocked_request: blockedRequest } : {}),
+      ...turnTail('awaiting_input'),
+    }
+  }
+
   for (let turn = 1; ; turn += 1) {
     turns = turn
 
@@ -806,6 +873,9 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
         const gate = checkPlanBeforeStop(state, input.goal)
         if (gate.allow) {
           // ---- ④/⑤：允许结束；手动模式下先过「节点边界审阅闸门」
+          // R5（§2）：两种放行形态共用同一份 snapshot ——
+          //   · `reviewCheckpoint` → 落 checkpoint 返回（跨 turn，不占用挂起的 Promise）；
+          //   · 否则 → 就地 `await reviewGate`（同一次调用内的多点审批，R2B 语义不变）。
           if (input.reviewGate) {
             emit({
               type: 'review_requested',
@@ -813,6 +883,10 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
               tool_calls: totalToolCalls,
               payload_ready: true,
             })
+            if (reviewCheckpointOf(input)) {
+              // 事件沿用 `review_requested`（`AgentEvent` 是闭合联合，不在这里加新事件类型）
+              return awaitingReviewCheckpoint(parsed.payload)
+            }
             const snapshot: AgentReviewSnapshot = {
               payload: parsed.payload,
               plan: state.plan,

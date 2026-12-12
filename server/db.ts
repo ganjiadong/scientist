@@ -77,6 +77,11 @@ export interface PolicyDecisionRow {
 export interface ApprovalRow {
   approval_id: string
   pipeline_id: string
+  /**
+   * R5（§3）· 归属会话（`agent_sessions.id`）。
+   * 旧数据 / 未接线时为 `null` —— 这类行只能在 run 级端点看到，会话级端点按它过滤。
+   */
+  agent_session_id: string | null
   node_id: string
   step_id: string | null
   tool_call_id: string
@@ -522,6 +527,8 @@ export class PaperFactoryDb {
         approval_id TEXT PRIMARY KEY,
         pipeline_id TEXT NOT NULL,
         node_id TEXT NOT NULL DEFAULT '',
+        -- R5（§3）：归属会话（可空；旧数据为 NULL，迁移用 pragma_table_info 判存在性后 ALTER TABLE）
+        agent_session_id TEXT,
         step_id TEXT,
         tool_call_id TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -602,6 +609,16 @@ export class PaperFactoryDb {
     this.ensureColumn('pipeline_events', 'node_id', 'TEXT')
     this.ensureColumn('pipeline_events', 'scope_key', 'TEXT')
     this.ensureColumn('pipeline_events', 'schema_version', 'INTEGER NOT NULL DEFAULT 1')
+    // R5（§3）：`approvals` 归属列（幂等：`ensureColumn` 内部先 `pragma_table_info` 判存在性，
+    // 只 `ALTER TABLE ADD COLUMN`，**不重建表**，所以旧库重复执行也安全）
+    this.ensureColumn('approvals', 'agent_session_id', 'TEXT')
+    try {
+      this.db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(agent_session_id, created_at)',
+      )
+    } catch (err) {
+      console.error('[Paper Factory] approvals(agent_session_id) 建索引失败:', err)
+    }
     try {
       this.db.exec(
         'CREATE INDEX IF NOT EXISTS idx_pipeline_events_seq ON pipeline_events(pipeline_id, seq)',
@@ -725,17 +742,21 @@ export class PaperFactoryDb {
   }
 
   insertApproval(
-    entry: Omit<ApprovalRow, 'decision' | 'scope' | 'decided_by' | 'decided_at'>,
+    entry: Omit<ApprovalRow, 'decision' | 'scope' | 'decided_by' | 'decided_at'> & {
+      /** R5（§3）：归属会话；缺省 `null`（旧调用点不传 → 只能在 run 级端点看到） */
+      agent_session_id?: string | null
+    },
   ): void {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO approvals
-         (approval_id, pipeline_id, node_id, step_id, tool_call_id, kind, payload_json, justification, matched_rule, signature, created_at, expires_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+         (approval_id, pipeline_id, agent_session_id, node_id, step_id, tool_call_id, kind, payload_json, justification, matched_rule, signature, created_at, expires_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         sqlStr(entry.approval_id),
         sqlStr(entry.pipeline_id, ''),
+        sqlOptStr(entry.agent_session_id ?? null),
         sqlStr(entry.node_id, ''),
         sqlOptStr(entry.step_id ?? null),
         sqlStr(entry.tool_call_id, ''),
@@ -773,6 +794,36 @@ export class PaperFactoryDb {
     return this.db
       .prepare(`SELECT * FROM approvals WHERE pipeline_id = ? ORDER BY created_at ASC LIMIT ?`)
       .all(pipelineId, Math.max(1, limit)) as unknown as ApprovalRow[]
+  }
+
+  /**
+   * R5（§3）· 会话级审批查询（按 `agent_session_id` 精确匹配）。
+   *
+   * 注意：**旧数据（`agent_session_id IS NULL`）不会出现在这里** —— 它们只能在 run 级端点
+   * （`listApprovals(pipelineId)`）查到，这是有意的兼容策略，避免旧审批被误归属到某个新会话。
+   */
+  listApprovalsBySession(sessionId: string, limit = 200): ApprovalRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM approvals WHERE agent_session_id = ? ORDER BY created_at ASC LIMIT ?`,
+      )
+      .all(sessionId, Math.max(1, limit)) as unknown as ApprovalRow[]
+  }
+
+  /** R5（§3）：按 id 取单条审批（会话级决策端点用它做归属校验） */
+  getApproval(approvalId: string): ApprovalRow | null {
+    const row = this.db.prepare(`SELECT * FROM approvals WHERE approval_id = ?`).get(approvalId)
+    return (row as unknown as ApprovalRow | undefined) ?? null
+  }
+
+  /** R5（§3）：某会话未决审批数（UI 角标用） */
+  countPendingApprovalsBySession(sessionId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM approvals WHERE agent_session_id = ? AND decision IS NULL`,
+      )
+      .get(sessionId) as unknown as { c?: number } | undefined
+    return Number(row?.c ?? 0) || 0
   }
 
   runTransaction(fn: () => void): void {

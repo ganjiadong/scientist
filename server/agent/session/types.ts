@@ -123,7 +123,15 @@ export interface SessionMessageInput {
 
 /** 会话事件（R4 接到 WS；R3 只经 `emit` 透出，默认丢弃） */
 export interface AgentSessionEvent {
-  type: 'session_created' | 'session_status' | 'turn_started' | 'turn_finished' | 'message_appended' | 'error'
+  type:
+    | 'session_created'
+    | 'session_status'
+    | 'turn_started'
+    | 'turn_finished'
+    /** R5（§1）：manual 闸门落 checkpoint，等人工放行 */
+    | 'awaiting_input'
+    | 'message_appended'
+    | 'error'
   session_id: string
   at: string
   payload?: Record<string, unknown>

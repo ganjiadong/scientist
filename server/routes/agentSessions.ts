@@ -12,9 +12,14 @@
  *   POST   /:id/stop                         `{kill_container_procs?:bool}`
  *   POST   /:id/restart                      `{keep_transcript?:bool, clean_workspace?:bool}`
  *   POST   /:id/input                        `{text, kind}` → `{queued, drained_at, ...}`
- *   GET    /:id/approvals                    该会话的待审批（**R5 实现审批归属**，本轮空数组占位）
+ *   PATCH  /:id/mode                         `{execution_mode}`（`auto|manual|null=继承 run`）        ← R5
+ *   PATCH  /:id/profile                      `{runtime_profile}`（`yolo|strict|legacy|readonly|null`） ← R5
+ *   GET    /:id/approvals                    该会话的审批（按 `agent_session_id` 过滤）               ← R5
+ *   POST   /:id/approvals/:approvalId/decision  放行/拒绝（内部复用 run 级决策逻辑）                  ← R5
  *
  * 错误码约定：400 = 请求形状不对；404 = 会话/动作不存在；409 = 状态机不允许；422 = 值域非法；429 = 并发超限。
+ * 档位只允许收紧：`PATCH /:id/profile` 想放宽时返回 200 + `warning: 'profile_cannot_be_loosened'`，
+ * 生效值仍是 run 级那一份（改不动安全边界，只能改 env）。
  */
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { SESSION_STATUSES, SessionLifecycleError, type SessionAction } from '../agent/session/lifecycle'
@@ -258,15 +263,88 @@ export function createAgentSessionsRouter(manager: AgentSessionManager): express
   })
 
   // ---------------------------------------------------------------------------
-  // 审批（R5）
+  // R5（§1 / §4）· 会话级执行模式与档位
   // ---------------------------------------------------------------------------
 
+  /** `PATCH /:id/mode`：`{execution_mode: 'auto'|'manual'|null}`（null = 继承 run） */
+  router.patch('/:id/mode', (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      if (!('execution_mode' in body)) {
+        throw badRequest('execution_mode 必填（null = 继承 run 的 execution_mode）')
+      }
+      const raw = body.execution_mode
+      const mode = raw === null || raw === undefined ? null : String(raw).trim()
+      const session = manager.setExecutionMode(req.params.id, mode)
+      res.status(200).json({ session })
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  /** `PATCH /:id/profile`：`{runtime_profile: 'yolo'|'strict'|'legacy'|'readonly'|null}` */
+  router.patch('/:id/profile', (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      if (!('runtime_profile' in body)) {
+        throw badRequest('runtime_profile 必填（null = 继承 run 的档位）')
+      }
+      const raw = body.runtime_profile
+      const name = raw === null || raw === undefined ? null : String(raw).trim()
+      const result = manager.setRuntimeProfile(req.params.id, name)
+      res.status(200).json({
+        session: result.session,
+        // R5（§4）：放宽被拒时明确回一条告警码（生效值恒不宽于 run 级）
+        ...(result.warning ? { warning: result.warning } : {}),
+      })
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  // ---------------------------------------------------------------------------
+  // R5（§3）· 审批归属到会话
+  // ---------------------------------------------------------------------------
+
+  /**
+   * `GET /:id/approvals?status=pending|all`
+   *
+   * 只返回**归属到该会话**的审批（`approvals.agent_session_id = :id`）。
+   * 旧数据（`agent_session_id IS NULL`）仍能在 run 级端点（`GET /pipelines/:runId/approvals`）查到。
+   */
   router.get('/:id/approvals', (req, res, next) => {
     try {
-      manager.requireSession(req.params.id)
-      // TODO(R5)：审批归属到会话需要 `agent_approvals.session_id`（§7 权限与审计模型）。
-      // 本轮先返回空数组保证前端契约稳定，R5 再按 `approval.session_id` 过滤。
-      res.json({ items: [], pending: 0, session_id: req.params.id })
+      const statusRaw = optionalString(req.query.status)
+      if (statusRaw && statusRaw !== 'pending' && statusRaw !== 'all') {
+        throw invalidValue(`非法的 status: ${statusRaw}（允许 pending / all）`)
+      }
+      const listed = manager.listApprovals(req.params.id, {
+        ...(statusRaw ? { status: statusRaw as 'pending' | 'all' } : {}),
+      })
+      res.json({ ...listed, status: statusRaw ?? 'all' })
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  /** `POST /:id/approvals/:approvalId/decision`：`{choice, note?}`（choice ∈ 四种，语义同 run 级） */
+  router.post('/:id/approvals/:approvalId/decision', (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const choice = body.choice
+      if (choice === undefined || choice === null || String(choice).trim() === '') {
+        throw badRequest(
+          'choice 必填（allow_once / allow_for_run / allow_rule / deny）',
+        )
+      }
+      const note = optionalString(body.note)
+      const decided = manager.decideApproval(
+        req.params.id,
+        req.params.approvalId,
+        String(choice).trim(),
+        note ?? undefined,
+      )
+      res.status(200).json({ ...decided })
     } catch (err) {
       sendError(res, err, next)
     }

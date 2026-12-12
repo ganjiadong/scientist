@@ -281,6 +281,28 @@ export class AgentSessionRegistry {
     return next
   }
 
+  /**
+   * R5（§1 / §4）· 会话级配置修补（`execution_mode` / `runtime_profile`）。
+   *
+   * 语义与规格书一致：**`null` = 继承 run 级**，不是「关掉」。只写这两列 + `updated_at`，
+   * 不碰状态机与 usage（避免 patch 与 turn 落库互相覆盖）。
+   */
+  patch(
+    id: string,
+    patch: { executionMode?: string | null; runtimeProfile?: string | null },
+  ): AgentSessionRecord | null {
+    const current = this.load(id)
+    if (!current) return null
+    const next: AgentSessionRecord = {
+      ...current,
+      ...(patch.executionMode !== undefined ? { execution_mode: patch.executionMode } : {}),
+      ...(patch.runtimeProfile !== undefined ? { runtime_profile: patch.runtimeProfile } : {}),
+      updated_at: this.now(),
+    }
+    this.db.updateAgentSession(sessionRowOf(next))
+    return next
+  }
+
   updateUsage(id: string, delta: Partial<SessionUsage> | null | undefined): AgentSessionRecord | null {
     const current = this.load(id)
     if (!current) return null
