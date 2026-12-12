@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   Boxes,
+  Bot,
   FileCode2,
   FolderArchive,
   Loader2,
@@ -45,7 +46,9 @@ import type {
 } from '../api/types'
 import FileExplorer from '../components/FileExplorer'
 import StatusBadge from '../components/StatusBadge'
+import AgentConsolePanel from '../components/AgentConsole/AgentConsolePanel'
 import TerminalLogViewer from '../components/TerminalLogViewer'
+import InteractiveTerminal from '../components/InteractiveTerminal'
 import type { ToastApi } from '../components/Toast'
 import { cx, formatBytes, stripLineNumbers } from '../lib/format'
 
@@ -62,6 +65,8 @@ export interface ExperimentWorkbenchPageProps {
 }
 
 type LeftTab = 'files' | 'share'
+/** R6：右栏页签（任务日志 / 交互终端 / Agent 控制台） */
+type RightTab = 'logs' | 'terminal' | 'agent'
 
 function sourceLabel(sourceRole?: string | null): string {
   if (!sourceRole || sourceRole === 'terminal') return '手动终端'
@@ -83,6 +88,7 @@ export function ExperimentWorkbenchPage({
   const [tasks, setTasks] = useState<ExecTaskView[]>([])
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
   const [tab, setTab] = useState<LeftTab>('files')
+  const [rightTab, setRightTab] = useState<RightTab>('logs')
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -558,6 +564,42 @@ export function ExperimentWorkbenchPage({
 
         {/* 右栏：docker exec 控制台与实时终端 */}
         <div className="flex min-w-0 flex-1 flex-col gap-2 p-2">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-panel p-1">
+            <button
+              type="button"
+              className={cx('tab', rightTab === 'logs' && 'tab-active')}
+              onClick={() => setRightTab('logs')}
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+              任务日志
+            </button>
+            <button
+              type="button"
+              className={cx('tab', rightTab === 'terminal' && 'tab-active')}
+              onClick={() => setRightTab('terminal')}
+            >
+              <TerminalSquare className="h-3.5 w-3.5" />
+              交互终端
+            </button>
+            <button
+              type="button"
+              className={cx('tab', rightTab === 'agent' && 'tab-active')}
+              onClick={() => setRightTab('agent')}
+            >
+              <Bot className="h-3.5 w-3.5" />
+              Agent
+            </button>
+            <span className="ml-auto text-[10px] text-ink-500">
+              {rightTab === 'agent'
+                ? '该项目下全部 Agent 会话（含 standalone 调试会话）'
+                : rightTab === 'terminal'
+                  ? '容器内真 PTY（需开启 PAPER_FACTORY_TERMINAL_ENABLED）'
+                  : 'docker exec 任务的实时输出'}
+            </span>
+          </div>
+
+          {rightTab === 'logs' && (
+            <>
           <div className="card space-y-1.5 px-2.5 py-2">
             <div className="flex items-center gap-1.5">
               <TerminalSquare className="h-3.5 w-3.5 text-sky-400" />
@@ -656,6 +698,25 @@ export function ExperimentWorkbenchPage({
           <div className="min-h-0 flex-1">
             <TerminalLogViewer taskId={activeTaskId} command={activeTask?.command} />
           </div>
+            </>
+          )}
+
+          {rightTab === 'terminal' && (
+            <div className="min-h-0 flex-1">
+              <InteractiveTerminal
+                sessionId={activeSessionId ?? ''}
+                containerReady={containerStatus === 'running'}
+              />
+            </div>
+          )}
+
+          {rightTab === 'agent' && (
+            <AgentConsolePanel
+              projectId={projectId}
+              containerSessionId={activeSessionId}
+              className="min-h-0 flex-1"
+            />
+          )}
         </div>
       </div>
     </div>

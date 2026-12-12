@@ -1,0 +1,198 @@
+/**
+ * R6 · `/api/v1/agent-sessions` 控制面前端封装（会话列表 / 详情 / transcript / 生命周期 /
+ * 输入 / 审批 + 事件流 WS 地址）。
+ *
+ * 边界：按本轮约定**不改** `api/index.ts`（另一个子代理正在改它），因此这里自带一份
+ * 端点表与 ws/wss 地址拼装，写法对齐 `api/terminal.ts`。
+ *
+ * 字段名一律用后端的 snake_case（`server/routes/agentSessions.ts` 为准），不在前端做二次映射。
+ */
+import { request } from './client'
+import type {
+  AgentSessionActionResponse,
+  AgentSessionApprovalsResponse,
+  AgentSessionCreatePayload,
+  AgentSessionCreateResponse,
+  AgentSessionInputKind,
+  AgentSessionInputResponse,
+  AgentSessionListResponse,
+  AgentSessionMessagesResponse,
+  AgentSessionRestartResponse,
+  AgentSessionStopResponse,
+  AgentSessionView,
+} from './types'
+
+export const AGENT_SESSIONS_BASE = '/api/v1/agent-sessions'
+
+/**
+ * R5 的 `PATCH /:id/mode` 与 `PATCH /:id/profile` 尚未在
+ * `server/routes/agentSessions.ts` 落地（该文件当前只注册了 `/:id/:action` 的 POST 动作）。
+ * 端点就绪后把这里改成 `true` 即可让 `SessionToolbar` 的「模式 / 档位」下拉出现，
+ * 无需改动组件逻辑（组件侧只做 `AGENT_SESSION_MODE_ENDPOINTS_READY && ...` 判断）。
+ */
+export const AGENT_SESSION_MODE_ENDPOINTS_READY = false
+
+export interface AgentSessionListParams {
+  pipelineId?: string | null
+  projectId?: string | null
+  status?: string | null
+  limit?: number
+}
+
+/** `GET /api/v1/agent-sessions`（摘要，不含 transcript） */
+export function listAgentSessions(
+  params: AgentSessionListParams = {},
+): Promise<AgentSessionListResponse> {
+  return request<AgentSessionListResponse>(AGENT_SESSIONS_BASE, {
+    query: {
+      pipeline_id: params.pipelineId ?? undefined,
+      project_id: params.projectId ?? undefined,
+      status: params.status ?? undefined,
+      limit: params.limit ?? undefined,
+    },
+  })
+}
+
+/** `GET /api/v1/agent-sessions/:id`（含 usage / 状态 / `allowed_actions`） */
+export function getAgentSession(sessionId: string): Promise<AgentSessionView> {
+  return request<AgentSessionView>(`${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}`)
+}
+
+/** `GET /api/v1/agent-sessions/:id/messages?before_seq=&limit=`（默认 100，上限 500） */
+export function fetchAgentSessionMessages(
+  sessionId: string,
+  options: { beforeSeq?: number | null; limit?: number } = {},
+): Promise<AgentSessionMessagesResponse> {
+  return request<AgentSessionMessagesResponse>(
+    `${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/messages`,
+    {
+      query: {
+        before_seq: options.beforeSeq ?? undefined,
+        limit: options.limit ?? 100,
+      },
+    },
+  )
+}
+
+/** `POST /api/v1/agent-sessions`（`mode:'standalone'` = 脱离编排） */
+export function createAgentSession(
+  payload: AgentSessionCreatePayload,
+): Promise<AgentSessionCreateResponse> {
+  return request<AgentSessionCreateResponse>(AGENT_SESSIONS_BASE, {
+    method: 'POST',
+    json: payload,
+  })
+}
+
+function postAction<T>(sessionId: string, action: string, body?: unknown): Promise<T> {
+  return request<T>(`${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/${action}`, {
+    method: 'POST',
+    ...(body === undefined ? {} : { json: body }),
+  })
+}
+
+/** `POST /:id/start`（`{resume:true}` = 用现有 transcript 续跑） */
+export function startAgentSession(
+  sessionId: string,
+  options: { resume?: boolean } = {},
+): Promise<AgentSessionActionResponse> {
+  return postAction<AgentSessionActionResponse>(sessionId, 'start', {
+    resume: options.resume ?? false,
+  })
+}
+
+/** `POST /:id/pause`（当前 turn 结束后才真的 `paused`，不硬杀） */
+export function pauseAgentSession(sessionId: string): Promise<AgentSessionActionResponse> {
+  return postAction<AgentSessionActionResponse>(sessionId, 'pause')
+}
+
+/** `POST /:id/resume` */
+export function resumeAgentSession(sessionId: string): Promise<AgentSessionActionResponse> {
+  return postAction<AgentSessionActionResponse>(sessionId, 'resume')
+}
+
+/** `POST /:id/stop`（`kill_container_procs` 会 abort 当前 turn 并清理容器内进程组） */
+export function stopAgentSession(
+  sessionId: string,
+  options: { killContainerProcs?: boolean } = {},
+): Promise<AgentSessionStopResponse> {
+  return postAction<AgentSessionStopResponse>(sessionId, 'stop', {
+    kill_container_procs: options.killContainerProcs ?? false,
+  })
+}
+
+/** `POST /:id/restart`（派生新会话；`keep_transcript` 复制历史消息） */
+export function restartAgentSession(
+  sessionId: string,
+  options: { keepTranscript?: boolean; cleanWorkspace?: boolean } = {},
+): Promise<AgentSessionRestartResponse> {
+  return postAction<AgentSessionRestartResponse>(sessionId, 'restart', {
+    keep_transcript: options.keepTranscript ?? false,
+    clean_workspace: options.cleanWorkspace ?? false,
+  })
+}
+
+/** `POST /:id/input`（多轮 / 运行中插话，`kind` 缺省 `user_message`） */
+export function sendAgentSessionInput(
+  sessionId: string,
+  payload: { text: string; kind?: AgentSessionInputKind; inputId?: string },
+): Promise<AgentSessionInputResponse> {
+  return postAction<AgentSessionInputResponse>(sessionId, 'input', {
+    text: payload.text,
+    ...(payload.kind ? { kind: payload.kind } : {}),
+    ...(payload.inputId ? { input_id: payload.inputId } : {}),
+  })
+}
+
+/**
+ * R5 端点（未就绪，见 {@link AGENT_SESSION_MODE_ENDPOINTS_READY}）：`PATCH /:id/mode`。
+ * 现在就写好封装，端点落地后只需把开关改成 `true`。
+ */
+export function patchAgentSessionMode(
+  sessionId: string,
+  executionMode: string,
+): Promise<{ session: AgentSessionView }> {
+  return request<{ session: AgentSessionView }>(
+    `${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/mode`,
+    { method: 'PATCH', json: { execution_mode: executionMode } },
+  )
+}
+
+/** R5 端点（未就绪）：`PATCH /:id/profile` */
+export function patchAgentSessionProfile(
+  sessionId: string,
+  runtimeProfile: string | null,
+): Promise<{ session: AgentSessionView }> {
+  return request<{ session: AgentSessionView }>(
+    `${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/profile`,
+    { method: 'PATCH', json: { runtime_profile: runtimeProfile } },
+  )
+}
+
+/** `GET /:id/approvals`（服务端 R4 固定返回空数组；R5 按 `approval.session_id` 过滤） */
+export function fetchAgentSessionApprovals(
+  sessionId: string,
+): Promise<AgentSessionApprovalsResponse> {
+  return request<AgentSessionApprovalsResponse>(
+    `${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/approvals`,
+  )
+}
+
+/**
+ * `ws(s)://<host>/api/v1/agent-sessions/:id/events/ws?from_seq=N`
+ *
+ * `fromSeq` = 客户端已收到的最后一条 `seq`，服务端只回放 `seq > fromSeq` 的事件，
+ * 因此断线重连时把 `lastSeq` 传进来即可补齐缺口（`wsEvents.ts:129-141`）。
+ */
+export function agentSessionEventsSocketUrl(
+  sessionId: string,
+  fromSeq = 0,
+): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  const safeSeq = Number.isFinite(fromSeq) ? Math.max(0, Math.trunc(fromSeq)) : 0
+  return `${protocol}://${window.location.host}${AGENT_SESSIONS_BASE}/${encodeURIComponent(
+    sessionId,
+  )}/events/ws?from_seq=${safeSeq}`
+}
+
+export default listAgentSessions

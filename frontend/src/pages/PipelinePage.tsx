@@ -75,6 +75,7 @@ import type {
   ProjectDetailResponse,
 } from '../api/types'
 import FileExplorer from '../components/FileExplorer'
+import AgentConsolePanel from '../components/AgentConsole/AgentConsolePanel'
 import { Modal } from '../components/Modal'
 import TerminalLogViewer from '../components/TerminalLogViewer'
 import type { ToastApi } from '../components/Toast'
@@ -420,6 +421,47 @@ function StageBar({ progress }: { progress: PipelineProgressView }) {
 // ---------------------------------------------------------------------------
 // Agent 对话与成果精修 Tab
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// R6 · Agent 控制台（右侧栏折叠面板）
+// ---------------------------------------------------------------------------
+function AgentConsoleAside({ runId }: { runId: string }) {
+  const [open, setOpen] = useState(false)
+  if (!open) {
+    return (
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        title="打开「Agent 控制台」（会话列表 / 流式对话 / 工具调用 / 生命周期 / 容器终端）"
+        className="card flex w-8 shrink-0 flex-col items-center justify-center gap-1 px-0 py-2 text-[10px] text-ink-500 transition hover:text-sky-300"
+      >
+        <Bot className="h-3.5 w-3.5" />
+        <span className="tracking-widest [writing-mode:vertical-rl]">Agent 控制台</span>
+      </button>
+    )
+  }
+  return (
+    <div className="flex min-h-0 w-[430px] shrink-0 flex-col gap-2">
+      <div className="card flex items-center gap-1.5 px-2.5 py-1.5">
+        <Bot className="h-3.5 w-3.5 text-violet-400" />
+        <span className="text-[11px] font-medium text-ink-900">Agent 控制台</span>
+        <span className="text-[10px] text-ink-500">会话级控制面（R4）</span>
+        <button
+          type="button"
+          className="btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-[10px]"
+          onClick={() => setOpen(false)}
+          title="收起（会话 WS 进入 LRU 队列，最多保留 3 条）"
+        >
+          <ChevronRight className="h-3 w-3" />
+          收起
+        </button>
+      </div>
+      <div className="min-h-0 flex-1">
+        <AgentConsolePanel pipelineId={runId} />
+      </div>
+    </div>
+  )
+}
+
 function AgentChatTab({
   detail,
   selectedStepId,
@@ -490,6 +532,11 @@ function AgentChatTab({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
+      {/* R6：新控制台上线，本页签保留一个版本周期（round-06 §风险与回滚） */}
+      <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-snug text-amber-200">
+        旧对话页签：只对「已产出的 step」追问，不是实时会话。请改用右侧「Agent 控制台」
+        （流式对话 / 工具调用 / 生命周期按钮 / 容器内交互终端，支持运行中插话）。
+      </div>
       {/* 步骤选择器 */}
       <div className="card flex items-center gap-1.5 overflow-x-auto px-2 py-1.5">
         <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-ink-500">
@@ -2576,7 +2623,7 @@ export function PipelinePage({
                   className={cx('tab', centerTab === 'chat' && 'tab-active')}
                 >
                   <MessageSquare className="h-3.5 w-3.5" />
-                  Agent 对话与成果精修
+                  Agent 对话与成果精修 (旧)
                   {detail.status === 'awaiting_review' && (
                     <span className="ml-1 h-2 w-2 rounded-full bg-amber-400" />
                   )}
@@ -2693,6 +2740,9 @@ export function PipelinePage({
               }
               onResetAll={() => void switchModels({ reset: true }, '已重置全部会话覆盖')}
             />
+
+            {/* R6：右侧栏「Agent 控制台」折叠面板（与旧对话页签并列，删这一行即回滚） */}
+            <AgentConsoleAside runId={detail.id} />
           </div>
         </>
       ) : (

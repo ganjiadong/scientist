@@ -1192,3 +1192,202 @@ export interface ShareTransferResponse {
   remote_path?: string
   local_path?: string
 }
+
+// ---------------------------------------------------------------------------
+// R6 · Agent 会话控制台（`/api/v1/agent-sessions`，字段以 `server/routes/agentSessions.ts`
+//      + `server/agent/session/manager.ts` 的 `SessionView` 为准）
+// ---------------------------------------------------------------------------
+export type AgentSessionStatus =
+  | 'created'
+  | 'running'
+  | 'idle'
+  | 'awaiting_input'
+  | 'paused'
+  | 'stopped'
+  | 'failed'
+
+/** attached = 编排驱动；standalone = 脱离编排单独驱动 */
+export type AgentSessionMode = 'attached' | 'standalone'
+
+/** 控制面动作（`POST /:id/<action>`；与 `lifecycle.ts` 的 `SessionAction` 同集合） */
+export type AgentSessionAction = 'start' | 'resume' | 'pause' | 'stop' | 'restart' | 'input'
+
+export type AgentSessionInputKind = 'user_message' | 'system_note' | 'goal_update'
+
+export interface AgentSessionUsage {
+  input_tokens: number
+  output_tokens: number
+  tool_calls: number
+  wall_ms: number
+}
+
+export interface AgentSessionBudget {
+  max_tokens?: number | null
+  max_wall_ms?: number | null
+  max_tool_calls?: number | null
+}
+
+/** 会话视图（不含 transcript；`allowed_actions` 是按钮灰度的唯一真相） */
+export interface AgentSessionView {
+  session_id: string
+  id: string
+  pipeline_id: string | null
+  project_id: string
+  stage: number
+  role_id: string
+  node_id: string | null
+  scope_key: string | null
+  attempt_no: number | null
+  parent_session_id: string | null
+  mode: AgentSessionMode
+  status: AgentSessionStatus
+  execution_mode: string | null
+  runtime_profile: string | null
+  workspace_path: string | null
+  container_id: string | null
+  budget: AgentSessionBudget | null
+  usage: AgentSessionUsage
+  turn_count: number
+  created_at: string
+  updated_at: string
+  closed_at: string | null
+  /** `pause` 已请求但当前 turn 未收尾（不硬杀） */
+  pause_requested: boolean
+  in_flight: boolean
+  last_event_seq: number
+  allowed_actions: AgentSessionAction[]
+}
+
+export interface AgentSessionConcurrencySnapshot {
+  running?: number
+  max_concurrency?: number
+  queued?: number
+  [key: string]: unknown
+}
+
+export interface AgentSessionListResponse {
+  items: AgentSessionView[]
+  total: number
+  concurrency: AgentSessionConcurrencySnapshot
+}
+
+export interface AgentSessionMessageView {
+  message_id: string
+  seq: number
+  role: string
+  /** text | tool_call | tool_result | compaction | review_gate */
+  kind: string | null
+  content: string
+  created_at: string
+}
+
+export interface AgentSessionMessagesResponse {
+  session_id: string
+  items: AgentSessionMessageView[]
+  total: number
+  has_more: boolean
+  next_before_seq: number | null
+}
+
+export interface AgentSessionCreatePayload {
+  project_id: string
+  role_id: string
+  stage: number
+  /** attached 必填 */
+  pipeline_id?: string | null
+  node_id?: string | null
+  scope_key?: string | null
+  attempt_no?: number | null
+  mode?: AgentSessionMode
+  workspace_path?: string | null
+  container_id?: string | null
+  execution_mode?: string | null
+  runtime_profile?: string | null
+}
+
+export interface AgentSessionCreateResponse {
+  session: AgentSessionView
+}
+
+/** `POST /:id/input` 的返回（`deferred` = 当前 turn 的 drain 点生效） */
+export interface AgentSessionInputResponse {
+  session_id: string
+  input_id: string
+  kind: AgentSessionInputKind
+  queued: boolean
+  deferred: boolean
+  /** true = 因为这条输入立即开了一个 turn */
+  started_turn: boolean
+  drained_at: string | null
+  queue_length: number
+  status: AgentSessionStatus
+  action: 'input'
+}
+
+export interface AgentSessionActionResponse {
+  session: AgentSessionView
+  action: AgentSessionAction
+  /** 仅 `pause` 返回 */
+  pause_requested?: boolean
+}
+
+export interface AgentSessionStopResponse {
+  session: AgentSessionView
+  already_stopped: boolean
+  kill_container_procs: { killed: number; skipped: boolean; reason?: string } | null
+  action: 'stop'
+}
+
+export interface AgentSessionRestartResponse {
+  session: AgentSessionView
+  previous_session_id: string
+  copied_messages: number
+  workspace_reset: boolean
+  action: 'restart'
+}
+
+/** R5 才把审批归属到会话；当前服务端固定返回空数组 + `pending:0` */
+export interface AgentSessionApprovalsResponse {
+  items: ApprovalView[]
+  pending: number
+  session_id: string
+}
+
+// ---------------------------------------------------------------------------
+// R6 · 会话事件流 WS（`GET /api/v1/agent-sessions/:id/events/ws?from_seq=`）
+// 帧协议见 `server/agent/session/wsEvents.ts`
+// ---------------------------------------------------------------------------
+export interface AgentSessionSnapshotFrame {
+  type: 'snapshot'
+  session: AgentSessionView
+  last_seq: number
+}
+
+export interface AgentSessionEventFrame {
+  type: 'event'
+  seq: number
+  /** session_created | session_status | session_restarted | user_input_queued | turn_started | turn_finished | error | assistant_delta */
+  event_type: string
+  payload: Record<string, unknown>
+  at: string
+}
+
+export interface AgentSessionHeartbeatFrame {
+  type: 'heartbeat'
+  ts: number
+}
+
+export interface AgentSessionErrorFrame {
+  type: 'error'
+  message: string
+}
+
+export type AgentSessionServerFrame =
+  | AgentSessionSnapshotFrame
+  | AgentSessionEventFrame
+  | AgentSessionHeartbeatFrame
+  | AgentSessionErrorFrame
+
+export type AgentSessionClientFrame =
+  | { type: 'ping' }
+  | { type: 'subscribe'; from_seq: number }

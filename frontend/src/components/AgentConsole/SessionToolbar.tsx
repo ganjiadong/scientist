@@ -1,0 +1,270 @@
+import { useState } from 'react'
+import {
+  AlertTriangle,
+  Loader2,
+  Pause,
+  Play,
+  RotateCcw,
+  ShieldAlert,
+  Square,
+  Undo2,
+} from 'lucide-react'
+
+import {
+  AGENT_SESSION_MODE_ENDPOINTS_READY,
+  pauseAgentSession,
+  patchAgentSessionMode,
+  patchAgentSessionProfile,
+  restartAgentSession,
+  resumeAgentSession,
+  startAgentSession,
+  stopAgentSession,
+} from '../../api/agentSessions'
+import { errorText } from '../../api/client'
+import type {
+  AgentSessionAction,
+  AgentSessionApprovalsResponse,
+  AgentSessionView,
+} from '../../api/types'
+import { cx } from '../../lib/format'
+
+export interface SessionToolbarProps {
+  session: AgentSessionView
+  /** 动作返回的就是后端真值（不做本地乐观改写，直接覆盖） */
+  onSessionUpdated: (session: AgentSessionView) => void
+  approvals: AgentSessionApprovalsResponse | null
+  onRefreshApprovals?: () => void
+}
+
+const STATUS_STYLE: Record<string, string> = {
+  created: 'border-line bg-surface text-ink-500',
+  running: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300',
+  awaiting_input: 'border-amber-500/35 bg-amber-500/15 text-amber-300',
+  paused: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+  stopped: 'border-line bg-surface text-ink-500',
+  failed: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+}
+
+const EXECUTION_MODES = ['auto', 'manual']
+const RUNTIME_PROFILES = ['default', 'fast', 'careful']
+
+/**
+ * 生命周期工具条：start / pause / resume / stop / restart + 模式与档位下拉 + 审批徽标。
+ *
+ * 两条硬约束（`round-06` §交互细节）：
+ * 1. 按钮可用性**只**由后端的 `status` + `allowed_actions` 推导，本地不改写状态
+ *    （动作返回的 `session` 是后端真值，直接覆盖即可；失败就保持原样）；
+ * 2. 不把任何状态持久化到浏览器本地存储 —— 状态漂移的根源就是「本地记住了后端没记住的东西」。
+ *
+ * 模式 / 档位下拉依赖 R5 的 `PATCH /:id/mode` 与 `PATCH /:id/profile`，端点未就绪时
+ * 整体隐藏（见 `api/agentSessions.ts` 的 `AGENT_SESSION_MODE_ENDPOINTS_READY`）。
+ */
+export function SessionToolbar({
+  session,
+  onSessionUpdated,
+  approvals,
+  onRefreshApprovals,
+}: SessionToolbarProps) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [showApprovals, setShowApprovals] = useState(false)
+
+  const allowed = (action: AgentSessionAction) => session.allowed_actions.includes(action)
+  const running = session.status === 'running' || session.in_flight
+  const pendingApprovals = approvals?.pending ?? 0
+
+  const run = async (label: string, task: () => Promise<AgentSessionView>) => {
+    setBusy(label)
+    setError(null)
+    try {
+      onSessionUpdated(await task())
+    } catch (caught) {
+      setError(errorText(caught))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const onStop = () => {
+    if (running || session.in_flight) {
+      const ok = window.confirm(
+        `会话正在运行（${session.status}）。停止会 abort 当前 turn 并丢弃未落库的输出，确定继续？`,
+      )
+      if (!ok) return
+    }
+    void run('stop', async () => (await stopAgentSession(session.session_id)).session)
+  }
+
+  const onPause = () => {
+    void run('pause', async () => (await pauseAgentSession(session.session_id)).session)
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-1">
+        <span className={cx('chip font-mono text-[10px]', STATUS_STYLE[session.status] ?? 'border-line bg-surface text-ink-500')}>
+          <span className="h-1.5 w-1.5 rounded-full bg-current" />
+          {session.status}
+        </span>
+        {session.pause_requested && (
+          <span className="chip border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-200">
+            暂停已请求
+          </span>
+        )}
+        {session.in_flight && (
+          <span className="chip border-sky-500/35 bg-sky-500/15 text-[10px] text-sky-300">
+            turn 进行中 #{session.turn_count}
+          </span>
+        )}
+
+        <button
+          type="button"
+          className="btn btn-primary !py-1"
+          disabled={!allowed('start') || busy !== null}
+          title="POST /:id/start（resume:false）"
+          onClick={() =>
+            void run('start', async () => (await startAgentSession(session.session_id, { resume: false })).session)
+          }
+        >
+          {busy === 'start' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+          启动
+        </button>
+        <button
+          type="button"
+          className="btn !py-1"
+          disabled={!allowed('resume') || busy !== null}
+          title="POST /:id/resume（paused / awaiting_input → running）"
+          onClick={() =>
+            void run('resume', async () => (await resumeAgentSession(session.session_id)).session)
+          }
+        >
+          {busy === 'resume' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Undo2 className="h-3 w-3" />}
+          恢复
+        </button>
+        <button
+          type="button"
+          className="btn !py-1"
+          disabled={!allowed('pause') || busy !== null}
+          title="POST /:id/pause（不硬杀：当前 turn 结束后才进 paused）"
+          onClick={onPause}
+        >
+          {busy === 'pause' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Pause className="h-3 w-3" />}
+          暂停
+        </button>
+        <button
+          type="button"
+          className="btn btn-danger !py-1"
+          disabled={!allowed('stop') || busy !== null}
+          title="POST /:id/stop（running 时二次确认）"
+          onClick={onStop}
+        >
+          {busy === 'stop' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
+          停止
+        </button>
+        <button
+          type="button"
+          className="btn !py-1"
+          disabled={!allowed('restart') || busy !== null}
+          title="POST /:id/restart（派生新会话，默认不复制 transcript）"
+          onClick={() =>
+            void run('restart', async () => (await restartAgentSession(session.session_id)).session)
+          }
+        >
+          {busy === 'restart' ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
+          重启
+        </button>
+
+        {AGENT_SESSION_MODE_ENDPOINTS_READY && (
+          <>
+            {/* R5 端点就绪后才会渲染（当前 `server/routes/agentSessions.ts` 还没注册 PATCH） */}
+            <select
+              className="input !w-24 !py-0.5 font-mono text-[10px]"
+              value={session.execution_mode ?? ''}
+              disabled={busy !== null}
+              title="PATCH /:id/mode（R5）"
+              onChange={(event) => {
+                const next = event.target.value
+                void run('mode', async () => (await patchAgentSessionMode(session.session_id, next)).session)
+              }}
+            >
+              <option value="">继承 run</option>
+              {EXECUTION_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {mode}
+                </option>
+              ))}
+            </select>
+            <select
+              className="input !w-24 !py-0.5 font-mono text-[10px]"
+              value={session.runtime_profile ?? ''}
+              disabled={busy !== null}
+              title="PATCH /:id/profile（R5）"
+              onChange={(event) => {
+                const next = event.target.value
+                void run('profile', async () => (await patchAgentSessionProfile(session.session_id, next || null)).session)
+              }}
+            >
+              <option value="">继承 run</option>
+              {RUNTIME_PROFILES.map((profile) => (
+                <option key={profile} value={profile}>
+                  {profile}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
+
+        <button
+          type="button"
+          className={cx(
+            'btn !py-1',
+            pendingApprovals > 0 && 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+          )}
+          title="GET /:id/approvals（R5 前服务端固定返回 0）"
+          onClick={() => {
+            setShowApprovals((value) => !value)
+            onRefreshApprovals?.()
+          }}
+        >
+          <ShieldAlert className="h-3 w-3" />
+          审批
+          <span className="font-mono tabular-nums">{pendingApprovals}</span>
+        </button>
+
+        <span className="ml-auto font-mono text-[10px] text-ink-500">
+          {session.mode} · turn {session.turn_count} · seq {session.last_event_seq}
+        </span>
+      </div>
+
+      {showApprovals && (
+        <div className="rounded-md border border-line bg-surface/60 px-2 py-1.5 text-[10px] text-ink-500">
+          {approvals && approvals.items.length > 0 ? (
+            <ul className="space-y-1">
+              {approvals.items.map((item) => (
+                <li key={item.approval_id} className="flex items-center gap-1.5">
+                  <span className="chip border-line bg-panel !px-1 font-mono text-[9px]">{item.kind}</span>
+                  <span className="truncate font-mono">{item.tool_call_id}</span>
+                  <span className="ml-auto shrink-0">{item.status}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <span>
+              该会话暂无待审批。R4 的 `GET /:id/approvals` 目前固定返回空数组（R5 才按
+              `approval.session_id` 归属），放行/拒绝入口仍走任务的「策略」页签。
+            </span>
+          )}
+        </div>
+      )}
+
+      {error && (
+        <div className="flex items-start gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+          <span className="min-w-0 flex-1 break-all">{error}</span>
+        </div>
+      )}
+    </div>
+  )
+}
+
+export default SessionToolbar
