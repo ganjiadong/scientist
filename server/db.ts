@@ -93,6 +93,25 @@ export interface ApprovalRow {
   decided_at: string | null
 }
 
+/**
+ * R2（`terminal_sessions`）：交互式终端会话审计行。
+ * 开 → `insertTerminalSession`；关 → `updateTerminalSession`（补 `closed_at` / `close_reason` / `bytes_*`）。
+ */
+export interface TerminalSessionDbRow {
+  id: string
+  session_id: string
+  container_id: string
+  exec_id: string | null
+  client_ip: string | null
+  cols: number | null
+  rows: number | null
+  bytes_in: number
+  bytes_out: number
+  opened_at: string
+  closed_at: string | null
+  close_reason: string | null
+}
+
 function newLocalId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
 }
@@ -535,6 +554,31 @@ export class PaperFactoryDb {
       )
     } catch (err) {
       console.error('[Paper Factory] pipeline_events(seq) 建索引失败:', err)
+    }
+    // R2（§3）：交互式终端会话审计表（幂等；不动任何既有表）
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS terminal_sessions (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          container_id TEXT NOT NULL,
+          exec_id TEXT,
+          client_ip TEXT,
+          cols INTEGER,
+          rows INTEGER,
+          bytes_in INTEGER NOT NULL DEFAULT 0,
+          bytes_out INTEGER NOT NULL DEFAULT 0,
+          opened_at TEXT NOT NULL,
+          closed_at TEXT,
+          close_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_terminal_sessions_session
+          ON terminal_sessions(session_id, opened_at);
+        CREATE INDEX IF NOT EXISTS idx_terminal_sessions_open
+          ON terminal_sessions(closed_at);
+      `)
+    } catch (err) {
+      console.error('[Paper Factory] terminal_sessions 建表失败:', err)
     }
   }
 
@@ -2236,6 +2280,66 @@ export class PaperFactoryDb {
       })),
       approvals_pending: Number(pending?.c ?? 0),
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // R2（§3）：交互式终端会话审计（`terminal_sessions`）
+  // -------------------------------------------------------------------------
+
+  insertTerminalSession(row: TerminalSessionDbRow): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO terminal_sessions
+         (id, session_id, container_id, exec_id, client_ip, cols, rows, bytes_in, bytes_out, opened_at, closed_at, close_reason)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        sqlStr(row.id, newLocalId('term')),
+        sqlStr(row.session_id, ''),
+        sqlStr(row.container_id, ''),
+        sqlOptStr(row.exec_id ?? null),
+        sqlOptStr(row.client_ip ?? null),
+        sqlOptNum(row.cols ?? null),
+        sqlOptNum(row.rows ?? null),
+        sqlNum(row.bytes_in, 0),
+        sqlNum(row.bytes_out, 0),
+        sqlStr(row.opened_at, new Date().toISOString()),
+        sqlOptStr(row.closed_at ?? null),
+        sqlOptStr(row.close_reason ?? null),
+      )
+  }
+
+  updateTerminalSession(row: TerminalSessionDbRow): void {
+    this.db
+      .prepare(
+        `UPDATE terminal_sessions
+            SET container_id = ?, exec_id = ?, client_ip = ?, cols = ?, rows = ?,
+                bytes_in = ?, bytes_out = ?, closed_at = ?, close_reason = ?
+          WHERE id = ?`,
+      )
+      .run(
+        sqlStr(row.container_id, ''),
+        sqlOptStr(row.exec_id ?? null),
+        sqlOptStr(row.client_ip ?? null),
+        sqlOptNum(row.cols ?? null),
+        sqlOptNum(row.rows ?? null),
+        sqlNum(row.bytes_in, 0),
+        sqlNum(row.bytes_out, 0),
+        sqlOptStr(row.closed_at ?? null),
+        sqlOptStr(row.close_reason ?? null),
+        sqlStr(row.id, ''),
+      )
+  }
+
+  listOpenTerminalSessions(limit = 100): TerminalSessionDbRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM terminal_sessions
+          WHERE closed_at IS NULL
+          ORDER BY opened_at DESC
+          LIMIT ?`,
+      )
+      .all(Math.max(1, limit)) as unknown as TerminalSessionDbRow[]
   }
 
   close(): void {

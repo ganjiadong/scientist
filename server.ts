@@ -2,6 +2,8 @@ import http from 'node:http'
 import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import type { Duplex } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { WebSocketServer, WebSocket } from 'ws'
 import { AGENT_GROUP_VIEWS, AGENT_ROLES, AGENT_STAGE_VIEWS, DEFAULT_BINDING_KEY, ROLE_MAP } from './server/roles'
@@ -10,6 +12,10 @@ import { testLlmConnectivity } from './server/llmClient'
 import { DynamicIpFilter } from './server/security'
 import { HttpError, REDACTED_MARKER, ScientistStore } from './server/store'
 import { isApprovalChoice } from './server/policy/approvals'
+import { DockerSocketClient } from './server/terminal/dockerSocket'
+import type { OpenTerminalResult, TerminalError } from './server/terminal/session'
+import { clampDim, TerminalRegistry } from './server/terminal/session'
+import { handleTerminalUpgrade, isTerminalEnabled, TERMINAL_ENABLED_ENV } from './server/terminal/upgrade'
 import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
@@ -49,6 +55,16 @@ const HOST = process.env.HOST || '0.0.0.0'
 
 const store = new ScientistStore()
 const ipFilter = new DynamicIpFilter(store.dataDir)
+
+// R2（round-02）：容器内交互式终端。默认关闭（`PAPER_FACTORY_TERMINAL_ENABLED=0`），
+// 关闭时 upgrade 一律 404 + destroy，且不建立任何 Docker socket 连接。
+const terminalDocker = new DockerSocketClient()
+const terminalRegistry = new TerminalRegistry({
+  docker: terminalDocker,
+  insertRow: (row) => store.db.insertTerminalSession(row),
+  updateRow: (row) => store.db.updateTerminalSession(row),
+  log: (message) => console.log(message),
+})
 
 function createApiRouter(): express.Router {
   const router = express.Router()
@@ -998,6 +1014,24 @@ async function startServer(): Promise<void> {
       })
       return
     }
+    // R2（§5.2）：容器内交互式终端；开关关闭时该路径一律 404 + destroy（不泄露端点存在）
+    const terminalHandled = handleTerminalUpgrade({
+      pathname: url.pathname,
+      enabled: isTerminalEnabled(),
+      socket,
+      resolveContainerId: (sessionId) => {
+        const session = store.sessions.get(sessionId)
+        const containerId = session?.container_id
+        return typeof containerId === 'string' && containerId.length > 0 ? containerId : null
+      },
+      accept: (sessionId, containerId) => {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          handleTerminalSocket(ws, sessionId, containerId, url, ipFilter.resolveClientIp(req))
+        })
+      },
+      log: (message) => console.log(message),
+    })
+    if (terminalHandled) return
     socket.destroy()
   })
 
@@ -1027,6 +1061,12 @@ async function startServer(): Promise<void> {
     if (shuttingDown) return
     shuttingDown = true
     console.log(`[Paper Factory] Received ${signal} (pid=${process.pid}), shutting down...`)
+    // R2：关闭时统一 terminate 所有终端 exec（温和 exit\n → 关流，不触碰容器）
+    try {
+      terminalRegistry.shutdownAll('server_shutdown')
+    } catch (err) {
+      console.error('[Paper Factory] 关闭终端会话失败:', err)
+    }
     const forceTimer = setTimeout(() => {
       ipFilter.stopWatcher()
       store.close()
@@ -1071,7 +1111,173 @@ async function startServer(): Promise<void> {
     console.log(
       `[Paper Factory] Server listening on http://${HOST}:${PORT} (pid=${process.pid}, storageRoot=${store.storageLayout.storage_root})`,
     )
+    console.log(
+      isTerminalEnabled()
+        ? `[Paper Factory] 交互终端: 已启用（${TERMINAL_ENABLED_ENV}=${process.env[TERMINAL_ENABLED_ENV] ?? '1'}, dockerSocket=${terminalDocker.socketPath}）`
+        : `[Paper Factory] 交互终端: 已关闭（${TERMINAL_ENABLED_ENV}=0，/api/v1/sessions/:id/terminal/ws 返回 404）`,
+    )
   })
+}
+
+/**
+ * R2（§5.2）：`/api/v1/sessions/:sessionId/terminal/ws` 的帧协议实现。
+ *
+ * 下行：`ready` / `data` / `exit` / `error` / `heartbeat`（心跳沿用 `handleTaskLogSocket` 的 15s 风格）
+ * 上行：`input` / `resize` / `ping`
+ *
+ * `data` 用 `StringDecoder` 解码：PTY 输出按字节切，直接 `toString` 会把多字节 UTF-8 字符劈成两半。
+ */
+function handleTerminalSocket(
+  ws: WebSocket,
+  sessionId: string,
+  containerId: string,
+  url: URL,
+  clientIp: string,
+): void {
+  const cols = clampDim(url.searchParams.get('cols'), 80)
+  const rows = clampDim(url.searchParams.get('rows'), 24)
+  const decoder = new StringDecoder('utf8')
+  let termId: string | null = null
+  let stream: Duplex | null = null
+  let closed = false
+
+  const send = (payload: Record<string, unknown>): void => {
+    if (ws.readyState !== WebSocket.OPEN) return
+    try {
+      ws.send(JSON.stringify(payload))
+    } catch {
+      /* ignore send on closing socket */
+    }
+  }
+
+  const fail = (message: string, closeCode = 4400): void => {
+    send({ type: 'error', message })
+    try {
+      ws.close(closeCode, message.slice(0, 100))
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const heartbeat = setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) send({ type: 'heartbeat', ts: Date.now() })
+  }, 15000)
+
+  /** WS 断开（或初始化失败）时收尾：关 exec，心跳停止；**不触碰容器**。 */
+  const teardown = (reason: string): void => {
+    if (closed) return
+    closed = true
+    clearInterval(heartbeat)
+    const current = termId
+    termId = null
+    stream = null
+    if (current) terminalRegistry.close(current, reason)
+  }
+
+  ws.on('close', () => teardown('client_closed'))
+  ws.on('error', () => teardown('client_error'))
+
+  ws.on('message', (raw) => {
+    const current = termId
+    if (!current) return
+    let frame: { type?: string; data?: string; cols?: number; rows?: number }
+    try {
+      frame = JSON.parse(String(raw)) as typeof frame
+    } catch {
+      return
+    }
+    if (frame.type === 'input') {
+      const data = typeof frame.data === 'string' ? frame.data : ''
+      const active = stream
+      if (!data || !active) return
+      terminalRegistry.noteInput(current, Buffer.byteLength(data))
+      try {
+        active.write(Buffer.from(data, 'utf8'))
+      } catch {
+        /* ignore write on closed exec stream */
+      }
+      return
+    }
+    if (frame.type === 'resize') {
+      void terminalRegistry.resize(current, Number(frame.cols), Number(frame.rows))
+      return
+    }
+    if (frame.type === 'ping') {
+      terminalRegistry.touch(current)
+      send({ type: 'heartbeat', ts: Date.now() })
+    }
+  })
+
+  void (async () => {
+    try {
+      const alive = await store.dockerRuntime.isContainerRunning(containerId)
+      if (!alive) {
+        fail(`底层容器未运行（${containerId}），请先启动容器`, 4409)
+        teardown('container_not_running')
+        return
+      }
+
+      let opened: OpenTerminalResult
+      try {
+        opened = await terminalRegistry.open({ sessionId, containerId, cols, rows, clientIp })
+      } catch (err) {
+        const typed = err as TerminalError
+        fail(typed?.message ?? '打开终端失败')
+        teardown('open_failed')
+        return
+      }
+      if (closed || ws.readyState !== WebSocket.OPEN) {
+        terminalRegistry.close(opened.termId, 'client_gone')
+        return
+      }
+
+      termId = opened.termId
+      stream = opened.stream
+      send({
+        type: 'ready',
+        term_id: opened.termId,
+        shell: opened.shell,
+        cols: opened.cols,
+        rows: opened.rows,
+        // tty=true 为路线 A（真 PTY）；路线 B 降级实现会发 false，前端据此显示「降级模式」
+        tty: true,
+      })
+
+      opened.stream.on('data', (chunk: Buffer | string) => {
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+        if (termId) terminalRegistry.noteOutput(termId, buf.length)
+        const text = decoder.write(buf)
+        if (text) send({ type: 'data', data: text })
+      })
+      opened.stream.on('error', (err: Error) => {
+        send({ type: 'error', message: `终端流错误：${err.message}` })
+      })
+      opened.stream.on('close', () => {
+        const current = termId
+        void (async () => {
+          const code = current ? await terminalRegistry.exitCode(current) : null
+          const tail = decoder.end()
+          if (tail) send({ type: 'data', data: tail })
+          send({ type: 'exit', code })
+          if (current) terminalRegistry.close(current, 'shell_exit')
+          if (closed) return
+          closed = true
+          clearInterval(heartbeat)
+          termId = null
+          stream = null
+          try {
+            ws.close(1000, 'shell exited')
+          } catch {
+            /* ignore */
+          }
+        })()
+      })
+    } catch (err) {
+      console.error('[Paper Factory] 终端会话初始化失败:', err)
+      fail('终端会话初始化失败')
+      teardown('init_failed')
+    }
+  })()
 }
 
 function handleTaskLogSocket(ws: WebSocket, taskId: string, url: URL): void {
