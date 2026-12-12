@@ -974,9 +974,11 @@ async function startServer(): Promise<void> {
     res.send(store.metricsText())
   })
 
-  app.use('/api/v1', createApiRouter())
-  // R4（§4）：Agent 会话控制面（`POST /` 为新建，`:id` 下 6 个生命周期动作 + transcript 分页）
+  // R4（§4）：Agent 会话控制面。**必须挂在 `/api/v1` 路由之前**：
+  // createApiRouter() 内部末尾有 `router.use` 的 404 兜底（server.ts:923），
+  // 挂在它之后会被那条兜底吃掉，所有 /api/v1/agent-sessions/* 都变 404。
   app.use(AGENT_SESSIONS_MOUNT_PATH, createAgentSessionsRouter(store.agentSessions))
+  app.use('/api/v1', createApiRouter())
 
   // Error handler for API errors
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
