@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useState } from 'react'
-import { FilePlus2, FolderTree, RefreshCw, Save, Search, X } from 'lucide-react'
+import {
+  FilePlus2,
+  FolderTree,
+  GitCommitHorizontal,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  X,
+} from 'lucide-react'
 
 import type { PatchPayload } from '../api'
 import { errorText } from '../api/client'
 import type { ApplyPatchResult, FindResult, GrepResult, ViewFileResult } from '../api/types'
 import { cx, formatBytes, stripLineNumbers } from '../lib/format'
+import DiffCard from './DiffCard'
 
 export interface FileExplorerProps {
   rootLabel: string
@@ -14,6 +24,7 @@ export interface FileExplorerProps {
   onSave: (payload: PatchPayload) => Promise<ApplyPatchResult>
   onGrep?: (pattern: string) => Promise<GrepResult>
   onSaved?: (result: ApplyPatchResult) => void
+  onRollback?: (commitSha: string) => Promise<void>
   disabled?: boolean
 }
 
@@ -29,6 +40,7 @@ export function FileExplorer({
   onSave,
   onGrep,
   onSaved,
+  onRollback,
   disabled = false,
 }: FileExplorerProps) {
   const [relDir, setRelDir] = useState('.')
@@ -50,6 +62,11 @@ export function FileExplorer({
   const [createOpen, setCreateOpen] = useState(false)
   const [createPath, setCreatePath] = useState('')
   const [createBody, setCreateBody] = useState('')
+
+  // 回滚入口（替代原时间线 file_patched 事件上的回滚按钮，D1-b）
+  const [lastSave, setLastSave] = useState<ApplyPatchResult | null>(null)
+  const [manualSha, setManualSha] = useState('')
+  const [rolling, setRolling] = useState(false)
 
   const refresh = useCallback(
     async (dir = relDir, glob = pattern) => {
@@ -122,12 +139,32 @@ export function FileExplorer({
         create_if_missing: false,
       })
       setOriginal(draft)
+      setLastSave(result)
       onSaved?.(result)
       void refresh()
     } catch (caught) {
       setError(errorText(caught))
     } finally {
       setSaving(false)
+    }
+  }
+
+  /** 回滚整个 /workspace 到某个 git 快照（相当于原时间线的 file_patched 回滚）。 */
+  const rollbackTo = async (commitSha: string) => {
+    const sha = commitSha.trim()
+    if (!onRollback || !sha) return
+    setRolling(true)
+    setError(null)
+    try {
+      await onRollback(sha)
+      setLastSave(null)
+      setManualSha('')
+      if (selected) await openFile(selected)
+      await refresh()
+    } catch (caught) {
+      setError(errorText(caught))
+    } finally {
+      setRolling(false)
     }
   }
 
@@ -318,6 +355,45 @@ export function FileExplorer({
             </button>
           </div>
         </div>
+
+        {onRollback && (
+          <div className="card flex flex-wrap items-center gap-1 px-2 py-1.5">
+            <GitCommitHorizontal className="h-3.5 w-3.5 text-ink-500" />
+            <span className="text-[11px] font-medium text-ink-700">回滚 /workspace</span>
+            <input
+              className="input !w-44 !py-0.5 font-mono text-[10px]"
+              value={manualSha}
+              onChange={(event) => setManualSha(event.target.value)}
+              placeholder="commit sha"
+              title="回滚整个 /workspace 到该 git 快照（含上一次保存的快照）"
+            />
+            <button
+              type="button"
+              className="btn !py-0.5"
+              disabled={rolling || !manualSha.trim()}
+              onClick={() => void rollbackTo(manualSha)}
+            >
+              <RotateCcw className={cx('h-3 w-3', rolling && 'animate-spin')} />
+              回滚到此快照
+            </button>
+            {lastSave?.commit_sha && (
+              <span className="text-[10px] text-ink-500">
+                最近保存快照{' '}
+                <code className="font-mono text-sky-300">{lastSave.commit_sha.slice(0, 10)}</code>
+              </span>
+            )}
+          </div>
+        )}
+
+        {onRollback && lastSave?.commit_sha && (
+          <DiffCard
+            path={lastSave.path}
+            diff={lastSave.diff}
+            commitSha={lastSave.commit_sha}
+            busy={rolling}
+            onRollback={(sha) => void rollbackTo(sha)}
+          />
+        )}
 
         {error && (
           <div className="flex items-start gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1.5 text-[11px] text-rose-300">

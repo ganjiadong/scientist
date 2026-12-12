@@ -406,7 +406,7 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
         {!taskId && (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 text-console-fg/40">
             <PlugZap className="h-5 w-5" />
-            <span className="text-[11px]">在左侧时间线选择命令，或在下方提交新命令</span>
+            <span className="text-[11px]">运行一条命令，或打开交互终端</span>
           </div>
         )}
       </div>
