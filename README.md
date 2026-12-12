@@ -108,6 +108,27 @@ chmod +x deploy.sh
 | `./deploy.sh build` | 仅执行前后端 TypeScript 类型检查与前端生产构建 |
 | `./deploy.sh systemd` | 生成 `paperfactory.service`（root 权限执行会自动停止手动实例并注册启用开机自启） |
 
+### `deploy.sh` 找不到 `node` 时（nvm / 非交互 shell）
+
+`nvm` 只在**交互式** shell 的 `.bashrc` 里把自己挂到 `PATH`。`./deploy.sh install`、`systemd`、CI、Ansible 都是非交互 shell，因此 `command -v node` 可能直接失败并报 `未检测到 Node.js`。
+
+`deploy.sh` 的 `resolve_node()` 会依次尝试，并把命中的 `bin` 目录前置到当前进程 `PATH`（生成 `systemd` 单元时也会写入 `Environment=PATH`）：
+
+1. `PAPER_FACTORY_NODE_BIN`（显式指定 `node` 绝对路径，优先级最高）
+2. 当前 `PATH`
+3. `PAPER_FACTORY_SHELL_INIT`（先 `source` 该文件，例如 `/mnt/1/ganjiadong/.bashrc`，再探测）
+4. `nvm`：`NVM_DIR` / `~/.nvm` / `PAPER_FACTORY_NVM_DIR`，会 `source nvm.sh` 后显式 `nvm use --silent default`，仍不成则扫该目录下最大版本
+5. 常见安装路径兜底扫描（多个版本取最大）
+
+其中 `PAPER_FACTORY_NODE_BIN`、`PAPER_FACTORY_SHELL_INIT`、`PAPER_FACTORY_NVM_DIR` 都可在 `.env` 里配置，见 `.env.example` 末尾。
+
+```bash
+# 例：node 由 nvm 装在 root 家目录下
+PAPER_FACTORY_NODE_BIN=/root/.nvm/versions/node/v24.14.1/bin/node ./deploy.sh install
+# 例：node 环境写在别处的 .bashrc 里
+PAPER_FACTORY_SHELL_INIT=/mnt/1/ganjiadong/.bashrc ./deploy.sh install
+```
+
 ---
 
 ## 手动安装与本地开发

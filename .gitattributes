@@ -1,0 +1,4 @@
+# Shell 脚本一律 LF：Windows 工作副本（core.autocrlf=true）会把 CRLF 带进仓库，
+# Linux 上 bash 解析到 \r 会报 "syntax error near unexpected token" 或让变量值带 \r。
+*.sh text eol=lf
+*.bash text eol=lf

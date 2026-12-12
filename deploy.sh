@@ -57,23 +57,119 @@ load_env() {
   LOG_FILE="$DATA_DIR/server.log"
 }
 
+# ------------------------------------------------------------------------------
+# 定位 Node.js：显式指定 / 当前 PATH / nvm / 常见安装路径，四条路依次尝试
+#
+# 为什么需要这段：nvm 只在**交互式** shell 的 .bashrc 里把自己挂上 PATH。
+# 而 `./deploy.sh install`、systemd、CI、Ansible 都是**非交互** shell，
+# `command -v node` 会直接找不到，于是报"未检测到 Node.js"然后 set -e 退出。
+# 这里不要求用户去改系统 PATH，而是把解析到的 bin 目录前置到**当前进程**的 PATH，
+# 使后续 npm/node 子进程都能用。
+#
+# 覆盖方式（优先级最高）：.env 或环境变量 PAPER_FACTORY_NODE_BIN=/绝对路径/bin/node
+# 也可在环境变量里给 PAPER_FACTORY_SHELL_INIT=/mnt/1/ganjiadong/.bashrc，
+# 让脚本先 source 该初始化文件（nvm/conda 等）再探测。
+# ------------------------------------------------------------------------------
+resolve_node() {
+  # 1) 显式指定
+  if [[ -n "${PAPER_FACTORY_NODE_BIN:-}" ]]; then
+    if [[ -x "${PAPER_FACTORY_NODE_BIN}" ]]; then
+      export PATH="$(dirname "${PAPER_FACTORY_NODE_BIN}"):$PATH"
+      return 0
+    fi
+    warn "PAPER_FACTORY_NODE_BIN 指向的文件不可执行：${PAPER_FACTORY_NODE_BIN}，继续自动探测"
+  fi
+
+  # 2) 已经在 PATH 里
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    return 0
+  fi
+
+  # 3) 用户指定的 shell 初始化脚本（如 /mnt/1/ganjiadong/.bashrc）
+  #    有些机器把 node 环境写在别处的 .bashrc 里，这里允许直接用环境变量指过去
+  if [[ -n "${PAPER_FACTORY_SHELL_INIT:-}" ]]; then
+    if [[ -r "${PAPER_FACTORY_SHELL_INIT}" ]]; then
+      set +eu
+      # shellcheck disable=SC1090
+      . "${PAPER_FACTORY_SHELL_INIT}" >/dev/null 2>&1 || true
+      set -eu
+      if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+        return 0
+      fi
+    else
+      warn "PAPER_FACTORY_SHELL_INIT 指向的文件不可读：${PAPER_FACTORY_SHELL_INIT}，继续自动探测"
+    fi
+  fi
+
+  # 4) nvm：$NVM_DIR → ~/.nvm → PAPER_FACTORY_NVM_DIR
+  local dir nvm_best
+  for dir in "${NVM_DIR:-}" "$HOME/.nvm" "${PAPER_FACTORY_NVM_DIR:-}"; do
+    [[ -n "$dir" && -s "$dir/nvm.sh" ]] || continue
+    # nvm.sh 内部会引用未定义变量，且失败不能让 set -e 把我们带走
+    set +u
+    # shellcheck disable=SC1090,SC1091
+    . "$dir/nvm.sh" >/dev/null 2>&1 || true
+    # nvm.sh 只是定义函数；非交互 shell 不会自动把版本 bin 挂上 PATH，必须显式 use
+    nvm use --silent default >/dev/null 2>&1 || true
+    set -u
+    if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+      return 0
+    fi
+    # 还是没有：直接扫这个 NVM_DIR 下的版本目录，取最大版本
+    nvm_best="$(ls -d "$dir"/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1)"
+    if [[ -n "$nvm_best" && -x "$nvm_best" ]]; then
+      export PATH="$(dirname "$nvm_best"):$PATH"
+      return 0
+    fi
+  done
+
+  # 5) 兜底：扫常见位置，多版本时取版本号最大的
+  local candidate best=""
+  for candidate in \
+    "$HOME"/.nvm/versions/node/*/bin/node \
+    /root/.nvm/versions/node/*/bin/node \
+    /home/*/.nvm/versions/node/*/bin/node \
+    /usr/local/bin/node \
+    /usr/bin/node \
+    /snap/bin/node \
+    /usr/local/lib/nodejs/*/bin/node \
+    /opt/node*/bin/node \
+    /usr/local/node*/bin/node; do
+    [[ -x "$candidate" ]] || continue
+    if [[ -z "$best" ]] || [[ "$(printf '%s\n%s\n' "$best" "$candidate" | sort -V | tail -n 1)" == "$candidate" ]]; then
+      best="$candidate"
+    fi
+  done
+  if [[ -n "$best" ]]; then
+    export PATH="$(dirname "$best"):$PATH"
+    return 0
+  fi
+
+  return 1
+}
+
 check_node() {
-  if ! command -v node >/dev/null 2>&1; then
-    error "未检测到 Node.js，请先安装 Node.js >= 18（推荐 20 或 22 LTS）。"
+  if ! resolve_node; then
+    error "未检测到 Node.js。已依次尝试：PAPER_FACTORY_NODE_BIN、当前 PATH、PAPER_FACTORY_SHELL_INIT、nvm（NVM_DIR / ~/.nvm / PAPER_FACTORY_NVM_DIR）、常见安装路径。"
+    error "四种解决方式任选其一："
+    error "  ① 安装 Node.js >= 18（推荐 20/22/24）"
+    error "  ② 在 .env 里写 PAPER_FACTORY_NODE_BIN=/绝对路径/bin/node"
+    error "  ③ 在 .env 里写 PAPER_FACTORY_SHELL_INIT=/路径/.bashrc（脚本会先 source 它再探测）"
+    error "  ④ 先执行 source ~/.nvm/nvm.sh && ./deploy.sh install"
     exit 1
   fi
   if ! command -v npm >/dev/null 2>&1; then
-    error "未检测到 npm，请随 Node.js 一并安装 npm。"
+    error "已找到 node（$(command -v node)）但没有 npm，请确认该 Node.js 安装自带 npm。"
     exit 1
   fi
 
   local node_major
   node_major="$(node -p "process.versions.node.split('.')[0]")"
   if [[ "$node_major" -lt 18 ]]; then
-    error "当前 Node.js 版本为 $(node -v)，最低要求 v18.0.0（推荐 v20/v22）。"
+    error "当前 Node.js 版本为 $(node -v)，最低要求 v18.0.0（推荐 v20/v22/v24）。"
     exit 1
   fi
-  ok "Node.js $(node -v) / npm $(npm -v)"
+  ok "Node.js $(node -v) / npm $(npm -v)（来自 $(command -v node)）"
 }
 
 init_env_file() {
@@ -126,7 +222,7 @@ install_deps() {
 
 build_app() {
   info "正在校验服务端与前端 TypeScript 类型并构建前端静态资源..."
-  npx tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --esModuleInterop --skipLibCheck server.ts
+  npx tsc --noEmit -p tsconfig.server.json
   npm run build
   ok "构建完成 (frontend/dist)"
 }
@@ -438,8 +534,9 @@ show_logs() {
 
 setup_systemd() {
   load_env
-  local node_bin tsx_loader exec_cmd unit_file run_user
+  local node_bin tsx_loader exec_cmd unit_file run_user node_bin_dir
   node_bin="$(command -v node)"
+  node_bin_dir="$(dirname "$node_bin")"
   tsx_loader="$ROOT_DIR/node_modules/tsx/dist/loader.mjs"
   if [[ -f "$tsx_loader" ]]; then
     exec_cmd="${node_bin} --import ${tsx_loader} ${ROOT_DIR}/server.ts"
@@ -459,6 +556,7 @@ Type=simple
 User=${run_user}
 WorkingDirectory=${ROOT_DIR}
 Environment=NODE_ENV=production
+Environment=PATH=${node_bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${exec_cmd}
 Restart=always
@@ -505,6 +603,9 @@ cmd_compact() {
 # 主入口
 # ------------------------------------------------------------------------------
 ACTION="${1:-install}"
+
+# 先修好 PATH，再分发子命令：status/logs 也会用到 node（健康检查）
+resolve_node || true
 
 case "$ACTION" in
   install)
