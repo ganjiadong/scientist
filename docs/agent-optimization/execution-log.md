@@ -160,3 +160,42 @@
 ### 验收产生的数据
 
 在 `proj_ab0074208c10` 下留下 4 个 standalone 会话（`ags_*`，状态多为 `stopped`/`idle`）与若干 `agent_messages`，累计约 13k input tokens。不需要可直接删库行或忽略（不影响 pipeline）。
+
+## 逐 Agent 审批（用户诉求：界面里对话 → 认可 → 放行下一节点）
+
+### 交付（`f75e404` + 两个修复）
+
+| 层 | 内容 |
+|---|---|
+| 后端 | `POST /agent-sessions/:id/approve`（放行 checkpoint → run 继续）、`POST /:id/reject`（派生新会话 + 附言入队 + attempt 标 interrupted）；`allowed_actions` 在 `attached && awaiting_input` 时追加 `approve/reject` |
+| 前端 | `ApprovalControls`（工具栏与待审批横幅共用）：主按钮「通过并继续」、次按钮「退回重做」+ 内联附言；控制台默认展开，收起时显示琥珀色待审批计数；非 manual 时提示「若要逐个审批请切到手动审阅」；旧页签两处放行按钮改为「去控制台审批该 Agent」并删除旧 `onAdvance` 通道 |
+| 开关 | `AGENT_SESSION_MODE_ENDPOINTS_READY = true`（R5 的 `PATCH mode/profile` 就此可见） |
+
+### 真机又抓出两个缺陷（都是「按了没反应」的根因）
+
+1. **`agentSessions()` 把 null 缓存成永久旧路径**（`11bb50c`）：`PipelineEngine` 先于 `AgentSessionManager` 构造，构造期一次 `sessionOverrideFor()` 就把 `null` 写进 `sessionsResolved`，之后即使 manager 就绪也不再解析 → 会话永远不进 `awaiting_input`。改为：hook 返回 null 不缓存，只有「自举建 DB」这条才防重复。
+2. **manual 节点闸门没同步会话状态**（`de92b8a`）：`pipelineEngine.ts` 的 v2 节点闸门只把 run 设为 `awaiting_review`，会话仍是 `idle`，而审批按钮靠 `status==='awaiting_input'` 判定 → 按钮永不出现。新增 `markSessionAwaiting()`，在闸门处按 `(pipeline_id, node_id, scope_key)` 把会话置 `awaiting_input`。
+
+### 真机验收（审批闭环，9/9 PASS）
+
+脚本 `scripts/acceptance/acceptance-approve-loop.mjs`（一次性项目 + manual 流水线，结束自动 cancel + 删项目）：
+
+```
+PASS 创建一次性项目 / 容器就绪
+PASS 创建 manual 流水线 / 启动
+PASS 第一个 Agent 停在等待审批   run=awaiting_review node=limitation_extractor turn=1
+PASS allowed_actions 含 approve/reject  ["start","resume","pause","stop","restart","input","approve","reject"]
+PASS approve 返回 200 且会话已被放行    status=idle run=running
+PASS 通过后 pipeline 推进到下一个 Agent  新会话=1
+SUMMARY total=9 pass=9 fail=0
+```
+
+### 本轮发现的配置问题（不属于代码缺陷，但会挡住使用）
+
+- **角色默认 `max_tokens=2048`，真实模型会 `finish_reason=length` 截断**，run 直接 `budget` 暂停，根本走不到闸门。验收脚本把所有角色调到 16384 才跑通。要在生产里逐节点审批，需要先把各角色 `max_tokens` 调高（配置中心或流水线的 `prompt_overrides`）。
+- 首节点真实推理耗时较长（单节点 3–8 分钟，含工具调用），E2E 的 guard 超时设到 480s。
+
+### 仍未覆盖
+
+- `reject` 未在真机跑通（第二次停靠没等到），只有 6 条单测覆盖；建议下次手动点一次「退回重做」。
+- 「第 N/26 个节点」进度未实现（`AgentSessionView` 没有序号字段）。
