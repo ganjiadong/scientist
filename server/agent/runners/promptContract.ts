@@ -150,7 +150,7 @@ export function renderHistorySeed(
 }
 
 export interface RenderCliPromptOptions {
-  /** CLI 名（codex / claude_code / custom_cli），只用于标题与日志 */
+  /** CLI 名（codex / claude_code / deepseek_harness / antigravity / custom_cli），只用于标题与日志 */
   runnerKind?: string
   model?: string
   baseUrl?: string
@@ -158,6 +158,11 @@ export interface RenderCliPromptOptions {
   cwd?: string
   includeSchema?: boolean
   includeHistory?: boolean
+  /**
+   * 只读角色：禁止写文件（包括 `result.json`），结构化结果改为在回复末尾输出 ```json 代码块。
+   * 由各 Runner 按 `resolveSandboxModeForRole()` 传入。
+   */
+  readOnly?: boolean
 }
 
 /** 渲染面向外部 CLI 的自包含任务包 */
@@ -215,21 +220,40 @@ export function renderCliPrompt(
     }
   }
 
-  lines.push('## 交付契约（必须严格遵守）')
+  const readOnly = options.readOnly === true
+  lines.push(
+    readOnly ? '## 交付契约（只读角色 · 必须严格遵守）' : '## 交付契约（必须严格遵守）',
+  )
   lines.push('')
-  lines.push(
-    `1. 最终结构化结果**必须写入文件**：\`${paths.relativeResultPath}\`（绝对路径 \`${paths.resultPath}\`）；` +
-      '文件内容是一个 JSON 对象，必须满足下面的 JSON Schema。',
-  )
-  lines.push(
-    '2. 只写 JSON 文件是不够的：结束前请用一两句话总结你做了什么、卡在哪里（这段文字只用于日志）。',
-  )
-  lines.push(
-    '3. 所有文件与命令都在当前工作区内完成；不要修改结果文件以外的宿主元数据（`.pf/` 目录只用于交付）。',
-  )
-  lines.push(
-    '4. 无法完成时：仍按 Schema 给出**最有信息量**的结果，并在总结里明确写出缺口与原因（不要编造数据）。',
-  )
+  if (readOnly) {
+    lines.push(
+      '1. **当前为只读角色**：禁止创建或修改任何文件（包括 `' +
+        paths.relativeResultPath +
+        '`），也不要尝试写 `.pf/` 目录。',
+    )
+    lines.push(
+      '2. 结构化结果请**直接输出在回复末尾**：用一个 ```json 代码块包裹满足下面 JSON Schema 的 JSON 对象，' +
+        '这是宿主唯一读取的交付物（代码块必须是回复的最后一部分）。',
+    )
+    lines.push(
+      '3. 代码块之前请用一两句话总结你的判断依据（这段文字只用于日志）；不要编造数据或引用不存在的证据。',
+    )
+    lines.push('4. 无法完成时：仍按 Schema 给出最有信息量的结果，并说明缺口与原因。')
+  } else {
+    lines.push(
+      `1. 最终结构化结果**必须写入文件**：\`${paths.relativeResultPath}\`（绝对路径 \`${paths.resultPath}\`）；` +
+        '文件内容是一个 JSON 对象，必须满足下面的 JSON Schema。',
+    )
+    lines.push(
+      '2. 只写 JSON 文件是不够的：结束前请用一两句话总结你做了什么、卡在哪里（这段文字只用于日志）。',
+    )
+    lines.push(
+      '3. 所有文件与命令都在当前工作区内完成；不要修改结果文件以外的宿主元数据（`.pf/` 目录只用于交付）。',
+    )
+    lines.push(
+      '4. 无法完成时：仍按 Schema 给出**最有信息量**的结果，并在总结里明确写出缺口与原因（不要编造数据）。',
+    )
+  }
   lines.push('')
 
   if (includeSchema) {
@@ -258,20 +282,65 @@ export interface WriteCliPromptArgs {
   runId: string
   stepKey: string
   options?: RenderCliPromptOptions
+  /**
+   * 路径视图：`host`（缺省）= 宿主绝对路径；`container` = 容器内 `/workspace/...`。
+   * `in_container` 执行时必须用 `container`，否则 CLI 会拿到宿主路径而找不到文件。
+   */
+  view?: 'host' | 'container'
 }
 
 export interface WriteCliPromptResult {
+  /** 宿主侧路径（提取结果 / 清理都读这个） */
   paths: StepArtifactPaths
+  /** 写进 Prompt 给 CLI 看的路径（`view` 决定的视图） */
+  viewPaths: StepArtifactPaths
   prompt: string
 }
 
-/** 渲染并落盘 `prompt.md`（目录自动创建） */
+/** 工作区在容器内的挂载点（`dockerRuntime` 的固定约定） */
+export const CONTAINER_WORKSPACE_ROOT = '/workspace'
+
+/**
+ * 宿主绝对路径 → 容器内路径（`<workspaceRoot>` 前缀映射为 `/workspace`）。
+ * 不在工作区内的路径原样返回（由调用方决定是否算错误）。
+ */
+export function toContainerPath(workspaceRoot: string, absolutePath: string): string {
+  const root = String(workspaceRoot ?? '').replace(/[\\/]+$/, '')
+  const target = String(absolutePath ?? '')
+  if (!root) return target
+  const normalizedRoot = root.replace(/\\/g, '/')
+  const normalizedTarget = target.replace(/\\/g, '/')
+  if (normalizedTarget === normalizedRoot) return CONTAINER_WORKSPACE_ROOT
+  if (normalizedTarget.startsWith(normalizedRoot + '/')) {
+    return CONTAINER_WORKSPACE_ROOT + normalizedTarget.slice(normalizedRoot.length)
+  }
+  return target
+}
+
+/** 同一份任务包的容器视图（`/workspace/...`，相对路径不变） */
+export function containerViewOf(paths: StepArtifactPaths, workspaceRoot: string): StepArtifactPaths {
+  return {
+    dir: toContainerPath(workspaceRoot, paths.dir),
+    promptPath: toContainerPath(workspaceRoot, paths.promptPath),
+    resultPath: toContainerPath(workspaceRoot, paths.resultPath),
+    relativeDir: paths.relativeDir,
+    relativePromptPath: paths.relativePromptPath,
+    relativeResultPath: paths.relativeResultPath,
+  }
+}
+
+/** 渲染并落盘 `prompt.md`（目录自动创建；`view` 决定 Prompt 里出现的路径形态） */
 export function writeCliPrompt(input: AgentStepInput, args: WriteCliPromptArgs): WriteCliPromptResult {
   const paths = stepArtifactPaths(args.workspaceRoot, args.runId, args.stepKey)
-  const prompt = renderCliPrompt(input, paths, { cwd: args.workspaceRoot, ...args.options })
+  const viewPaths =
+    args.view === 'container' ? containerViewOf(paths, args.workspaceRoot) : paths
+  const prompt = renderCliPrompt(input, viewPaths, {
+    cwd: args.view === 'container' ? CONTAINER_WORKSPACE_ROOT : args.workspaceRoot,
+    ...args.options,
+  })
   fs.mkdirSync(paths.dir, { recursive: true })
   fs.writeFileSync(paths.promptPath, prompt, 'utf8')
-  return { paths, prompt }
+  return { paths, viewPaths, prompt }
 }
 
 /** 清理一次运行产生的任务包目录（调用方在 finally 里用；失败不抛） */

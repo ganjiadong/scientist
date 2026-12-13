@@ -1103,6 +1103,8 @@ export interface PipelineCreateRequest {
   budget_config?: Partial<PipelineBudgetConfig> | null
   agent_model_overrides?: Record<string, string | null> | null
   prompt_overrides?: Record<string, Partial<AgentRoleParamConfig>> | null
+  /** Runner 层：单条流水线的 Runner 覆盖（`{default, groups, roles}`；`null` = 清空） */
+  runner_overrides?: AgentRunnerOverridesView | null
   container_binding?: PipelineContainerBindingInput | null
   stub_script?: Record<string, unknown> | null
 }
@@ -1113,6 +1115,8 @@ export interface PipelineUpdateRequest {
   execution_mode?: PipelineExecutionMode
   step_mode?: boolean
   budget_config?: Partial<PipelineBudgetConfig> | null
+  /** Runner 层：单条流水线的 Runner 覆盖（`null` = 清空，回到配置中心/builtin） */
+  runner_overrides?: AgentRunnerOverridesView | null
 }
 
 export interface PipelineRestartRequest {
@@ -1132,7 +1136,13 @@ export interface PipelineAgentModelsPatch {
 // ---------------------------------------------------------------------------
 
 /** 已实现（可路由）的 Runner 种类 */
-export type AgentRunnerKindView = 'builtin' | 'codex' | 'claude_code' | 'custom_cli'
+export type AgentRunnerKindView =
+  | 'builtin'
+  | 'codex'
+  | 'claude_code'
+  | 'deepseek_harness'
+  | 'antigravity'
+  | 'custom_cli'
 export type AgentRunnerExecutionTargetView = 'host_workspace' | 'in_container'
 export type AgentRunnerSandboxView = 'read_only' | 'workspace_write' | 'danger_full_access'
 

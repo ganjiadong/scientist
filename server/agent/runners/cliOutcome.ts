@@ -176,7 +176,8 @@ export function buildCliStepResult(args: BuildCliStepResultArgs): AgentStepResul
     }
   }
   if (child.timed_out) {
-    const limit = 0
+    // 上限取本次步骤的墙钟预算（不是硬编码 0），便于前端/日志显示「超了多少」
+    const limit = Math.round((args.input.budget?.maxWallClockMs ?? 0) / 1000)
     return {
       ...base,
       finished: false,

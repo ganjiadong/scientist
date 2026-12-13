@@ -391,6 +391,13 @@ export interface PipelineRunRef {
   project_id?: string | null
   session_id?: string | null
   stage?: number | null
+  /**
+   * Runner 层（`execution_target: 'in_container'`）：项目 1:1 容器的 docker 引用。
+   * 缺省时外部 Runner 必须显式失败（不静默降级到宿主机）。
+   */
+  container_ref?: string | null
+  container_name?: string | null
+  container_id?: string | null
 }
 
 /** R2B steer 队列条目（README §4.4 命名；只在工具 batch 之间 drain） */

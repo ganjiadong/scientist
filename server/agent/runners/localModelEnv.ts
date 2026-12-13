@@ -178,6 +178,40 @@ export interface CreateRunnerEnvArgs {
   cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'api_key' | 'model'>
   /** 临时目录父目录（测试注入；缺省 os.tmpdir()） */
   tempRoot?: string
+  /**
+   * 覆盖注入的 base_url（`in_container` 模式会传改写后的 `host.docker.internal` 地址）。
+   * 缺省 = `cfg.base_url`。
+   */
+  baseUrlOverride?: string
+  /**
+   * Codex 的 `CODEX_HOME` 在 CLI 视角下的路径（`in_container` 时是 `/workspace/.pf/tmp/...`）。
+   * 缺省 = 临时目录的宿主路径。
+   */
+  codexHomeForCli?: string
+}
+
+/** DeepSeek Harness / Antigravity 的厂商前缀注入（键名 `<VENDOR>_API_KEY / _BASE_URL / _MODEL`） */
+export function buildVendorLocalModelEnv(
+  vendor: 'deepseek' | 'antigravity',
+  cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'api_key' | 'model'>,
+): { env: Record<string, string>; keySource: 'endpoint' | 'placeholder' } {
+  const prefix = vendor.toUpperCase()
+  const apiKey = String(cfg.api_key ?? '').trim()
+  const keySource: 'endpoint' | 'placeholder' = apiKey ? 'endpoint' : 'placeholder'
+  const resolved = apiKey || LOCAL_PLACEHOLDER_API_KEY
+  const baseUrl = String(cfg.base_url ?? '')
+  const env: Record<string, string> = {
+    [`${prefix}_API_KEY`]: resolved,
+    [`${prefix}_BASE_URL`]: baseUrl,
+    [`${prefix}_MODEL`]: String(cfg.model ?? ''),
+    PF_LLM_BASE_URL: baseUrl,
+    PF_LLM_API_KEY: resolved,
+    PF_LLM_MODEL: String(cfg.model ?? ''),
+    PF_LLM_PROVIDER: String(cfg.provider ?? ''),
+    OPENAI_BASE_URL: baseUrl,
+    OPENAI_API_KEY: resolved,
+  }
+  return { env, keySource }
 }
 
 /**
@@ -186,8 +220,9 @@ export interface CreateRunnerEnvArgs {
  */
 export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Promise<LocalModelEnvResult> {
   const kind = args.kind
-  const baseUrl = String(args.cfg.base_url ?? '')
-  const localEndpoint = isLocalEndpoint(baseUrl)
+  const effectiveBaseUrl = String(args.baseUrlOverride ?? args.cfg.base_url ?? '')
+  const effectiveCfg = { ...args.cfg, base_url: effectiveBaseUrl }
+  const localEndpoint = isLocalEndpoint(effectiveBaseUrl)
 
   if (kind === 'builtin') {
     return {
@@ -206,9 +241,15 @@ export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Prom
   }
 
   if (kind === 'codex') {
-    const built = buildCodexLocalModelEnv({ cfg: args.cfg, ...(args.tempRoot ? { tempRoot: args.tempRoot } : {}) })
+    const built = buildCodexLocalModelEnv({
+      cfg: effectiveCfg,
+      ...(args.tempRoot ? { tempRoot: args.tempRoot } : {}),
+    })
+    // CLI 视角的 CODEX_HOME：容器内必须是 `/workspace/.pf/tmp/...`，宿主机是临时目录绝对路径
+    const codexHome = args.codexHomeForCli?.trim() || built.tempDir
+    const env: Record<string, string> = { ...built.env, CODEX_HOME: codexHome }
     return {
-      env: built.env,
+      env,
       tempDir: built.tempDir,
       cleanup: async () => {
         try {
@@ -219,7 +260,7 @@ export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Prom
       },
       summary: {
         kind,
-        injected: Object.keys(built.env).sort(),
+        injected: Object.keys(env).sort(),
         temp_dir: built.tempDir,
         files: [built.configPath],
         local_endpoint: localEndpoint,
@@ -229,7 +270,13 @@ export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Prom
   }
 
   const built =
-    kind === 'claude_code' ? buildClaudeLocalModelEnv(args.cfg) : buildCustomCliLocalModelEnv(args.cfg)
+    kind === 'claude_code'
+      ? buildClaudeLocalModelEnv(effectiveCfg)
+      : kind === 'deepseek_harness'
+        ? buildVendorLocalModelEnv('deepseek', effectiveCfg)
+        : kind === 'antigravity'
+          ? buildVendorLocalModelEnv('antigravity', effectiveCfg)
+          : buildCustomCliLocalModelEnv(effectiveCfg)
   return {
     env: built.env,
     tempDir: null,

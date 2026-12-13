@@ -14,15 +14,18 @@
  * 约定：命令能（可选）从 stdin 读 Prompt；**结构化结果必须写 `{{output_file}}`**（或把 JSON 打到
  * stdout —— 由 `promptContract.extractAndValidateCliResult` 兜底解析）。
  * 密钥只走环境变量（`PF_LLM_API_KEY` 等），不进命令行（避免 `ps` 泄漏）。
+ *
+ * `execution_target: 'in_container'` 时命令在容器内用 `sh -lc` 执行，占位符路径自动变成 `/workspace/...`。
  */
 import fs from 'node:fs'
 import type { AgentStepInput, AgentStepResult } from '../types'
-import { probeBinaryVersion, runChildProcess } from './childProcess'
+import { probeBinaryVersion } from './childProcess'
 import { buildCliStepResult, emptyUsage } from './cliOutcome'
-import { composeRunnerEnv, createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
+import { prepareCliRun } from './cliRun'
+import { createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
 import type { AgentRunner, AgentRunnerConfig, RunnerProbeResult } from './types'
-import { RUNNER_DISPLAY_NAMES } from './types'
+import { RUNNER_DISPLAY_NAMES, resolveSandboxModeForRole } from './types'
 
 export const COMMAND_PLACEHOLDERS = [
   'prompt_file',
@@ -78,7 +81,7 @@ export const customCliRunner: AgentRunner = {
         message: '未配置 command_template：请在配置中心填写（支持 {{prompt_file}} / {{output_file}} 等占位符）',
         features: {
           host_workspace: true,
-          in_container: false,
+          in_container: true,
           structured_output: true,
           streaming_events: true,
           local_model_env: true,
@@ -99,7 +102,7 @@ export const customCliRunner: AgentRunner = {
         : (probed?.message ?? 'command_template 已配置（首命令未探测成功，运行期仍会尝试执行）'),
       features: {
         host_workspace: true,
-        in_container: false,
+        in_container: true,
         structured_output: true,
         streaming_events: true,
         local_model_env: true,
@@ -127,37 +130,25 @@ export const customCliRunner: AgentRunner = {
         },
       }
     }
-    if (runnerConfig.execution_target === 'in_container') {
-      return {
-        finished: false,
-        finalPayload: null,
-        toolCalls: [],
-        usage: emptyUsage(),
-        turns: 1,
-        transcript: [],
-        usageDelta: { input_tokens: 0, output_tokens: 0, tool_calls: 0, wall_ms: 0 },
-        nextState: 'failed',
-        error: {
-          kind: 'llm',
-          message: 'custom_cli Runner 的 in_container 执行位置本轮尚未实现（只支持 host_workspace）',
-        },
-      }
-    }
 
-    const cwd = input.workspace.rootDir
     const stepKey = stepKeyFor({
       roleId: input.role.role_id,
       stage: input.run.stage ?? null,
       scopeKey: input.run.session_id ?? input.run.run_id,
     })
+    const ctx = prepareCliRun(input, runnerConfig, stepKey)
+    const readOnly = resolveSandboxModeForRole(input.role.role_id, runnerConfig) === 'read_only'
+
     const { paths, prompt } = writeCliPrompt(input, {
-      workspaceRoot: cwd,
+      workspaceRoot: ctx.workspaceRoot,
       runId: input.run.run_id,
       stepKey,
+      view: ctx.inContainer ? 'container' : 'host',
       options: {
         runnerKind: 'custom_cli',
         model: input.cfg.model,
-        baseUrl: input.cfg.base_url,
+        baseUrl: ctx.effectiveBaseUrl,
+        readOnly,
       },
     })
     try {
@@ -166,40 +157,45 @@ export const customCliRunner: AgentRunner = {
       /* ignore */
     }
 
-    const command = renderCommandTemplate(template, {
-      prompt_file: paths.promptPath,
-      output_file: paths.resultPath,
-      prompt_file_rel: paths.relativePromptPath,
-      output_file_rel: paths.relativeResultPath,
-      cwd,
+    const values = (viewPaths: typeof paths) => ({
+      prompt_file: viewPaths.promptPath,
+      output_file: viewPaths.resultPath,
+      prompt_file_rel: viewPaths.relativePromptPath,
+      output_file_rel: viewPaths.relativeResultPath,
+      cwd: ctx.inContainer ? '/workspace' : ctx.workspaceRoot,
       model: String(input.cfg.model ?? ''),
-      base_url: String(input.cfg.base_url ?? ''),
+      base_url: String(ctx.effectiveBaseUrl ?? ''),
       provider: String(input.cfg.provider ?? ''),
       role_id: input.role.role_id,
       run_id: input.run.run_id,
     })
+    const hostCommand = renderCommandTemplate(template, values(ctx.paths))
+    const containerCommand = renderCommandTemplate(template, values(ctx.viewPaths))
 
-    const localEnv = await createRunnerLocalModelEnv({ kind: 'custom_cli', cfg: input.cfg })
+    const localEnv = await createRunnerLocalModelEnv({
+      kind: 'custom_cli',
+      cfg: input.cfg,
+      baseUrlOverride: ctx.effectiveBaseUrl,
+    })
     try {
-      const env = composeRunnerEnv(process.env, localEnv.env, {
+      const injectedEnv = {
+        ...localEnv.env,
         ...(runnerConfig.env_overrides ?? {}),
-        PF_PROMPT_FILE: paths.promptPath,
-        PF_OUTPUT_FILE: paths.resultPath,
-        PF_PROMPT_FILE_REL: paths.relativePromptPath,
-        PF_OUTPUT_FILE_REL: paths.relativeResultPath,
-        PF_CWD: cwd,
+        PF_PROMPT_FILE: ctx.viewPaths.promptPath,
+        PF_OUTPUT_FILE: ctx.viewPaths.resultPath,
+        PF_PROMPT_FILE_REL: ctx.viewPaths.relativePromptPath,
+        PF_OUTPUT_FILE_REL: ctx.viewPaths.relativeResultPath,
+        PF_CWD: ctx.inContainer ? '/workspace' : ctx.workspaceRoot,
         PF_RUN_ID: input.run.run_id,
         PF_ROLE_ID: input.role.role_id,
         PF_STEP_KEY: stepKey,
-      })
+      }
       let stdout = ''
       let stderr = ''
-      const child = await runChildProcess({
-        command,
-        cwd,
-        env,
-        signal: input.signal,
-        timeoutMs: input.budget?.maxWallClockMs,
+      const child = await ctx.run({
+        hostCommand,
+        containerCommand,
+        injectedEnv,
         stdin: prompt,
         onStdoutChunk: (chunk) => {
           stdout += chunk
@@ -227,10 +223,15 @@ export const customCliRunner: AgentRunner = {
         usage: emptyUsage(),
         turns: 1,
         secrets: [input.cfg.api_key],
-        notes: [`command=${command.slice(0, 300)}`],
+        notes: [
+          `target=${ctx.target}`,
+          `command=${(ctx.inContainer ? containerCommand : hostCommand).slice(0, 300)}`,
+          ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
+        ],
       })
     } finally {
       await localEnv.cleanup()
+      ctx.cleanup()
     }
   },
 }

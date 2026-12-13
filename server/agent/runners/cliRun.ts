@@ -1,0 +1,149 @@
+/**
+ * 外部 CLI Runner 的**执行上下文**（host_workspace / in_container 共用）。
+ *
+ * 每个 Runner 只需要拼「宿主 argv / 容器内 argv」或 shell 命令，路径视角、环境注入、
+ * 临时目录、容器引用与清理都在这里统一处理，避免 5 个 Runner 各写一份容器分支。
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import type { AgentStepInput } from '../types'
+import type { ChildRunResult } from './childProcess'
+import {
+  CONTAINER_WORKSPACE,
+  resolveExecTarget,
+  rewriteBaseUrlForContainer,
+  runCliProcess,
+  stepTempDir,
+} from './containerExec'
+import { containerViewOf, stepArtifactPaths, type StepArtifactPaths } from './promptContract'
+import type { AgentRunnerConfig, AgentRunnerExecutionTarget, RunnerContainerRef } from './types'
+
+export interface CliRunOptions {
+  /** 宿主机 argv（含 binary 前缀） */
+  hostArgv?: string[]
+  /** 容器内 argv（缺省 = hostArgv，用于同名命令） */
+  containerArgv?: string[]
+  /** 宿主机 shell 命令（`custom_cli`；给了它就不用 hostArgv） */
+  hostCommand?: string
+  /** 容器内 shell 命令（`custom_cli`；会用 `sh -lc` 包一层） */
+  containerCommand?: string
+  /** 注入的本地模型环境变量（host 与 process.env 合并；container 只作为 `-e`） */
+  injectedEnv?: Record<string, string>
+  stdin?: string
+  signal?: AbortSignal
+  timeoutMs?: number
+  onStdoutLine?: (line: string) => void
+  onStderrLine?: (line: string) => void
+  onStdoutChunk?: (chunk: string) => void
+  onStderrChunk?: (chunk: string) => void
+  /** 关掉容器探活（离线测试用） */
+  verifyContainer?: boolean
+}
+
+export interface CliRunContext {
+  target: AgentRunnerExecutionTarget
+  workspaceRoot: string
+  stepKey: string
+  /** 宿主侧路径（读结果 / 清理） */
+  paths: StepArtifactPaths
+  /** CLI 视角路径（写进 Prompt；容器内是 `/workspace/...`） */
+  viewPaths: StepArtifactPaths
+  /** CLI 的工作目录：宿主绝对路径 或 `/workspace` */
+  cliCwd: string
+  /** `in_container` 时已把 localhost 改写成 host.docker.internal */
+  effectiveBaseUrl: string
+  container: RunnerContainerRef | null
+  inContainer: boolean
+  /** 在工作区内开一个 CLI 可见的临时目录（`in_container` 时返回容器路径） */
+  tempDir: (name: string) => { hostDir: string; cliDir: string }
+  run: (options: CliRunOptions) => Promise<ChildRunResult>
+  /** 清理本步骤在工作区内的临时目录（`finally` 调用） */
+  cleanup: () => void
+}
+
+/** 从 `input.run` 取容器引用（`pipelineEngine` 从 `linked_session` 透传） */
+export function containerRefOf(input: AgentStepInput): RunnerContainerRef | null {
+  const run = input.run ?? ({ run_id: '' } as AgentStepInput['run'])
+  const ref = String(run.container_ref ?? '').trim() || String(run.container_name ?? '').trim()
+  if (!ref) return null
+  return {
+    ref,
+    container_name: run.container_name ?? null,
+    container_id: run.container_id ?? null,
+  }
+}
+
+export function prepareCliRun(
+  input: AgentStepInput,
+  config: AgentRunnerConfig,
+  stepKey: string,
+): CliRunContext {
+  const target = resolveExecTarget(config)
+  const inContainer = target === 'in_container'
+  const workspaceRoot = input.workspace.rootDir
+  const paths = stepArtifactPaths(workspaceRoot, input.run.run_id, stepKey)
+  const viewPaths = inContainer ? containerViewOf(paths, workspaceRoot) : paths
+  const container = containerRefOf(input)
+  const effectiveBaseUrl = inContainer
+    ? rewriteBaseUrlForContainer(input.cfg.base_url)
+    : input.cfg.base_url
+  const safeStep = String(stepKey ?? '').replace(/[^\w.-]+/g, '_') || 'step'
+  const hostTempRoot = path.join(workspaceRoot, '.pf', 'tmp', safeStep)
+  const created: string[] = []
+
+  return {
+    target,
+    workspaceRoot,
+    stepKey,
+    paths,
+    viewPaths,
+    cliCwd: inContainer ? CONTAINER_WORKSPACE : workspaceRoot,
+    effectiveBaseUrl,
+    container,
+    inContainer,
+    tempDir(name: string) {
+      const dir = stepTempDir(workspaceRoot, stepKey, name)
+      created.push(dir.hostDir)
+      return { hostDir: dir.hostDir, cliDir: inContainer ? dir.containerDir : dir.hostDir }
+    },
+    run(options: CliRunOptions) {
+      return runCliProcess({
+        target,
+        container,
+        hostArgv: options.hostArgv ?? [],
+        containerArgv: options.containerArgv ?? options.hostArgv ?? [],
+        hostCwd: workspaceRoot,
+        containerCwd: CONTAINER_WORKSPACE,
+        ...(options.hostCommand ? { hostCommand: options.hostCommand } : {}),
+        ...(options.containerCommand ? { containerCommand: options.containerCommand } : {}),
+        ...(options.injectedEnv ? { injectedEnv: options.injectedEnv } : {}),
+        ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+        signal: options.signal ?? input.signal,
+        ...(options.timeoutMs !== undefined
+          ? { timeoutMs: options.timeoutMs }
+          : input.budget?.maxWallClockMs
+            ? { timeoutMs: input.budget.maxWallClockMs }
+            : {}),
+        ...(options.onStdoutLine ? { onStdoutLine: options.onStdoutLine } : {}),
+        ...(options.onStderrLine ? { onStderrLine: options.onStderrLine } : {}),
+        ...(options.onStdoutChunk ? { onStdoutChunk: options.onStdoutChunk } : {}),
+        ...(options.onStderrChunk ? { onStderrChunk: options.onStderrChunk } : {}),
+        ...(options.verifyContainer !== undefined ? { verifyContainer: options.verifyContainer } : {}),
+      })
+    },
+    cleanup() {
+      for (const dir of created) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true })
+        } catch {
+          /* 清理失败不影响主流程 */
+        }
+      }
+      try {
+        fs.rmSync(hostTempRoot, { recursive: true, force: true })
+      } catch {
+        /* ignore */
+      }
+    },
+  }
+}

@@ -3,18 +3,22 @@
  * （`claude -p --output-format stream-json --verbose`，cwd = 工作区根目录，Prompt 走 stdin）。
  *
  * 权限策略：
- * - 只读角色 → `--allowedTools Read,Grep,Glob`（只给只读工具）；
+ * - 只读角色 → `--allowedTools Read,Grep,Glob`，且 Prompt 层明确禁止写文件（含 `result.json`）；
  * - 写角色 → `--permission-mode bypassPermissions`（非交互不卡在确认提示上）。
  *
- * 本地模型：`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL` 只注入子进程，
- * 不动宿主 `~/.claude`；空 key 时给本地占位 token（见 `localModelEnv.ts`）。
+ * 本地模型：Claude 只认 Anthropic Messages 协议。若角色的端点本身就是 Anthropic 兼容
+ * （`provider` 含 `anthropic`），直接透传 `ANTHROPIC_BASE_URL`；否则**自动起一个本步骤独占的
+ * OpenAI→Anthropic 桥接**（`anthropicBridge.ts`，随机端口 + 一次性 token，`finally` 关闭）。
  */
 import fs from 'node:fs'
+import path from 'node:path'
 import type { LlmUsage } from '../../llm/types'
 import type { AgentEvent, AgentStepInput, AgentStepResult, ToolCallRecord } from '../types'
-import { probeBinaryVersion, runChildProcess, splitBinaryArgs } from './childProcess'
+import { startAnthropicBridge, type AnthropicBridgeHandle } from './anthropicBridge'
+import { probeBinaryVersion, splitBinaryArgs } from './childProcess'
 import { addUsage, buildCliStepResult, emptyUsage, pickUsageFrom } from './cliOutcome'
-import { composeRunnerEnv, createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
+import { buildClaudeLocalModelEnv, scrubSecrets } from './localModelEnv'
+import { prepareCliRun } from './cliRun'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
 import type { AgentRunner, AgentRunnerConfig, RunnerProbeResult } from './types'
 import { RUNNER_DISPLAY_NAMES, resolveSandboxModeForRole } from './types'
@@ -40,6 +44,21 @@ export function buildClaudeArgs(args: ClaudeArgsInput): string[] {
   }
   argv.push(...(args.extraArgs ?? []))
   return argv
+}
+
+/**
+ * 是否需要协议桥接：`provider` 已是 Anthropic（原生 Messages 端点）时不需要，
+ * 其它（openai / openai_compatible / local / vllm / ollama / 空）一律需要。
+ */
+export function shouldUseAnthropicBridge(provider: string | null | undefined): boolean {
+  return !String(provider ?? '').trim().toLowerCase().includes('anthropic')
+}
+
+/** 容器内访问宿主桥接的地址（`host.docker.internal` 由 `dockerRuntime` 的 `--add-host` 提供） */
+export function bridgeUrlForTarget(handle: Pick<AnthropicBridgeHandle, 'port'>, inContainer: boolean): string {
+  return inContainer
+    ? `http://host.docker.internal:${handle.port}`
+    : `http://127.0.0.1:${handle.port}`
 }
 
 export interface ClaudeAccumulator {
@@ -173,6 +192,13 @@ export function consumeClaudeJsonLine(
   }
 }
 
+/** 容器内用的命令名（`binary` 可能是宿主绝对路径或包装命令） */
+function containerBinaryName(binary: string | undefined, fallback: string): string {
+  const first = splitBinaryArgs(binary, fallback)[0] ?? fallback
+  const base = path.basename(first.replace(/\\/g, '/'))
+  return base || fallback
+}
+
 export const claudeCodeRunner: AgentRunner = {
   kind: 'claude_code',
 
@@ -186,11 +212,11 @@ export const claudeCodeRunner: AgentRunner = {
       binary: probed.binary,
       version: probed.version,
       message: probed.available
-        ? '已安装：支持 stream-json 流式事件、--allowedTools / --permission-mode（本地 Anthropic 兼容端点）'
+        ? '已安装：支持 stream-json、--allowedTools / --permission-mode；OpenAI 兼容端点会自动起本地协议桥接'
         : (probed.message ?? `未找到 ${binary}：请安装 Claude Code CLI 或配置 binary 路径`),
       features: {
         host_workspace: true,
-        in_container: false,
+        in_container: true,
         structured_output: true,
         streaming_events: true,
         local_model_env: true,
@@ -201,37 +227,25 @@ export const claudeCodeRunner: AgentRunner = {
   },
 
   async run(input: AgentStepInput, runnerConfig: AgentRunnerConfig): Promise<AgentStepResult> {
-    if (runnerConfig.execution_target === 'in_container') {
-      return {
-        finished: false,
-        finalPayload: null,
-        toolCalls: [],
-        usage: emptyUsage(),
-        turns: 1,
-        transcript: [],
-        usageDelta: { input_tokens: 0, output_tokens: 0, tool_calls: 0, wall_ms: 0 },
-        nextState: 'failed',
-        error: {
-          kind: 'llm',
-          message: 'claude_code Runner 的 in_container 执行位置本轮尚未实现（只支持 host_workspace）',
-        },
-      }
-    }
-
-    const cwd = input.workspace.rootDir
     const stepKey = stepKeyFor({
       roleId: input.role.role_id,
       stage: input.run.stage ?? null,
       scopeKey: input.run.session_id ?? input.run.run_id,
     })
+    const ctx = prepareCliRun(input, runnerConfig, stepKey)
+    const readOnly = resolveSandboxModeForRole(input.role.role_id, runnerConfig) === 'read_only'
+
     const { paths, prompt } = writeCliPrompt(input, {
-      workspaceRoot: cwd,
+      workspaceRoot: ctx.workspaceRoot,
       runId: input.run.run_id,
       stepKey,
+      view: ctx.inContainer ? 'container' : 'host',
       options: {
         runnerKind: 'claude_code',
         model: input.cfg.model,
-        baseUrl: input.cfg.base_url,
+        // 注意：这里给的是「上游端点」，桥接地址在下面按需覆盖
+        baseUrl: ctx.effectiveBaseUrl,
+        readOnly,
       },
     })
     try {
@@ -240,22 +254,49 @@ export const claudeCodeRunner: AgentRunner = {
       /* ignore */
     }
 
-    const readOnly = resolveSandboxModeForRole(input.role.role_id, runnerConfig) === 'read_only'
-    const localEnv = await createRunnerLocalModelEnv({ kind: 'claude_code', cfg: input.cfg })
-    const acc = createClaudeAccumulator()
+    const bridgeNeeded = shouldUseAnthropicBridge(input.cfg.provider)
+    let bridge: AnthropicBridgeHandle | null = null
+    const notes: string[] = []
     try {
-      const env = composeRunnerEnv(process.env, localEnv.env, runnerConfig.env_overrides)
-      const argv = buildClaudeArgs({
+      let anthropicBaseUrl: string
+      let authToken: string
+      if (bridgeNeeded) {
+        bridge = await startAnthropicBridge({
+          baseUrl: ctx.effectiveBaseUrl,
+          apiKey: input.cfg.api_key,
+          model: input.cfg.model,
+          host: ctx.inContainer ? '0.0.0.0' : '127.0.0.1',
+          ...(input.cfg.extra_params ? { extraParams: input.cfg.extra_params } : {}),
+        })
+        anthropicBaseUrl = bridgeUrlForTarget(bridge, ctx.inContainer)
+        authToken = bridge.token
+        notes.push('bridge=openai-to-anthropic', `bridge_port=${bridge.port}`)
+      } else {
+        anthropicBaseUrl = ctx.effectiveBaseUrl
+        authToken = input.cfg.api_key
+        notes.push('bridge=none(native anthropic endpoint)')
+      }
+
+      const localEnv = buildClaudeLocalModelEnv({
+        provider: input.cfg.provider,
+        base_url: anthropicBaseUrl,
+        api_key: authToken,
+        model: input.cfg.model,
+      })
+      const args = buildClaudeArgs({
         ...(input.cfg.model ? { model: input.cfg.model } : {}),
         readOnly,
         ...(runnerConfig.extra_args ? { extraArgs: runnerConfig.extra_args } : {}),
       })
-      const child = await runChildProcess({
-        argv: [...splitBinaryArgs(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...argv],
-        cwd,
-        env,
-        signal: input.signal,
-        timeoutMs: input.budget?.maxWallClockMs,
+      const hostArgv = [...splitBinaryArgs(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...args]
+      const containerArgv = [containerBinaryName(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...args]
+      const acc = createClaudeAccumulator()
+      const secrets = [input.cfg.api_key, authToken]
+
+      const child = await ctx.run({
+        hostArgv,
+        containerArgv,
+        injectedEnv: { ...localEnv.env, ...(runnerConfig.env_overrides ?? {}) },
         stdin: prompt,
         onStdoutLine: (line) =>
           consumeClaudeJsonLine(line, acc, {
@@ -263,7 +304,7 @@ export const claudeCodeRunner: AgentRunner = {
             ...(input.onToken ? { onToken: input.onToken } : {}),
           }),
         onStderrLine: (line) => {
-          input.onToken?.(`[claude:stderr] ${scrubSecrets(line, [input.cfg.api_key])}\n`)
+          input.onToken?.(`[claude:stderr] ${scrubSecrets(line, secrets)}\n`)
         },
       })
       const extraction = extractAndValidateCliResult({
@@ -282,11 +323,23 @@ export const claudeCodeRunner: AgentRunner = {
         toolCalls: acc.toolCalls,
         usage: acc.usage,
         turns: acc.turns,
-        secrets: [input.cfg.api_key],
-        notes: [readOnly ? 'permission=read-only(Read,Grep,Glob)' : 'permission=bypassPermissions'],
+        secrets,
+        notes: [
+          readOnly ? 'permission=read-only(Read,Grep,Glob)' : 'permission=bypassPermissions',
+          `target=${ctx.target}`,
+          ...notes,
+          ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
+        ],
       })
     } finally {
-      await localEnv.cleanup()
+      if (bridge) {
+        try {
+          await bridge.close()
+        } catch {
+          /* 关闭失败不影响结果 */
+        }
+      }
+      ctx.cleanup()
     }
   },
 }

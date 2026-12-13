@@ -3,24 +3,35 @@
  *
  * 目标：把「一个 Agent 节点怎么跑」从 `agentLoop` 单一路径解耦成可插拔 Runner。
  * - `builtin`：现有自研工具循环（`runAgentStep`），**默认值，行为逐字节不变**；
- * - `codex` / `claude_code` / `custom_cli`：通过 Prompt 驱动外部 CLI，本地模型经
- *   `localModelEnv.ts` 注入隔离环境（不动宿主机 `~/.codex` / `~/.claude`）。
+ * - `codex` / `claude_code` / `deepseek_harness` / `antigravity` / `custom_cli`：
+ *   通过 Prompt 驱动外部 CLI，本地模型经 `localModelEnv.ts` 注入隔离环境
+ *   （不动宿主机 `~/.codex` / `~/.claude` / `~/.deepseek` / `~/.antigravity`）。
  *
- * 本文件只定义契约，不引入任何运行时依赖，便于后续继续扩展
- * （预留 `deepseek_harness` / `antigravity`）。
+ * 本文件只定义契约，不引入任何运行时依赖。
  */
 import type { AgentStepInput, AgentStepResult } from '../types'
 import { ROLE_PERMISSION_PROFILES } from '../../policy/profiles'
+
 /** 已实现（可路由）的 Runner 种类 */
-export const AGENT_RUNNER_KINDS = ['builtin', 'codex', 'claude_code', 'custom_cli'] as const
+export const AGENT_RUNNER_KINDS = [
+  'builtin',
+  'codex',
+  'claude_code',
+  'deepseek_harness',
+  'antigravity',
+  'custom_cli',
+] as const
 export type AgentRunnerKind = (typeof AGENT_RUNNER_KINDS)[number]
 
-/** 预留扩展位：类型上允许出现，运行时按「未安装 / 未实现」处理 */
-export const PLANNED_RUNNER_KINDS = ['deepseek_harness', 'antigravity'] as const
-export type PlannedRunnerKind = (typeof PLANNED_RUNNER_KINDS)[number]
+/**
+ * 预留扩展位（当前为空）：类型/逻辑上保留这条通道，
+ * 后续加新 Runner 时先登记在这里，运行时按「未实现 → 回落 builtin」处理。
+ */
+export const PLANNED_RUNNER_KINDS: readonly string[] = []
+export type PlannedRunnerKind = string
 
-/** 任何可写进配置的 Runner 名（含预留位，便于配置校验给出明确错误） */
-export type AgentRunnerKindInput = AgentRunnerKind | PlannedRunnerKind
+/** 任何可写进配置的 Runner 名 */
+export type AgentRunnerKindInput = AgentRunnerKind
 
 /**
  * 执行位置：
@@ -36,7 +47,7 @@ export type RunnerSandboxMode = 'read_only' | 'workspace_write' | 'danger_full_a
 /** 单个节点上的 Runner 配置（持久化在配置中心；可被分组 / 角色 / 流水线覆盖） */
 export interface AgentRunnerConfig {
   kind: AgentRunnerKind
-  /** 缺省 `host_workspace`（本轮唯一实现） */
+  /** 缺省 `host_workspace`；`in_container` = 在项目 1:1 容器里跑（见 `containerExec.ts`） */
   execution_target?: AgentRunnerExecutionTarget
   /** 覆盖可执行文件路径（如 `/usr/local/bin/codex`）；缺省按 PATH 查找 */
   binary?: string
@@ -48,6 +59,17 @@ export interface AgentRunnerConfig {
   env_overrides?: Record<string, string>
   /** 沙箱档位覆盖；缺省按角色权限档位（`ROLE_PERMISSION_PROFILES`）推导 */
   sandbox?: RunnerSandboxMode
+}
+
+/**
+ * `in_container` 执行所需的容器引用（由 `pipelineEngine` 从 `linked_session` 透传）。
+ * 缺省时 Runner **必须显式失败**，不允许静默降级到宿主机执行。
+ */
+export interface RunnerContainerRef {
+  /** `docker exec <ref>` 用的容器名或 ID */
+  ref: string
+  container_name?: string | null
+  container_id?: string | null
 }
 
 /** 探测结果（`GET /api/v1/runners` 直接用它，不抛异常） */
@@ -86,6 +108,8 @@ export const RUNNER_DISPLAY_NAMES: Record<AgentRunnerKind, string> = {
   builtin: '内置 Agent 循环（builtin）',
   codex: 'Codex CLI（codex exec）',
   claude_code: 'Claude Code CLI（claude -p）',
+  deepseek_harness: 'DeepSeek Harness CLI（deepseek）',
+  antigravity: 'Antigravity CLI（antigravity）',
   custom_cli: '自定义 CLI（command_template）',
 }
 
@@ -96,7 +120,7 @@ export function isAgentRunnerKind(value: unknown): value is AgentRunnerKind {
   return typeof value === 'string' && (AGENT_RUNNER_KINDS as readonly string[]).includes(value)
 }
 
-export function isPlannedRunnerKind(value: unknown): value is PlannedRunnerKind {
+export function isPlannedRunnerKind(value: unknown): boolean {
   return typeof value === 'string' && (PLANNED_RUNNER_KINDS as readonly string[]).includes(value)
 }
 

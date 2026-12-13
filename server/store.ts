@@ -4220,6 +4220,10 @@ export class ScientistStore {
       agent_model_overrides: body.agent_model_overrides ?? null,
       prompt_overrides: body.prompt_overrides ?? null,
       stub_script: body.stub_script ?? null,
+      // Runner 层：单条流水线的 Runner 覆盖（非法 kind 直接 422，见 normalizePipelineRunnerOverrides）
+      runner_overrides: this.normalizePipelineRunnerOverrides(
+        (body as PipelineCreateRequest & { runner_overrides?: unknown }).runner_overrides,
+      ),
     })
     pipe.workspace_path = project.task_dir_path
     sess.pipeline_run_id = pipe.id
@@ -4265,8 +4269,64 @@ export class ScientistStore {
     }
   }
 
+  /**
+   * Runner 层：规范化 + 严格校验「单条流水线的 Runner 覆盖」。
+   * - `undefined` → 不动（返回 null，调用方跳过）
+   * - `null` → 清空（返回 `{}`）
+   * - 非法 kind / 未知分组 / 未知角色 → 422（不静默收敛成 builtin，避免「以为换 Engine 了其实没换」）
+   */
+  normalizePipelineRunnerOverrides(raw: unknown): RunnerScopeConfig | null {
+    if (raw === undefined) return null
+    if (raw === null) return {}
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new HttpError(422, 'runner_overrides 必须是对象（{default, groups, roles}）')
+    }
+    const source = raw as Record<string, unknown>
+    const assertConfig = (value: unknown, where: string): void => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new HttpError(422, `${where}: 需要 Runner 配置对象`)
+      }
+      const kind = (value as Record<string, unknown>).kind
+      if (!isAgentRunnerKind(kind)) {
+        throw new HttpError(
+          422,
+          `${where}: 未知 Runner「${String(kind)}」（允许：${AGENT_RUNNER_KINDS.join(', ')}）`,
+        )
+      }
+    }
+    if (source.default) assertConfig(source.default, 'runner_overrides.default')
+    if (source.groups !== undefined && source.groups !== null) {
+      if (typeof source.groups !== 'object' || Array.isArray(source.groups)) {
+        throw new HttpError(422, 'runner_overrides.groups 必须是对象')
+      }
+      for (const [groupKey, value] of Object.entries(source.groups as Record<string, unknown>)) {
+        const group = AGENT_GROUP_VIEWS.find((item) => item.key === groupKey)
+        if (!group) throw new HttpError(422, `未知角色分组: ${groupKey}`)
+        if (value) assertConfig(value, `runner_overrides.groups.${groupKey}`)
+      }
+    }
+    if (source.roles !== undefined && source.roles !== null) {
+      if (typeof source.roles !== 'object' || Array.isArray(source.roles)) {
+        throw new HttpError(422, 'runner_overrides.roles 必须是对象')
+      }
+      for (const [roleId, value] of Object.entries(source.roles as Record<string, unknown>)) {
+        if (roleId !== RUNNER_DEFAULT_SCOPE_KEY && !ROLE_MAP.has(roleId)) {
+          throw new HttpError(422, `未注册的子 Agent 角色: ${roleId}`)
+        }
+        if (value) assertConfig(value, `runner_overrides.roles.${roleId}`)
+      }
+    }
+    return normalizeRunnerScopeConfig(source)
+  }
+
   updatePipeline(runId: string, payload: PipelineUpdateRequest): PipelineDetailResponse {
-    const updated = this.pipelines.update(runId, payload)
+    const runnerOverrides = this.normalizePipelineRunnerOverrides(
+      (payload as PipelineUpdateRequest & { runner_overrides?: unknown }).runner_overrides,
+    )
+    const updated = this.pipelines.update(runId, {
+      ...payload,
+      ...(runnerOverrides === null ? {} : { runner_overrides: runnerOverrides }),
+    })
     const serialized = this.pipelines.serializeOne(updated.id)
     if (serialized) this.db.upsertPipelineRecord(serialized)
     return this.pipelines.toDetail(updated, this.getGlobalBindingsRecord())

@@ -947,6 +947,31 @@ export class PipelineEngine {
     return (input: AgentStepInput) => runStepWithRunner(input, config)
   }
 
+  /**
+   * Runner 层（`in_container`）：取该 run 关联的项目容器引用。
+   * 拿不到就返回 null —— 由 Runner 显式报错（不静默降级到宿主机执行）。
+   */
+  private runnerContainerRefFor(
+    run: PipelineRecord,
+  ): { ref: string; container_name: string | null; container_id: string | null } | null {
+    if (!run.linked_session_id) return null
+    try {
+      const detail = this.hooks.getSessionDetail?.(run.linked_session_id) ?? null
+      const containerId = String(detail?.container_id ?? '').trim()
+      const containerName = String(detail?.effective_config?.container_name ?? '').trim()
+      const ref = containerName || containerId
+      if (!ref) return null
+      return {
+        ref,
+        container_name: containerName || null,
+        container_id: containerId || null,
+      }
+    } catch (err) {
+      this.warnSession('读取关联容器失败（in_container 执行将显式失败）', err)
+      return null
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // R5（§1 / §4）· 会话级闸门与档位（解析顺序：session → role → run，只允许收紧）
   // ---------------------------------------------------------------------------
@@ -3345,12 +3370,21 @@ export class PipelineEngine {
       stepScopeKey,
       onChildUsage: (usage) => childUsages.push(usage),
     })
+    // Runner 层：把项目 1:1 容器透传给外部 Runner（`in_container` 执行模式需要）
+    const runnerContainer = this.runnerContainerRefFor(run)
     const agentInput: AgentStepInput = {
       run: {
         run_id: run.id,
         project_id: run.project_id,
         session_id: run.linked_session_id,
         stage,
+        ...(runnerContainer?.ref
+          ? {
+              container_ref: runnerContainer.ref,
+              container_name: runnerContainer.container_name ?? null,
+              container_id: runnerContainer.container_id ?? null,
+            }
+          : {}),
       },
       role,
       instruction,

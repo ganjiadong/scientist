@@ -37,10 +37,12 @@
 
 
 ### 6. 可插拔 Agent 执行引擎（Agent Runner）
-- **一个节点可以用三种外部 CLI 跑**：`builtin`（默认，进程内自研工具循环，行为与之前完全一致）、`codex`（`codex exec --json`）、`claude_code`（`claude -p --output-format stream-json`）、`custom_cli`（任意命令模板，支持 `{{prompt_file}}` / `{{output_file}}` / `{{cwd}}` / `{{model}}` / `{{base_url}}` 占位符）。预留 `deepseek_harness` / `antigravity`。
-- **配置优先级**：`流水线覆盖[角色] > 流水线覆盖[分组] > 全局[角色] > 全局[分组] > 全局默认 > builtin`；`PAPER_FACTORY_DEFAULT_RUNNER` 可覆盖默认槽位，`PAPER_FACTORY_AGENT_RUNNERS=0` 可一键回滚到 builtin。
-- **本地模型原生支持**：为每个步骤生成**仅作用于该子进程**的隔离环境 —— Codex 用临时 `CODEX_HOME`（内含按端点生成的 `config.toml`，`wire_api = "chat"`，适配 vLLM / Ollama / LM Studio），Claude Code 注入 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL`，自定义 CLI 注入 `PF_LLM_*` + `OPENAI_*` + `ANTHROPIC_*`；跑完即删，**不修改宿主机 `~/.codex` / `~/.claude`**，日志与错误消息不含明文 `api_key`。
-- **结构化交付同一套验收**：任务包写 `.pf/runs/<run_id>/steps/<step_key>/prompt.md`，结果写同目录 `result.json`，宿主用与内置循环**同一个** schema 校验器验收；没有 `result.json` 时从 stdout 的最后一个 JSON 对象兜底。
+- **一个节点可以用六种执行引擎跑**：`builtin`（默认，进程内自研工具循环，行为与之前完全一致）、`codex`（`codex exec --json`）、`claude_code`（`claude -p --output-format stream-json`）、`deepseek_harness`（`deepseek`）、`antigravity`（`antigravity`）、`custom_cli`（任意命令模板，支持 `{{prompt_file}}` / `{{output_file}}` / `{{cwd}}` / `{{model}}` / `{{base_url}}` 占位符）。
+- **配置优先级**：`流水线覆盖[角色] > 流水线覆盖[分组] > 全局[角色] > 全局[分组] > 全局默认 > builtin`；`PAPER_FACTORY_DEFAULT_RUNNER` 可覆盖默认槽位，`PAPER_FACTORY_AGENT_RUNNERS=0` 可一键回滚到 builtin。单条流水线的覆盖可用 `POST /api/v1/pipelines` 的 `runner_overrides` 或 `PATCH /api/v1/pipelines/:id`（`null` = 清空）。
+- **本地模型原生支持**：为每个步骤生成**仅作用于该子进程**的隔离环境 —— Codex 用临时 `CODEX_HOME`（内含按端点生成的 `config.toml`，`wire_api = "chat"`，适配 vLLM / Ollama / LM Studio），Claude Code 注入 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL`，DeepSeek / Antigravity 注入 `DEEPSEEK_*` / `ANTIGRAVITY_*` + `OPENAI_*` + `PF_LLM_*`；跑完即删，**不修改宿主机 `~/.codex` / `~/.claude`**，日志与错误消息不含明文 `api_key`。
+- **Claude Code 可直连任意 OpenAI 兼容端点**：端点 `provider` 不是 Anthropic 时，自动起一个**本步骤独占**的本地协议桥接（`anthropicBridge`，随机端口 + 一次性 Bearer Token，`/v1/messages` ↔ `/v1/chat/completions` 双向转换，含 SSE 流与 `tools`/`tool_use`/`tool_result`），步骤结束立即关闭释放端口。
+- **`in_container` 执行模式**：外部 CLI 可在项目 1:1 容器内用 `docker exec -i -w /workspace` 跑；宿主工作区映射为 `/workspace`，`localhost` 端点自动改写为 `host.docker.internal`；**没有运行中的关联容器时显式失败**，绝不静默降级到宿主机。
+- **结构化交付同一套验收**：任务包写 `.pf/runs/<run_id>/steps/<step_key>/prompt.md`，结果写同目录 `result.json`，宿主用与内置循环**同一个** schema 校验器验收；没有 `result.json` 时从 stdout 的最后一个 JSON 对象兜底。**只读角色**的 Prompt 会禁止写任何文件（含 `result.json`），改为在回复末尾输出 ```json 代码块。
 - **接口**：`GET /api/v1/runners`（实时探测各 Runner 是否安装 / 版本 / 支持特性）、`GET|PUT /api/v1/config/runners`（全局默认 / 分组 / 角色级绑定与自定义参数）。
 ---
 

@@ -5,20 +5,20 @@
  * - Prompt 从 **stdin** 传入（`codex exec -`），避免 Windows 命令行长度上限；
  * - 沙箱按角色权限档位收紧：只读角色 `--sandbox read-only`，写角色 `workspace-write`；
  * - 本地模型：`localModelEnv` 生成临时 `CODEX_HOME`（不碰宿主 `~/.codex`）；
- * - `--json` 的 JSONL 事件流逐行翻译成 `AgentEvent` / `onToken` / `tool_calls` / `usage`；
+ *   `in_container` 时 `CODEX_HOME` 落在 `<workspace>/.pf/tmp/<step>/codex-home`（容器内可见）；
+ * - `--json` 的 JSONL 事件流逐行翻译成 `AgentEvent` / `onToken` / `tool_calls` / `usage`，
+ *   并按 `call_id` 去重（`item.started`/`updated`/`completed` 会重复出现同一个 item）；
  * - 终止：`AbortSignal` 或 `budget.maxWallClockMs` → SIGTERM → SIGKILL（见 `childProcess.ts`）。
  */
 import fs from 'node:fs'
+import path from 'node:path'
 import type { LlmUsage } from '../../llm/types'
 import type { AgentEvent, AgentStepInput, AgentStepResult, ToolCallRecord } from '../types'
-import { probeBinaryVersion, runChildProcess, splitBinaryArgs } from './childProcess'
+import { probeBinaryVersion, splitBinaryArgs } from './childProcess'
 import { addUsage, buildCliStepResult, codexSandboxFlag, emptyUsage, pickUsageFrom } from './cliOutcome'
-import { composeRunnerEnv, createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
-import {
-  extractAndValidateCliResult,
-  stepKeyFor,
-  writeCliPrompt,
-} from './promptContract'
+import { createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
+import { prepareCliRun } from './cliRun'
+import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
 import type { AgentRunner, AgentRunnerConfig, RunnerProbeResult, RunnerSandboxMode } from './types'
 import { RUNNER_DISPLAY_NAMES, resolveSandboxModeForRole } from './types'
 
@@ -59,10 +59,21 @@ export interface CodexAccumulator {
   usage: LlmUsage
   turns: number
   toolCalls: ToolCallRecord[]
+  /** 已发射过 `tool_call_started` 的 call_id（`item.started`/`updated`/`completed` 会重复出现同一 id） */
+  startedCallIds: Set<string>
+  /** 已落库（`toolCalls` + `tool_call_finished`）的 call_id，避免重复计数 */
+  finishedCallIds: Set<string>
 }
 
 export function createCodexAccumulator(): CodexAccumulator {
-  return { finalText: '', usage: emptyUsage(), turns: 0, toolCalls: [] }
+  return {
+    finalText: '',
+    usage: emptyUsage(),
+    turns: 0,
+    toolCalls: [],
+    startedCallIds: new Set<string>(),
+    finishedCallIds: new Set<string>(),
+  }
 }
 
 let codexCallSeq = 0
@@ -79,9 +90,22 @@ function itemText(item: Record<string, unknown>): string {
   return ''
 }
 
+/** 生命周期事件：同一 call_id 的 started 只发一次（Codex 会对同一 item 反复发 updated） */
+function emitStartedOnce(
+  acc: CodexAccumulator,
+  hooks: { onEvent?: (event: AgentEvent) => void },
+  callId: string,
+  name: string,
+  preview: string,
+): void {
+  if (acc.startedCallIds.has(callId)) return
+  acc.startedCallIds.add(callId)
+  hooks.onEvent?.({ type: 'tool_call_started', call_id: callId, name, args_preview: preview })
+}
+
 /**
  * 逐行消费 Codex 的 JSONL 事件（导出供离线测试）：
- * 文本 → `onToken`；工具动作 → `AgentEvent.tool_call_started/finished`；usage → 累加。
+ * 文本 → `onToken`；工具动作 → `AgentEvent.tool_call_started/finished`（按 call_id 去重）；usage → 累加。
  */
 export function consumeCodexJsonLine(
   line: string,
@@ -142,14 +166,9 @@ export function consumeCodexJsonLine(
         : String(entry.command ?? entry.name ?? 'command')
       const done = type === 'item.completed' || entry.status === 'completed'
       const exitCode = typeof entry.exit_code === 'number' ? entry.exit_code : null
-      // 起始事件总是发（前端时间线靠它配平），完成事件只在 done 时发
-      hooks.onEvent?.({
-        type: 'tool_call_started',
-        call_id: callId,
-        name: 'shell',
-        args_preview: command.slice(0, 200),
-      })
-      if (!done) return
+      emitStartedOnce(acc, hooks, callId, 'shell', command.slice(0, 200))
+      if (!done || acc.finishedCallIds.has(callId)) return
+      acc.finishedCallIds.add(callId)
       hooks.onEvent?.({
         type: 'tool_call_finished',
         call_id: callId,
@@ -172,13 +191,11 @@ export function consumeCodexJsonLine(
     }
     if (itemType === 'file_change' || itemType === 'patch_apply') {
       const callId = String(entry.id ?? nextCallId())
-      const path = String(entry.path ?? entry.file ?? 'workspace')
-      hooks.onEvent?.({
-        type: 'tool_call_started',
-        call_id: callId,
-        name: 'edit',
-        args_preview: path.slice(0, 200),
-      })
+      const filePath = String(entry.path ?? entry.file ?? 'workspace')
+      const done = type === 'item.completed' || entry.status === 'completed'
+      emitStartedOnce(acc, hooks, callId, 'edit', filePath.slice(0, 200))
+      if (!done || acc.finishedCallIds.has(callId)) return
+      acc.finishedCallIds.add(callId)
       hooks.onEvent?.({
         type: 'tool_call_finished',
         call_id: callId,
@@ -191,7 +208,7 @@ export function consumeCodexJsonLine(
       acc.toolCalls.push({
         call_id: callId,
         name: 'edit',
-        arguments: { path },
+        arguments: { path: filePath },
         ok: true,
         duration_ms: 0,
         turn: Math.max(1, acc.turns),
@@ -212,6 +229,13 @@ export function consumeCodexJsonLine(
   }
 }
 
+/** 容器内用的命令名（`binary` 可能是宿主绝对路径或 `node x.js` 包装命令） */
+function containerBinaryName(binary: string | undefined, fallback: string): string {
+  const first = splitBinaryArgs(binary, fallback)[0] ?? fallback
+  const base = path.basename(first.replace(/\\/g, '/'))
+  return base || fallback
+}
+
 export const codexRunner: AgentRunner = {
   kind: 'codex',
 
@@ -229,7 +253,7 @@ export const codexRunner: AgentRunner = {
         : (probed.message ?? `未找到 ${binary}：请安装 Codex CLI 或配置 binary 路径`),
       features: {
         host_workspace: true,
-        in_container: false,
+        in_container: true,
         structured_output: true,
         streaming_events: true,
         local_model_env: true,
@@ -240,37 +264,25 @@ export const codexRunner: AgentRunner = {
   },
 
   async run(input: AgentStepInput, runnerConfig: AgentRunnerConfig): Promise<AgentStepResult> {
-    if (runnerConfig.execution_target === 'in_container') {
-      return {
-        finished: false,
-        finalPayload: null,
-        toolCalls: [],
-        usage: emptyUsage(),
-        turns: 1,
-        transcript: [],
-        usageDelta: { input_tokens: 0, output_tokens: 0, tool_calls: 0, wall_ms: 0 },
-        nextState: 'failed',
-        error: {
-          kind: 'llm',
-          message: 'codex Runner 的 in_container 执行位置本轮尚未实现（只支持 host_workspace）',
-        },
-      }
-    }
-
-    const cwd = input.workspace.rootDir
     const stepKey = stepKeyFor({
       roleId: input.role.role_id,
       stage: input.run.stage ?? null,
       scopeKey: input.run.session_id ?? input.run.run_id,
     })
+    const ctx = prepareCliRun(input, runnerConfig, stepKey)
+    const sandbox = resolveSandboxModeForRole(input.role.role_id, runnerConfig)
+    const readOnly = sandbox === 'read_only'
+
     const { paths, prompt } = writeCliPrompt(input, {
-      workspaceRoot: cwd,
+      workspaceRoot: ctx.workspaceRoot,
       runId: input.run.run_id,
       stepKey,
+      view: ctx.inContainer ? 'container' : 'host',
       options: {
         runnerKind: 'codex',
         model: input.cfg.model,
-        baseUrl: input.cfg.base_url,
+        baseUrl: ctx.effectiveBaseUrl,
+        readOnly,
       },
     })
     // 上一次尝试可能留下 result.json：必须先删，否则会把旧结果当成新结果
@@ -280,24 +292,28 @@ export const codexRunner: AgentRunner = {
       /* ignore */
     }
 
-    const sandbox = resolveSandboxModeForRole(input.role.role_id, runnerConfig)
-    const localEnv = await createRunnerLocalModelEnv({ kind: 'codex', cfg: input.cfg })
     const acc = createCodexAccumulator()
-    let stderrTail = ''
+    // `in_container` 时 CODEX_HOME 必须落在工作区内（容器可见），宿主模式下仍用系统临时目录
+    const codexHome = ctx.inContainer ? ctx.tempDir('codex-home') : null
+    const localEnv = await createRunnerLocalModelEnv({
+      kind: 'codex',
+      cfg: input.cfg,
+      baseUrlOverride: ctx.effectiveBaseUrl,
+      ...(codexHome ? { tempRoot: codexHome.hostDir, codexHomeForCli: codexHome.cliDir } : {}),
+    })
     try {
-      const env = composeRunnerEnv(process.env, localEnv.env, runnerConfig.env_overrides)
-      const argv = buildCodexExecArgs({
-        cwd,
+      const execArgs = buildCodexExecArgs({
+        cwd: ctx.cliCwd,
         sandbox,
         ...(input.cfg.model ? { model: input.cfg.model } : {}),
         ...(runnerConfig.extra_args ? { extraArgs: runnerConfig.extra_args } : {}),
       })
-      const child = await runChildProcess({
-        argv: [...splitBinaryArgs(runnerConfig.binary, DEFAULT_CODEX_BINARY), ...argv],
-        cwd,
-        env,
-        signal: input.signal,
-        timeoutMs: input.budget?.maxWallClockMs,
+      const hostArgv = [...splitBinaryArgs(runnerConfig.binary, DEFAULT_CODEX_BINARY), ...execArgs]
+      const containerArgv = [containerBinaryName(runnerConfig.binary, DEFAULT_CODEX_BINARY), ...execArgs]
+      const child = await ctx.run({
+        hostArgv,
+        containerArgv,
+        injectedEnv: { ...localEnv.env, ...(runnerConfig.env_overrides ?? {}) },
         stdin: prompt,
         onStdoutLine: (line) =>
           consumeCodexJsonLine(line, acc, {
@@ -305,8 +321,7 @@ export const codexRunner: AgentRunner = {
             ...(input.onToken ? { onToken: input.onToken } : {}),
           }),
         onStderrLine: (line) => {
-          stderrTail = scrubSecrets(`${stderrTail}${line}\n`, [input.cfg.api_key]).slice(-4000)
-          input.onToken?.(`[codex:stderr] ${line}\n`)
+          input.onToken?.(`[codex:stderr] ${scrubSecrets(line, [input.cfg.api_key])}\n`)
         },
       })
       const extraction = extractAndValidateCliResult({
@@ -326,10 +341,15 @@ export const codexRunner: AgentRunner = {
         usage: acc.usage,
         turns: acc.turns,
         secrets: [input.cfg.api_key],
-        notes: [`sandbox=${codexSandboxFlag(sandbox)}`],
+        notes: [
+          `sandbox=${codexSandboxFlag(sandbox)}`,
+          `target=${ctx.target}`,
+          ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
+        ],
       })
     } finally {
       await localEnv.cleanup()
+      ctx.cleanup()
     }
   },
 }

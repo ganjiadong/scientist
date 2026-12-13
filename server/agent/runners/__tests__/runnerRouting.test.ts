@@ -139,23 +139,35 @@ test('runnerRouting: PAPER_FACTORY_AGENT_RUNNERS=0 一键回滚到 builtin（带
   assert.match(String(route.warning), /PAPER_FACTORY_AGENT_RUNNERS/)
 })
 
-test('runnerRouting: 预留 Runner（deepseek_harness / antigravity）回落 builtin 并给出 warning', () => {
-  const route = resolveRunnerRoute({
+test('runnerRouting: deepseek_harness / antigravity 已是正式 Runner；未知 kind 仍收敛 builtin（不抛）', () => {
+  for (const kind of ['deepseek_harness', 'antigravity'] as const) {
+    const route = resolveRunnerRoute({
+      roleId: 'subset_coder',
+      group: 'coding',
+      global: { default: { kind: 'builtin' } },
+      pipeline: { roles: { subset_coder: { kind } } },
+      env: {},
+    })
+    assert.equal(route.source, 'pipeline_role')
+    assert.equal(route.config.kind, kind)
+    assert.equal(route.warning, undefined)
+  }
+
+  const unknown = resolveRunnerRoute({
     roleId: 'subset_coder',
     group: 'coding',
-    global: { default: { kind: 'builtin' } },
-    pipeline: { roles: { subset_coder: { kind: 'deepseek_harness' } as never } },
+    global: {},
+    pipeline: { roles: { subset_coder: { kind: 'no-such-runner' } as never } },
     env: {},
   })
-  assert.equal(route.config.kind, 'builtin')
-  assert.match(String(route.warning), /预留扩展位/)
+  assert.equal(unknown.config.kind, 'builtin', '未知 kind 必须收敛成 builtin 而不是炸掉流水线')
 })
 
 test('runnerRouting: registry 默认走 builtin，未注册 kind 也回落 builtin', async () => {
   cleanEnv()
   assert.deepEqual(
     listRunners().map((runner) => runner.kind),
-    ['builtin', 'codex', 'claude_code', 'custom_cli'],
+    ['builtin', 'codex', 'claude_code', 'deepseek_harness', 'antigravity', 'custom_cli'],
   )
   assert.equal(getRunner('codex').kind, 'codex')
   assert.equal(getRunner('not-a-runner').kind, 'builtin')
@@ -232,8 +244,15 @@ test('runnerRouting: 配置中心读写 —— 分组/角色覆盖、优先级�
   assert.equal(view0.default.kind, 'builtin', '缺省必须是 builtin（零破坏）')
   assert.deepEqual(view0.groups, {})
   assert.deepEqual(view0.roles, {})
-  assert.deepEqual(view0.kinds, ['builtin', 'codex', 'claude_code', 'custom_cli'])
-  assert.deepEqual(view0.planned_kinds, ['deepseek_harness', 'antigravity'])
+  assert.deepEqual(view0.kinds, [
+    'builtin',
+    'codex',
+    'claude_code',
+    'deepseek_harness',
+    'antigravity',
+    'custom_cli',
+  ])
+  assert.deepEqual(view0.planned_kinds, [])
   assert.equal(view0.env_default, null)
   assert.equal(view0.runners_disabled, false)
 
@@ -276,9 +295,11 @@ test('runnerRouting: 配置中心读写 —— 分组/角色覆盖、优先级�
   assert.equal(fallbackRoute.source, 'builtin_fallback')
   assert.equal(fallbackRoute.config.kind, 'builtin')
 
-  // 非法配置：未知 kind / 预留位 / custom_cli 缺模板 / 未知分组 / 未知角色
+  // 新增的两个 Runner 现在可以正常绑定
+  const antigravityBound = store.updateRunnerConfig({ default: { kind: 'antigravity' } })
+  assert.equal(antigravityBound.default.kind, 'antigravity')
+  // 非法配置：未知 kind / custom_cli 缺模板 / 未知分组 / 未知角色
   assert.throws(() => store.updateRunnerConfig({ default: { kind: 'nope' } as never }), /未知 Runner/)
-  assert.throws(() => store.updateRunnerConfig({ default: { kind: 'antigravity' } as never }), /预留扩展位/)
   assert.throws(() => store.updateRunnerConfig({ default: { kind: 'custom_cli' } }), /command_template/)
   assert.throws(() => store.updateRunnerConfig({ groups: { nope: { kind: 'builtin' } } }), /未知角色分组/)
   assert.throws(() => store.updateRunnerConfig({ roles: { nope: { kind: 'builtin' } } }), /未注册的子 Agent 角色/)

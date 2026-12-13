@@ -11,6 +11,8 @@ import { builtinRunner } from './builtinRunner'
 import { claudeCodeRunner } from './claudeCodeRunner'
 import { codexRunner } from './codexRunner'
 import { customCliRunner } from './customCliRunner'
+import { deepseekHarnessRunner } from './deepseekHarnessRunner'
+import { antigravityRunner } from './antigravityRunner'
 import { emptyUsage } from './cliOutcome'
 import {
   AGENT_RUNNER_KINDS,
@@ -25,7 +27,15 @@ import {
   type RunnerProbeResult,
 } from './types'
 
-const RUNNERS: AgentRunner[] = [builtinRunner, codexRunner, claudeCodeRunner, customCliRunner]
+/** 注册顺序 = `GET /api/v1/runners` 的展示顺序 */
+const RUNNERS: AgentRunner[] = [
+  builtinRunner,
+  codexRunner,
+  claudeCodeRunner,
+  deepseekHarnessRunner,
+  antigravityRunner,
+  customCliRunner,
+]
 
 const RUNNER_MAP = new Map<AgentRunnerKind, AgentRunner>(
   RUNNERS.map((runner) => [runner.kind, runner] as const),

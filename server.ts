@@ -945,6 +945,15 @@ function createApiRouter(): express.Router {
         }
       }
     }
+    // Runner 层：同一入口也能改「单条流水线的 Runner 覆盖」（`null` = 清空）
+    const runnerPatch = store.normalizePipelineRunnerOverrides(
+      (req.body as { runner_overrides?: unknown } | null)?.runner_overrides,
+    )
+    if (runnerPatch !== null) {
+      run.runner_overrides = runnerPatch
+      const serialized = store.pipelines.serializeOne(run.id)
+      if (serialized) store.db.upsertPipelineRecord(serialized)
+    }
     const affectedList = Array.from(affected)
     if (affectedList.length > 0) {
       store.pipelines.recordModelSwitch(run, affectedList, 'local-operator')
@@ -955,6 +964,7 @@ function createApiRouter(): express.Router {
       run_id: run.id,
       overrides: { ...run.overrides },
       prompt_overrides: { ...run.prompt_overrides },
+      runner_overrides: run.runner_overrides ?? {},
       affected_roles: affectedList,
       items: store.getAllRoleBindings(run.overrides, run.prompt_overrides),
     })
