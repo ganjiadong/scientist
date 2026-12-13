@@ -43,6 +43,7 @@ import type { PolicyDecision, RegisteredTool, ToolResult } from './types'
 import { LAYER_TITLES } from '../context/assemble'
 import { withGlobalGate } from './concurrency'
 import {
+  clampOutputTokens,
   createTokenBudget,
   estimateTokensWithCalibration,
   recordActualUsage,
@@ -821,6 +822,14 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
 
     emit({ type: 'agent_turn_started', turn, history_bytes: historyBytes(history) })
 
+    // 输出上限不能超过「窗口 - 当前 prompt」，否则 OpenAI 兼容服务端会直接 400。
+    // 角色配置可以写 262144（256k），实际请求按窗口余量收敛；模型真有 256k 窗口时
+    // 用 PAPER_FACTORY_DEFAULT_CONTEXT_WINDOW 把窗口也调大即可原样放行。
+    const requestMaxTokens =
+      maxTokens === undefined
+        ? undefined
+        : clampOutputTokens(maxTokens, tokenBudget.window, estimateHistoryTokens(history))
+
     let res: LlmResult
     try {
       res = await withGlobalGate('llm', () =>
@@ -828,7 +837,7 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
           ...(specs.length > 0 ? { tools: specs } : {}),
           signal,
           ...(temperature !== undefined ? { temperature } : {}),
-          ...(maxTokens !== undefined ? { maxTokens } : {}),
+          ...(requestMaxTokens !== undefined ? { maxTokens: requestMaxTokens } : {}),
           ...(input.onToken ? { onToken: input.onToken } : {}),
         }),
       )

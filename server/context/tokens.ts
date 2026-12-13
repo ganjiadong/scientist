@@ -50,6 +50,28 @@ export function usableInputBudget(window: number, reserveOutput = 0): number {
   return usable > 0 ? usable : Math.max(1, Math.floor(window))
 }
 
+/**
+ * 把「角色配置的输出上限」收敛到「窗口 - 已用 prompt」。
+ *
+ * 背景：角色 `max_tokens` 可以配到 262144（256k），但模型实际窗口可能只有 128k；
+ * 直接把 262144 发给 OpenAI 兼容服务端会被 400（max_tokens 超过上下文余量）。
+ * 这里按窗口余量收敛，并留 256 token 的协议余量；下限 512，避免把正常请求压没。
+ *
+ * 模型真有 256k 窗口时，把 `PAPER_FACTORY_DEFAULT_CONTEXT_WINDOW` 也设为 262144，
+ * 收敛后就是配置值本身。
+ */
+export function clampOutputTokens(
+  requested: number,
+  window: number,
+  promptTokens: number,
+  floor = 512,
+): number {
+  if (!Number.isFinite(requested) || requested <= 0) return Math.max(1, floor)
+  const room = Math.floor(window - Math.max(0, promptTokens) - 256)
+  if (room <= floor) return Math.max(1, floor)
+  return Math.max(1, Math.min(Math.floor(requested), room))
+}
+
 export interface TokenBudgetInput {
   window?: number | null
   reserve_output?: number | null

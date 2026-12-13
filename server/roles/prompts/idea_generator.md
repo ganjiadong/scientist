@@ -12,7 +12,7 @@ allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining
 max_turns: 12
 max_wall_clock_ms: 600000
 temperature: 0.6
-max_tokens: 2560
+max_tokens: 262144
 output_schema: IdeaCandidate
 ---
 
