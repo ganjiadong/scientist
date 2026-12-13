@@ -24,6 +24,8 @@ import {
   type AgentSessionSocketLike,
 } from './server/agent/session/wsEvents'
 import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
+import { probeAllRunners } from './server/agent/runners/registry'
+import type { AgentRunnerConfig, AgentRunnerKind } from './server/agent/runners/types'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
 const frontendDir = path.resolve(rootDir, 'frontend')
@@ -310,6 +312,49 @@ function createApiRouter(): express.Router {
       profiles: Array.from(store.profiles.keys()),
       profile_items: store.listProfiles(),
     })
+  })
+
+  // -------------------------------------------------------------------------
+  // Runner 层（可插拔执行引擎）：能力探测 + 配置中心
+  // -------------------------------------------------------------------------
+  router.get('/runners', async (_req, res, next) => {
+    try {
+      const view = store.getRunnerConfigView()
+      // 每种 Runner 用「配置里出现的第一条同名配置」探测（binary / command_template 可能是自定义路径）
+      const configs: Partial<Record<AgentRunnerKind, Partial<AgentRunnerConfig>>> = {}
+      const candidates: Array<{ kind: string; config: unknown }> = [
+        { kind: view.default.kind, config: view.default },
+        ...Object.values(view.groups).map((config) => ({ kind: config.kind, config })),
+        ...Object.values(view.roles).map((config) => ({ kind: config.kind, config })),
+      ]
+      for (const candidate of candidates) {
+        if (!configs[candidate.kind as AgentRunnerKind]) {
+          configs[candidate.kind as AgentRunnerKind] = candidate.config as Partial<AgentRunnerConfig>
+        }
+      }
+      const items = await probeAllRunners(configs)
+      res.json({
+        items,
+        kinds: view.kinds,
+        planned_kinds: view.planned_kinds,
+        bindings: { default: view.default, groups: view.groups, roles: view.roles },
+        env_default: view.env_default,
+      })
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  router.get('/config/runners', (_req, res) => {
+    res.json(store.getRunnerConfigView())
+  })
+
+  router.put('/config/runners', (req, res, next) => {
+    try {
+      res.json(store.updateRunnerConfig(req.body ?? {}))
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.put('/config/agent-models', (req, res) => {

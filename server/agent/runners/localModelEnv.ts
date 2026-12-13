@@ -1,0 +1,267 @@
+/**
+ * 本地模型动态环境变量 / 临时配置注入
+ *
+ * 外部 CLI 默认只认自己的配置目录（`~/.codex` / `~/.claude`）。为了让它们跑**本项目配置的
+ * LLM 端点**（vLLM / Ollama / LM Studio / 任意 OpenAI 兼容网关），这里为**当前子进程**生成
+ * 隔离环境：
+ * - Codex CLI：临时 `CODEX_HOME`（内含按端生成的 `config.toml`）+ `OPENAI_API_KEY`；
+ * - Claude Code：`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL`；
+ * - Custom CLI：`PF_LLM_*` + `OPENAI_*` + `ANTHROPIC_*` 全量注入。
+ *
+ * 硬约束：
+ * 1. **绝不修改宿主机 `~/.codex` / `~/.claude`**（临时目录在 `finally` 里删）；
+ * 2. **绝不**在日志 / 错误消息里出现明文 `api_key`（`redactSecret` / `scrubSecrets`）。
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import type { LlmCallConfig } from '../../llm/types'
+import type { AgentRunnerKind } from './types'
+
+/** 本地端点几乎都不校验 key；但 Codex / Claude CLI 缺 key 会拒绝启动，所以给占位值 */
+export const LOCAL_PLACEHOLDER_API_KEY = 'local-no-key'
+
+export interface LocalModelEnvResult {
+  /** 只作用于当前子进程的增量环境（调用方与 `process.env` 合并） */
+  env: Record<string, string>
+  /** 清理临时目录（幂等；在 `finally` 里 await） */
+  cleanup: () => Promise<void>
+  /** 日志用摘要（**只有键名与脱敏值**） */
+  summary: {
+    kind: AgentRunnerKind
+    injected: string[]
+    temp_dir: string | null
+    files: string[]
+    /** 端点是否看起来像本地模型（127.0.0.1 / localhost / ::1 / 常见本地端口） */
+    local_endpoint: boolean
+    key_source: 'endpoint' | 'placeholder' | 'none'
+  }
+  /** 临时目录（Codex 的 CODEX_HOME；其它 Runner 为 null） */
+  tempDir: string | null
+}
+
+const SECRET_ENV_PATTERN = /(key|token|secret|password|passwd|credential)/i
+
+/** 脱敏：永远不返回明文（只透露是否为空与长度量级） */
+export function redactSecret(value: string | null | undefined): string {
+  const text = String(value ?? '')
+  if (!text) return '(empty)'
+  if (text.length <= 4) return '***'
+  return `***(${text.length})`
+}
+
+/** 把可能泄漏的密钥从任意文本里抹掉（stderr / 错误消息出口统一过一遍） */
+export function scrubSecrets(text: string, secrets: Array<string | null | undefined>): string {
+  let out = String(text ?? '')
+  for (const secret of secrets) {
+    const value = String(secret ?? '')
+    if (value.length < 4) continue
+    out = out.split(value).join('[redacted]')
+  }
+  return out
+}
+
+/** 端点是否像本地模型（用于文档提示与日志，不改变行为） */
+export function isLocalEndpoint(baseUrl: string | null | undefined): boolean {
+  const url = String(baseUrl ?? '').toLowerCase()
+  if (!url) return false
+  return (
+    url.includes('127.0.0.1') ||
+    url.includes('localhost') ||
+    url.includes('0.0.0.0') ||
+    url.includes('[::1]') ||
+    url.includes('host.docker.internal') ||
+    /:(11434|1234|8000|8080|3000|5000|9000|4000)\b/.test(url)
+  )
+}
+
+/** TOML basic string（JSON 的转义是 TOML 基本字符串的子集） */
+function tomlString(value: string): string {
+  return JSON.stringify(String(value ?? ''))
+}
+
+export interface CodexConfigTomlArgs {
+  cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'model'>
+}
+
+/**
+ * 生成 Codex 的 `config.toml`：
+ * 自定义 `model_provider` + `wire_api = "chat"`（本地 OpenAI 兼容端点走 chat completions）。
+ * 只有官方 OpenAI 端点才用 `responses`。
+ */
+export function codexConfigToml(args: CodexConfigTomlArgs): string {
+  const provider = String(args.cfg.provider ?? '').toLowerCase()
+  const baseUrl = String(args.cfg.base_url ?? '').trim()
+  const officialOpenAI = provider === 'openai' && /(^|[/.])api\.openai\.com/i.test(baseUrl)
+  const wireApi = officialOpenAI ? 'responses' : 'chat'
+  return [
+    '# 由 Paper Factory 为本次步骤生成（跑完即删；不会写入宿主 ~/.codex）',
+    `model = ${tomlString(args.cfg.model)}`,
+    'model_provider = "pf_endpoint"',
+    '',
+    '[model_providers.pf_endpoint]',
+    'name = "Paper Factory LLM endpoint"',
+    `base_url = ${tomlString(baseUrl)}`,
+    `wire_api = ${tomlString(wireApi)}`,
+    'env_key = "OPENAI_API_KEY"',
+    'request_max_retries = 0',
+    'stream_max_retries = 0',
+    'stream_idle_timeout_ms = 300000',
+    '',
+  ].join('\n')
+}
+
+/** Codex CLI 的隔离环境（写临时 CODEX_HOME/config.toml） */
+export function buildCodexLocalModelEnv(args: {
+  cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'api_key' | 'model'>
+  /** 临时 CODEX_HOME 的父目录（缺省 os.tmpdir()） */
+  tempRoot?: string
+}): { env: Record<string, string>; tempDir: string; configPath: string; keySource: 'endpoint' | 'placeholder' } {
+  const baseRoot = args.tempRoot ?? os.tmpdir()
+  fs.mkdirSync(baseRoot, { recursive: true })
+  const tempDir = fs.mkdtempSync(path.join(baseRoot, 'pf-codex-home-'))
+  const configPath = path.join(tempDir, 'config.toml')
+  fs.writeFileSync(configPath, codexConfigToml({ cfg: args.cfg }), 'utf8')
+
+  const apiKey = String(args.cfg.api_key ?? '').trim()
+  const keySource: 'endpoint' | 'placeholder' = apiKey ? 'endpoint' : 'placeholder'
+  const env: Record<string, string> = {
+    CODEX_HOME: tempDir,
+    OPENAI_API_KEY: apiKey || LOCAL_PLACEHOLDER_API_KEY,
+    PF_LLM_PROVIDER: String(args.cfg.provider ?? ''),
+    PF_LLM_BASE_URL: String(args.cfg.base_url ?? ''),
+    PF_LLM_MODEL: String(args.cfg.model ?? ''),
+  }
+  return { env, tempDir, configPath, keySource }
+}
+
+/** Claude Code 的本地模型环境（Anthropic 兼容端点） */
+export function buildClaudeLocalModelEnv(
+  cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'api_key' | 'model'>,
+): { env: Record<string, string>; keySource: 'endpoint' | 'placeholder' } {
+  const apiKey = String(cfg.api_key ?? '').trim()
+  const keySource: 'endpoint' | 'placeholder' = apiKey ? 'endpoint' : 'placeholder'
+  const env: Record<string, string> = {
+    ANTHROPIC_BASE_URL: String(cfg.base_url ?? ''),
+    ANTHROPIC_AUTH_TOKEN: apiKey || LOCAL_PLACEHOLDER_API_KEY,
+    ANTHROPIC_MODEL: String(cfg.model ?? ''),
+    PF_LLM_PROVIDER: String(cfg.provider ?? ''),
+    PF_LLM_BASE_URL: String(cfg.base_url ?? ''),
+    PF_LLM_MODEL: String(cfg.model ?? ''),
+  }
+  return { env, keySource }
+}
+
+/** 任意外部 CLI 的标准注入（DeepSeek Harness / Antigravity / 自研脚本都读这套） */
+export function buildCustomCliLocalModelEnv(
+  cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'api_key' | 'model'>,
+): { env: Record<string, string>; keySource: 'endpoint' | 'placeholder' } {
+  const apiKey = String(cfg.api_key ?? '').trim()
+  const keySource: 'endpoint' | 'placeholder' = apiKey ? 'endpoint' : 'placeholder'
+  const resolved = apiKey || LOCAL_PLACEHOLDER_API_KEY
+  const baseUrl = String(cfg.base_url ?? '')
+  const env: Record<string, string> = {
+    PF_LLM_BASE_URL: baseUrl,
+    PF_LLM_API_KEY: resolved,
+    PF_LLM_MODEL: String(cfg.model ?? ''),
+    PF_LLM_PROVIDER: String(cfg.provider ?? ''),
+    OPENAI_BASE_URL: baseUrl,
+    OPENAI_API_KEY: resolved,
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_AUTH_TOKEN: resolved,
+  }
+  return { env, keySource }
+}
+
+export interface CreateRunnerEnvArgs {
+  kind: AgentRunnerKind
+  cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'api_key' | 'model'>
+  /** 临时目录父目录（测试注入；缺省 os.tmpdir()） */
+  tempRoot?: string
+}
+
+/**
+ * 统一入口：按 Runner 种类生成隔离环境 + 清理句柄。
+ * `builtin` 不需要任何注入（直接返回空环境与空 cleanup）。
+ */
+export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Promise<LocalModelEnvResult> {
+  const kind = args.kind
+  const baseUrl = String(args.cfg.base_url ?? '')
+  const localEndpoint = isLocalEndpoint(baseUrl)
+
+  if (kind === 'builtin') {
+    return {
+      env: {},
+      cleanup: async () => undefined,
+      tempDir: null,
+      summary: {
+        kind,
+        injected: [],
+        temp_dir: null,
+        files: [],
+        local_endpoint: localEndpoint,
+        key_source: 'none',
+      },
+    }
+  }
+
+  if (kind === 'codex') {
+    const built = buildCodexLocalModelEnv({ cfg: args.cfg, ...(args.tempRoot ? { tempRoot: args.tempRoot } : {}) })
+    return {
+      env: built.env,
+      tempDir: built.tempDir,
+      cleanup: async () => {
+        try {
+          fs.rmSync(built.tempDir, { recursive: true, force: true })
+        } catch {
+          /* 清理失败不影响主流程 */
+        }
+      },
+      summary: {
+        kind,
+        injected: Object.keys(built.env).sort(),
+        temp_dir: built.tempDir,
+        files: [built.configPath],
+        local_endpoint: localEndpoint,
+        key_source: built.keySource,
+      },
+    }
+  }
+
+  const built =
+    kind === 'claude_code' ? buildClaudeLocalModelEnv(args.cfg) : buildCustomCliLocalModelEnv(args.cfg)
+  return {
+    env: built.env,
+    tempDir: null,
+    cleanup: async () => undefined,
+    summary: {
+      kind,
+      injected: Object.keys(built.env).sort(),
+      temp_dir: null,
+      files: [],
+      local_endpoint: localEndpoint,
+      key_source: built.keySource,
+    },
+  }
+}
+
+/**
+ * 把当前 Runner 的增量环境展开成子进程环境：
+ * - 基线 `process.env`（CLI 需要 PATH / HOME 等）；
+ * - 本地模型注入（优先级高于宿主环境）；
+ * - 配置里的 `env_overrides`（最高优先级，用户显式覆盖）。
+ */
+export function composeRunnerEnv(
+  base: NodeJS.ProcessEnv,
+  injected: Record<string, string>,
+  overrides?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  return { ...base, ...injected, ...(overrides ?? {}) }
+}
+
+/** 日志用的环境摘要：**只列键名**，敏感键给脱敏标记 */
+export function describeRunnerEnv(env: Record<string, string>): Array<{ key: string; value: string }> {
+  return Object.keys(env)
+    .sort()
+    .map((key) => ({ key, value: SECRET_ENV_PATTERN.test(key) ? redactSecret(env[key]) : String(env[key]) }))
+}

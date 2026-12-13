@@ -372,6 +372,8 @@ export class PaperFactoryDb {
         stub_script_json TEXT NOT NULL,
         overrides_json TEXT NOT NULL,
         prompt_overrides_json TEXT NOT NULL,
+        -- Runner 层（可插拔执行引擎）：单条流水线的 Runner 覆盖（缺省 '{}' = 不覆盖）
+        runner_overrides_json TEXT NOT NULL DEFAULT '{}',
         state_json TEXT NOT NULL,
         stage_entered_json TEXT NOT NULL,
         pending_queue_json TEXT NOT NULL,
@@ -597,6 +599,8 @@ export class PaperFactoryDb {
     `)
     // R4（§3.10）：旧库增量列（CREATE 里已带默认值，这里兜已有表）
     this.ensureColumn('pipelines', 'workflow_version', 'INTEGER NOT NULL DEFAULT 1')
+    // Runner 层：单条流水线的 Runner 覆盖列（旧库幂等补列；新库 CREATE 里已带默认值）
+    this.ensureColumn('pipelines', 'runner_overrides_json', "TEXT NOT NULL DEFAULT '{}'")
     // R5（§3.2 / §3.8）：旧库增量列（幂等 `ensureColumn`）
     this.ensureColumn('llm_profiles', 'context_window', 'INTEGER')
     // 端点级输出上限（`max_tokens`）：NULL = 未设置（回退到角色 front-matter / 4096）
@@ -693,6 +697,19 @@ export class PaperFactoryDb {
       `)
     } catch (err) {
       console.error('[Paper Factory] agent_sessions 建表失败:', err)
+    }
+    // Runner 层（可插拔执行引擎）：配置中心的 Runner 绑定（幂等；不动任何既有表）
+    //   scope_key = '__default__' | 'group:<group>' | 'role:<role_id>'
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS agent_runner_config (
+          scope_key TEXT PRIMARY KEY,
+          config_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `)
+    } catch (err) {
+      console.error('[Paper Factory] agent_runner_config 建表失败:', err)
     }
   }
 
@@ -1101,6 +1118,35 @@ export class PaperFactoryDb {
       const stmt = this.db.prepare('INSERT INTO agent_role_params (role_id, params_json) VALUES (?, ?)')
       for (const [k, v] of roleParams.entries()) {
         stmt.run(sqlStr(k), JSON.stringify(v ?? {}))
+      }
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Runner 绑定（可插拔执行引擎；`scope_key` = __default__ / group:<g> / role:<id>）
+  // -------------------------------------------------------------------------
+  loadRunnerConfigRows(): Array<{ scope_key: string; config_json: string; updated_at: string }> {
+    const rows = this.db
+      .prepare('SELECT scope_key, config_json, updated_at FROM agent_runner_config')
+      .all() as Array<{ scope_key: string; config_json: string; updated_at: string }>
+    return rows.map((row) => ({
+      scope_key: String(row.scope_key ?? ''),
+      config_json: String(row.config_json ?? '{}'),
+      updated_at: String(row.updated_at ?? ''),
+    }))
+  }
+
+  /** 全量替换（配置中心是一次性提交，语义简单且不会出现半新半旧） */
+  replaceRunnerConfig(entries: Map<string, unknown>): void {
+    this.runTransaction(() => {
+      this.db.prepare('DELETE FROM agent_runner_config').run()
+      const stmt = this.db.prepare(
+        'INSERT INTO agent_runner_config (scope_key, config_json, updated_at) VALUES (?, ?, ?)',
+      )
+      const now = new Date().toISOString()
+      for (const [scopeKey, config] of entries.entries()) {
+        if (!scopeKey) continue
+        stmt.run(sqlStr(scopeKey), JSON.stringify(config ?? {}), now)
       }
     })
   }
@@ -1604,6 +1650,10 @@ export class PaperFactoryDb {
         stub_script: safeJsonParse(String(r.stub_script_json), {}),
         overrides: safeJsonParse(String(r.overrides_json), {}),
         prompt_overrides: safeJsonParse(String(r.prompt_overrides_json), {}),
+        runner_overrides: safeJsonParse(
+          String(r.runner_overrides_json ?? '{}'),
+          {} as NonNullable<SerializedPipelineRecord['runner_overrides']>,
+        ),
         state: safeJsonParse(String(r.state_json), {} as SerializedPipelineRecord['state']),
         stageEntered: safeJsonParse(String(r.stage_entered_json), {}),
         pendingQueue: safeJsonParse(String(r.pending_queue_json), []),
@@ -1620,8 +1670,8 @@ export class PaperFactoryDb {
     this.runTransaction(() => {
       this.db
         .prepare(
-          `INSERT INTO pipelines (id, project_id, title, problem_statement, status, execution_mode, current_stage, current_role, failed_role_id, awaiting_step_id, linked_session_id, workspace_path, step_mode, error_message, created_at, updated_at, budget_json, stub_script_json, overrides_json, prompt_overrides_json, state_json, stage_entered_json, pending_queue_json, generation, workflow_version)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO pipelines (id, project_id, title, problem_statement, status, execution_mode, current_stage, current_role, failed_role_id, awaiting_step_id, linked_session_id, workspace_path, step_mode, error_message, created_at, updated_at, budget_json, stub_script_json, overrides_json, prompt_overrides_json, runner_overrides_json, state_json, stage_entered_json, pending_queue_json, generation, workflow_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              title = excluded.title,
              problem_statement = excluded.problem_statement,
@@ -1640,6 +1690,7 @@ export class PaperFactoryDb {
              stub_script_json = excluded.stub_script_json,
              overrides_json = excluded.overrides_json,
              prompt_overrides_json = excluded.prompt_overrides_json,
+             runner_overrides_json = excluded.runner_overrides_json,
              state_json = excluded.state_json,
              stage_entered_json = excluded.stage_entered_json,
              pending_queue_json = excluded.pending_queue_json,
@@ -1667,6 +1718,7 @@ export class PaperFactoryDb {
           JSON.stringify(run.stub_script ?? {}),
           JSON.stringify(run.overrides ?? {}),
           JSON.stringify(run.prompt_overrides ?? {}),
+          JSON.stringify(run.runner_overrides ?? {}),
           JSON.stringify(run.state ?? {}),
           JSON.stringify(run.stageEntered ?? {}),
           JSON.stringify(run.pendingQueue ?? []),

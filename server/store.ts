@@ -13,6 +13,9 @@ import type {
   AgentModelSource,
   AgentRoleBindingView,
   AgentRoleParamConfig,
+  AgentRunnerConfigResponse,
+  AgentRunnerConfigUpdate,
+  AgentRunnerConfigView,
   CoeAuditReport,
   ContainerActionResponse,
   ContainerBaselineConfig,
@@ -56,7 +59,26 @@ import type {
   AgentExecStopResult,
   AgentWorkspaceLike,
 } from './agent/types'
-// R7（§3.2 / §3.3 / §3.5 / §3.6 / §3.8）：事件流、投影、变更账本、启动 reconcile、指标
+// Runner 层（可插拔执行引擎）：配置中心持久化 + 路由解析
+import {
+  envDefaultRunnerKind,
+  normalizeRunnerScopeConfig,
+  resolveRunnerRoute,
+  runnersDisabled,
+  RUNNER_DEFAULT_SCOPE_KEY,
+  type RunnerRoute,
+  type RunnerScopeConfig,
+} from './agent/runners/routing'
+import {
+  AGENT_RUNNER_KINDS,
+  DEFAULT_AGENT_RUNNER_CONFIG,
+  isAgentRunnerKind,
+  isPlannedRunnerKind,
+  normalizeRunnerConfig,
+  PLANNED_RUNNER_KINDS,
+  type AgentRunnerConfig,
+} from './agent/runners/types'
+import { redactSecret } from './agent/runners/localModelEnv'
 import {
   PipelineEventStore,
   syntheticEventsFromRecord,
@@ -124,6 +146,11 @@ import { AGENT_GROUP_VIEWS, AGENT_ROLES, DEFAULT_BINDING_KEY, ROLE_MAP } from '.
 
 export const REDACTED_MARKER = '***REDACTED***'
 const MAX_MEM_LOG_BYTES = 2 * 1024 * 1024
+/** Runner 绑定的 scope_key 前缀（`agent_runner_config.scope_key`） */
+export const RUNNER_GROUP_PREFIX = 'group:'
+export const RUNNER_ROLE_PREFIX = 'role:'
+/** 环境变量里看起来像密钥的键名（视图层脱敏判据） */
+const SECRET_ENV_KEY_PATTERN = /(key|token|secret|password|passwd|credential)/i
 
 function nowIso(): string {
   return new Date().toISOString()
@@ -280,6 +307,14 @@ export class ScientistStore {
   readonly projects = new Map<string, StoredProject>()
   readonly proposals = new Map<string, ProposalView>()
   readonly sessions = new Map<string, StoredSession>()
+  /**
+   * Runner 层（可插拔执行引擎）：配置中心的 Runner 绑定。
+   * - `runnerDefault` = 全局默认槽位（`global.__default__`），缺省 `builtin`（零破坏）；
+   * - `runnerGroups` / `runnerRoles` = 分组 / 单角色覆盖。
+   */
+  runnerDefault: AgentRunnerConfig = { ...DEFAULT_AGENT_RUNNER_CONFIG }
+  readonly runnerGroups = new Map<string, AgentRunnerConfig>()
+  readonly runnerRoles = new Map<string, AgentRunnerConfig>()
   readonly tasks = new Map<string, StoredTask>()
   readonly timeline: TimelineEventView[] = []
   readonly pipelines: PipelineEngine
@@ -384,6 +419,8 @@ export class ScientistStore {
         this.agentSessions.notifyApproval(sessionId, type, payload),
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
         this.resolveRoleExecution(roleId, overrides, promptOverrides),
+      // Runner 层：配置中心 + 环境变量 → 本步执行引擎（缺省 builtin，行为不变）
+      resolveRunnerRoute: (args) => this.resolveRunnerRouteFor(args),
       onContainerAction: (sessionId, action) => this.handlePipelineContainerAction(sessionId, action),
       getAgentWorkspace: (run) => this.getAgentWorkspace(run),
       getAgentExec: (sessionId) => {
@@ -1269,6 +1306,8 @@ export class ScientistStore {
     for (const [k, v] of Object.entries(this.db.loadRoleParams())) {
       this.roleParams.set(k, v)
     }
+    // Runner 层：配置中心的 Runner 绑定（旧库无该表/无数据 → 空 = 全部 builtin）
+    this.loadRunnerConfigFromDb()
 
     const dbSessions = this.db.loadSessions()
     const rawSessionsByProject = new Map<string, (typeof dbSessions)[number]>()
@@ -3225,6 +3264,197 @@ export class ScientistStore {
     promptOverrides: Record<string, Partial<AgentRoleParamConfig>> = {},
   ): AgentRoleBindingView {
     return this.resolveRoleExecution(roleId, overrides, promptOverrides).binding
+  }
+
+  // -------------------------------------------------------------------------
+  // Runner 层（可插拔执行引擎）· 配置中心读写
+  // -------------------------------------------------------------------------
+
+  /** 从库加载 Runner 绑定（旧库无表/无行 → 全部 builtin，不报错） */
+  private loadRunnerConfigFromDb(): void {
+    this.runnerDefault = { ...DEFAULT_AGENT_RUNNER_CONFIG }
+    this.runnerGroups.clear()
+    this.runnerRoles.clear()
+    let rows: Array<{ scope_key: string; config_json: string }> = []
+    try {
+      rows = this.db.loadRunnerConfigRows()
+    } catch (err) {
+      console.error('[Paper Factory] 读取 Runner 绑定失败（按 builtin 处理）:', err)
+      return
+    }
+    for (const row of rows) {
+      const key = String(row.scope_key ?? '')
+      if (!key) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(row.config_json)
+      } catch {
+        continue
+      }
+      const config = normalizeRunnerConfig(parsed as Record<string, unknown>)
+      if (key === RUNNER_DEFAULT_SCOPE_KEY) {
+        this.runnerDefault = config
+      } else if (key.startsWith(RUNNER_GROUP_PREFIX)) {
+        const group = key.slice(RUNNER_GROUP_PREFIX.length)
+        if (group) this.runnerGroups.set(group, config)
+      } else if (key.startsWith(RUNNER_ROLE_PREFIX)) {
+        const role = key.slice(RUNNER_ROLE_PREFIX.length)
+        if (role) this.runnerRoles.set(role, config)
+      }
+    }
+  }
+
+  /** 全局 Runner 作用域（路由入口；每次读当前内存状态） */
+  globalRunnerScope(): RunnerScopeConfig {
+    const groups: Record<string, AgentRunnerConfig> = {}
+    for (const [key, value] of this.runnerGroups.entries()) groups[key] = { ...value }
+    const roles: Record<string, AgentRunnerConfig> = {}
+    for (const [key, value] of this.runnerRoles.entries()) roles[key] = { ...value }
+    // 纯 builtin 的默认槽位等价于「没配置」：不进 scope，路由 source 才会诚实显示 builtin_fallback
+    const defaultConfig = this.runnerDefault
+    const pureBuiltin =
+      defaultConfig.kind === 'builtin' && Object.keys(defaultConfig).length <= 1
+    return {
+      ...(pureBuiltin ? {} : { default: { ...defaultConfig } }),
+      groups,
+      roles,
+    }
+  }
+
+  /** `pipelineEngine` 的 Runner 路由 hook */
+  resolveRunnerRouteFor(args: {
+    roleId: string
+    group: string
+    pipeline?: RunnerScopeConfig | null
+  }): RunnerRoute {
+    return resolveRunnerRoute({
+      roleId: args.roleId,
+      group: args.group,
+      global: this.globalRunnerScope(),
+      pipeline: args.pipeline ? normalizeRunnerScopeConfig(args.pipeline) : null,
+      env: process.env,
+    })
+  }
+
+  /** 视图态（`env_overrides` 的敏感键脱敏，绝不回明文） */
+  private runnerConfigViewOf(config: AgentRunnerConfig): AgentRunnerConfigView {
+    const view: AgentRunnerConfigView = { kind: config.kind }
+    if (config.execution_target) view.execution_target = config.execution_target
+    if (config.binary) view.binary = config.binary
+    if (config.extra_args && config.extra_args.length > 0) view.extra_args = [...config.extra_args]
+    if (config.command_template) view.command_template = config.command_template
+    if (config.sandbox) view.sandbox = config.sandbox
+    if (config.env_overrides) {
+      const masked: Record<string, string> = {}
+      for (const [key, value] of Object.entries(config.env_overrides)) {
+        masked[key] = SECRET_ENV_KEY_PATTERN.test(key) ? redactSecret(value) : value
+      }
+      view.env_overrides = masked
+    }
+    return view
+  }
+
+  getRunnerConfigView(): AgentRunnerConfigResponse {
+    const groups: Record<string, AgentRunnerConfigView> = {}
+    for (const [key, value] of this.runnerGroups.entries()) groups[key] = this.runnerConfigViewOf(value)
+    const roles: Record<string, AgentRunnerConfigView> = {}
+    for (const [key, value] of this.runnerRoles.entries()) roles[key] = this.runnerConfigViewOf(value)
+    return {
+      default: this.runnerConfigViewOf(this.runnerDefault),
+      groups,
+      roles,
+      kinds: [...AGENT_RUNNER_KINDS],
+      planned_kinds: [...PLANNED_RUNNER_KINDS],
+      env_default: envDefaultRunnerKind(process.env),
+      runners_disabled: runnersDisabled(process.env),
+    }
+  }
+
+  /**
+   * 更新 Runner 绑定（全局默认 / 分组 / 单角色）。
+   * 语义与 LLM 端点绑定一致：`replace` 先清空，缺省值 `null` 表示「删除该覆盖」。
+   */
+  updateRunnerConfig(payload: AgentRunnerConfigUpdate): AgentRunnerConfigResponse {
+    const body = payload ?? {}
+    const validate = (
+      raw: unknown,
+      where: string,
+      previous?: AgentRunnerConfig,
+    ): AgentRunnerConfig => {
+      if (!raw || typeof raw !== 'object') {
+        throw new HttpError(422, `${where}: 需要一个 Runner 配置对象`)
+      }
+      const source = raw as Record<string, unknown>
+      const kind = source.kind
+      if (isPlannedRunnerKind(kind)) {
+        throw new HttpError(422, `${where}: Runner「${String(kind)}」是预留扩展位，本轮尚未实现`)
+      }
+      if (!isAgentRunnerKind(kind)) {
+        throw new HttpError(
+          422,
+          `${where}: 未知 Runner「${String(kind)}」（允许：${AGENT_RUNNER_KINDS.join(', ')}）`,
+        )
+      }
+      const config = normalizeRunnerConfig(source)
+      // 读接口把敏感 env 脱敏成 `***`；客户端原样回传时保留旧值（不把密钥写成星号）
+      if (config.env_overrides) {
+        const merged: Record<string, string> = {}
+        for (const [key, value] of Object.entries(config.env_overrides)) {
+          if (value.startsWith('***')) {
+            const kept = previous?.env_overrides?.[key]
+            if (kept !== undefined) merged[key] = kept
+            continue
+          }
+          merged[key] = value
+        }
+        config.env_overrides = Object.keys(merged).length > 0 ? merged : undefined
+      }
+      if (config.kind === 'custom_cli' && !config.command_template) {
+        throw new HttpError(422, `${where}: custom_cli 必须提供 command_template`)
+      }
+      return config
+    }
+
+    if (body.replace) {
+      this.runnerGroups.clear()
+      this.runnerRoles.clear()
+      this.runnerDefault = { ...DEFAULT_AGENT_RUNNER_CONFIG }
+    }
+    if (body.default !== undefined) {
+      this.runnerDefault =
+        body.default === null
+          ? { ...DEFAULT_AGENT_RUNNER_CONFIG }
+          : validate(body.default, 'default', this.runnerDefault)
+    }
+    if (body.groups) {
+      for (const [groupKey, value] of Object.entries(body.groups)) {
+        const group = AGENT_GROUP_VIEWS.find((item) => item.key === groupKey)
+        if (!group) throw new HttpError(422, `未知角色分组: ${groupKey}`)
+        if (value === null || value === undefined) this.runnerGroups.delete(groupKey)
+        else this.runnerGroups.set(groupKey, validate(value, `group:${groupKey}`, this.runnerGroups.get(groupKey)))
+      }
+    }
+    if (body.roles) {
+      for (const [roleId, value] of Object.entries(body.roles)) {
+        if (roleId !== RUNNER_DEFAULT_SCOPE_KEY && !ROLE_MAP.has(roleId)) {
+          throw new HttpError(422, `未注册的子 Agent 角色: ${roleId}`)
+        }
+        if (value === null || value === undefined) this.runnerRoles.delete(roleId)
+        else this.runnerRoles.set(roleId, validate(value, `role:${roleId}`, this.runnerRoles.get(roleId)))
+      }
+    }
+
+    // 持久化（全量替换：配置中心是一次性提交，避免半新半旧）
+    const entries = new Map<string, unknown>()
+    entries.set(RUNNER_DEFAULT_SCOPE_KEY, this.runnerDefault)
+    for (const [key, value] of this.runnerGroups.entries()) {
+      entries.set(`${RUNNER_GROUP_PREFIX}${key}`, value)
+    }
+    for (const [key, value] of this.runnerRoles.entries()) {
+      entries.set(`${RUNNER_ROLE_PREFIX}${key}`, value)
+    }
+    this.db.replaceRunnerConfig(entries)
+    return this.getRunnerConfigView()
   }
 
   updateGlobalBindings(payload: {

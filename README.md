@@ -35,6 +35,13 @@
   - **跨任务共享目录**（`<root>/share` → 容器 `/share`，默认 `:ro` 只读）：跨项目复用模型权重与数据集缓存；只读模式下 `HF_HOME` / `HF_DATASETS_CACHE` / `TRANSFORMERS_CACHE` / `HUGGINGFACE_HUB_CACHE` / `TORCH_HOME` 自动迁到 `/workspace/.cache`（每任务独立），需要预下载时用 `share_pull`（`POST /api/v1/share/pull`）从共享目录复制到工作区。
   - **任务工作目录**（`<root>/tasks/<project_id>` → 容器 `/workspace`）：自动注入 `PAPER_FACTORY_TASK_DIR`，隔离项目代码、实验产物与阶段产出。
 
+
+### 6. 可插拔 Agent 执行引擎（Agent Runner）
+- **一个节点可以用三种外部 CLI 跑**：`builtin`（默认，进程内自研工具循环，行为与之前完全一致）、`codex`（`codex exec --json`）、`claude_code`（`claude -p --output-format stream-json`）、`custom_cli`（任意命令模板，支持 `{{prompt_file}}` / `{{output_file}}` / `{{cwd}}` / `{{model}}` / `{{base_url}}` 占位符）。预留 `deepseek_harness` / `antigravity`。
+- **配置优先级**：`流水线覆盖[角色] > 流水线覆盖[分组] > 全局[角色] > 全局[分组] > 全局默认 > builtin`；`PAPER_FACTORY_DEFAULT_RUNNER` 可覆盖默认槽位，`PAPER_FACTORY_AGENT_RUNNERS=0` 可一键回滚到 builtin。
+- **本地模型原生支持**：为每个步骤生成**仅作用于该子进程**的隔离环境 —— Codex 用临时 `CODEX_HOME`（内含按端点生成的 `config.toml`，`wire_api = "chat"`，适配 vLLM / Ollama / LM Studio），Claude Code 注入 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL`，自定义 CLI 注入 `PF_LLM_*` + `OPENAI_*` + `ANTHROPIC_*`；跑完即删，**不修改宿主机 `~/.codex` / `~/.claude`**，日志与错误消息不含明文 `api_key`。
+- **结构化交付同一套验收**：任务包写 `.pf/runs/<run_id>/steps/<step_key>/prompt.md`，结果写同目录 `result.json`，宿主用与内置循环**同一个** schema 校验器验收；没有 `result.json` 时从 stdout 的最后一个 JSON 对象兜底。
+- **接口**：`GET /api/v1/runners`（实时探测各 Runner 是否安装 / 版本 / 支持特性）、`GET|PUT /api/v1/config/runners`（全局默认 / 分组 / 角色级绑定与自定义参数）。
 ---
 
 ## 安全模型
@@ -170,6 +177,8 @@ npm start
 | `HTTP_PROXY` / `HTTPS_PROXY` | 空 | 可选，服务端调用 LLM API 时的默认出站代理 |
 | `PORT` | `3000` | HTTP API、WebSocket 与 Web 控制台共用端口 |
 | `HOST` | `0.0.0.0` | 服务监听网卡地址 |
+| `PAPER_FACTORY_DEFAULT_RUNNER` | 空（= `builtin`） | 覆盖 Runner 的**默认槽位**（`builtin` / `codex` / `claude_code` / `custom_cli`）；角色/分组显式绑定仍然优先 |
+| `PAPER_FACTORY_AGENT_RUNNERS` | `1` | `0` = 关闭 Runner 层，所有节点回滚到 `builtin`（应急开关） |
 
 ---
 

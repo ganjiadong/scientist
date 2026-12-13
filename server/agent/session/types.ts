@@ -174,6 +174,11 @@ export interface SessionTurnInput {
   /** 会话打开后才能确定内存队列时用这个（`pipelineEngine` 按 sessionId 取队列） */
   memoryQueueFor?: (session: AgentSessionRecord) => TurnInput[]
   signal?: AbortSignal
+  /**
+   * 本 turn 的执行内核覆盖（Runner 层用：外部 CLI → `runStepWithRunner`）。
+   * 缺省 = `AgentSessionRuntime` 构造时注入的 `runStep`（即旧行为，逐字节等价）。
+   */
+  runStep?: (input: AgentStepInput) => Promise<AgentStepResult>
   /** 组装 `AgentStepInput`（必填：runtime 不拼 prompt / 工具表） */
   build: SessionStepFactory
 }

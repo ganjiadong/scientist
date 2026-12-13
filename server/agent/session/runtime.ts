@@ -180,7 +180,9 @@ export class AgentSessionRuntime {
     let result: AgentStepResult
     try {
       const stepInput = await turn.build({ session: running, historySeed, pendingInput: queue })
-      result = await this.runStep(stepInput)
+      // Runner 层：turn 级执行内核覆盖（外部 CLI）；缺省 = 构造时注入的 runStep（旧行为）
+      const runStep = turn.runStep ?? this.runStep
+      result = await runStep(stepInput)
     } catch (err) {
       const wall = Date.now() - started
       this.registry.finishTurn(sessionId, { status: 'failed', usage: { wall_ms: wall } })

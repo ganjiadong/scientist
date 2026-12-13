@@ -1076,6 +1076,8 @@ export interface PipelineDetailResponse extends PipelineView {
   runtime_profile?: { approval_policy: string; sandbox_mode: string; name?: string }
   /** R4：attempt 列表（节点/作用域/断点续跑证据；只增字段） */
   attempts?: PipelineAttemptView[]
+  /** Runner 层：本流水线的 Runner 覆盖（`{default, groups, roles}`；只增字段） */
+  runner_overrides?: AgentRunnerOverridesView
 }
 
 export interface PipelineListResponse {
@@ -1123,6 +1125,85 @@ export interface PipelineAgentModelsPatch {
   group_overrides?: Record<string, string | null> | null
   prompt_overrides?: Record<string, Partial<AgentRoleParamConfig> | null> | null
   reset?: boolean
+}
+
+// ---------------------------------------------------------------------------
+// Runner 层（可插拔执行引擎）：内置循环 / Codex / Claude Code / 自定义 CLI
+// ---------------------------------------------------------------------------
+
+/** 已实现（可路由）的 Runner 种类 */
+export type AgentRunnerKindView = 'builtin' | 'codex' | 'claude_code' | 'custom_cli'
+export type AgentRunnerExecutionTargetView = 'host_workspace' | 'in_container'
+export type AgentRunnerSandboxView = 'read_only' | 'workspace_write' | 'danger_full_access'
+
+export interface AgentRunnerConfigView {
+  kind: AgentRunnerKindView
+  execution_target?: AgentRunnerExecutionTargetView
+  binary?: string
+  extra_args?: string[]
+  command_template?: string
+  /** 敏感键（key/token/secret）在读取时脱敏为 `***`；写回 `***` 开头的值会被忽略 */
+  env_overrides?: Record<string, string>
+  sandbox?: AgentRunnerSandboxView
+}
+
+/** 单条流水线的 Runner 覆盖（`null` = 显式清空该槽位） */
+export interface AgentRunnerOverridesView {
+  default?: AgentRunnerConfigView | null
+  groups?: Record<string, AgentRunnerConfigView | null>
+  roles?: Record<string, AgentRunnerConfigView | null>
+}
+
+export interface AgentRunnerProbeFeaturesView {
+  host_workspace: boolean
+  in_container: boolean
+  structured_output: boolean
+  streaming_events: boolean
+  local_model_env: boolean
+  sandbox_control: boolean
+}
+
+export interface AgentRunnerProbeView {
+  kind: string
+  display_name: string
+  available: boolean
+  binary: string | null
+  version: string | null
+  message?: string
+  features: AgentRunnerProbeFeaturesView
+  checked_at: string
+}
+
+/** 全局 Runner 绑定状态（`default` = 默认槽位，`groups`/`roles` = 覆盖） */
+export interface AgentRunnerConfigStateView {
+  default: AgentRunnerConfigView
+  groups: Record<string, AgentRunnerConfigView>
+  roles: Record<string, AgentRunnerConfigView>
+}
+
+export interface AgentRunnerConfigResponse extends AgentRunnerConfigStateView {
+  kinds: string[]
+  planned_kinds: string[]
+  /** `PAPER_FACTORY_DEFAULT_RUNNER` 的生效值（null = 未设置） */
+  env_default: string | null
+  /** `PAPER_FACTORY_AGENT_RUNNERS=0` → 整层关闭 */
+  runners_disabled: boolean
+}
+
+export interface AgentRunnerConfigUpdate {
+  default?: AgentRunnerConfigView | null
+  groups?: Record<string, AgentRunnerConfigView | null> | null
+  roles?: Record<string, AgentRunnerConfigView | null> | null
+  /** true = 先清空全部分组/角色绑定再写入 */
+  replace?: boolean
+}
+
+export interface AgentRunnerListResponse {
+  items: AgentRunnerProbeView[]
+  kinds: string[]
+  planned_kinds: string[]
+  bindings: AgentRunnerConfigStateView
+  env_default: string | null
 }
 
 export interface PipelineAgentModelsResponse {

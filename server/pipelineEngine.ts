@@ -32,6 +32,55 @@ import { enableReviewCheckpoint, isAwaitingReview, runAgentStep } from './agent/
 import { AgentSessionRegistry } from './agent/session/registry'
 import { AgentSessionRuntime } from './agent/session/runtime'
 import type { AgentSessionRecord } from './agent/session/types'
+// Runner 层（可插拔执行引擎）：路由解析 + 统一执行入口（默认 builtin，零破坏）
+import { runStepWithRunner } from './agent/runners/registry'
+import {
+  describeRunnerRoute,
+  resolveRunnerRoute,
+  type RunnerRoute,
+  type RunnerScopeConfig,
+} from './agent/runners/routing'
+import type { AgentRunnerConfig } from './agent/runners/types'
+import { redactSecret as redactRunnerSecret } from './agent/runners/localModelEnv'
+
+const RUNNER_SECRET_KEY_PATTERN = /(key|token|secret|password|passwd|credential)/i
+
+/** `runner_overrides` 的视图态：去掉 undefined 槽位，并把敏感 env 脱敏（绝不回明文） */
+function runnerOverridesView(overrides: RunnerScopeConfig | null | undefined): {
+  default?: AgentRunnerConfig
+  groups?: Record<string, AgentRunnerConfig>
+  roles?: Record<string, AgentRunnerConfig>
+} {
+  const mask = (config: AgentRunnerConfig): AgentRunnerConfig => {
+    if (!config.env_overrides) return { ...config }
+    const masked: Record<string, string> = {}
+    for (const [key, value] of Object.entries(config.env_overrides)) {
+      masked[key] = RUNNER_SECRET_KEY_PATTERN.test(key) ? redactRunnerSecret(value) : value
+    }
+    return { ...config, env_overrides: masked }
+  }
+  const out: {
+    default?: AgentRunnerConfig
+    groups?: Record<string, AgentRunnerConfig>
+    roles?: Record<string, AgentRunnerConfig>
+  } = {}
+  if (overrides?.default) out.default = mask(overrides.default)
+  if (overrides?.groups) {
+    const groups: Record<string, AgentRunnerConfig> = {}
+    for (const [key, value] of Object.entries(overrides.groups)) {
+      if (value) groups[key] = mask(value)
+    }
+    if (Object.keys(groups).length > 0) out.groups = groups
+  }
+  if (overrides?.roles) {
+    const roles: Record<string, AgentRunnerConfig> = {}
+    for (const [key, value] of Object.entries(overrides.roles)) {
+      if (value) roles[key] = mask(value)
+    }
+    if (Object.keys(roles).length > 0) out.roles = roles
+  }
+  return out
+}
 import { PaperFactoryDb } from './db'
 import { allowAllPolicy } from './agent/policy'
 import {
@@ -373,6 +422,15 @@ export interface PipelineEngineHooks {
    */
   getAgentSessions?: () => AgentSessionRuntime | null
   /**
+   * Runner 层（可插拔执行引擎）：解析该角色这一步该用哪个 Runner。
+   * 缺省 → 引擎内部按 `PAPER_FACTORY_DEFAULT_RUNNER` / builtin 兜底（不改旧行为）。
+   */
+  resolveRunnerRoute?: (args: {
+    roleId: string
+    group: string
+    pipeline?: RunnerScopeConfig | null
+  }) => RunnerRoute
+  /**
    * R5（§1）· 会话闸门放行（`store` 注入 → `AgentSessionManager.releaseSession`）。
    *
    * 有了它，`advance` 才能「只放行当前 active session」而不是整条 run：
@@ -420,6 +478,11 @@ export interface PipelineRecord {
   stub_script: Record<string, unknown>
   overrides: Record<string, string | null>
   prompt_overrides: Record<string, Partial<AgentRoleParamConfig>>
+  /**
+   * Runner 层（可插拔执行引擎）：单条流水线的 Runner 覆盖。
+   * 形状 `{ default?, groups?, roles? }`；空/缺省 = 不覆盖（走配置中心或 builtin）。
+   */
+  runner_overrides?: RunnerScopeConfig
   state: PipelineStateSnapshot
   stageEntered: Record<number, number>
   events: PipelineEventView[]
@@ -775,8 +838,18 @@ export class PipelineEngine {
     attemptNo: number
     agentInput: AgentStepInput
   }): Promise<AgentStepResult> {
+    // Runner 层：先解析这一步该用哪个执行引擎（缺省 builtin = 旧路径，行为不变）
+    const route = this.runnerRouteFor(args.run, args.roleId, args.agentInput.role.group)
+    const stepRunner = this.stepRunnerFor(
+      route,
+      args.run,
+      args.stage,
+      args.roleId,
+      args.agentInput.cfg?.model,
+    )
+    const runInput = stepRunner ?? runAgentStep
     const sessions = this.agentSessions()
-    if (!sessions) return runAgentStep(args.agentInput)
+    if (!sessions) return runInput(args.agentInput)
     const previousActive = args.run.activeSessionId
     let opened: AgentSessionRecord | null = null
     try {
@@ -799,6 +872,8 @@ export class PipelineEngine {
           args.run.activeSessionId = session.id
         },
         memoryQueueFor: (session) => sessionQueueOf(args.run, session.id),
+        // Runner 层：外部 CLI 由 `runStepWithRunner` 执行；builtin 时缺省（runtime 用 runAgentStep）
+        ...(stepRunner ? { runStep: stepRunner } : {}),
         // prompt / 工具表 / policy / 模型绑定全部来自 `pipelineEngine` 已装配好的 agentInput
         build: ({ historySeed, pendingInput, session }) => ({
           ...args.agentInput,
@@ -813,10 +888,63 @@ export class PipelineEngine {
       if (opened) throw err
       // 会话没开出来（建表/落库失败等）→ 回退旧路径，绝不让会话层拖垮跑批
       this.warnSession('会话开启失败，回退直接调用 runAgentStep', err)
-      return runAgentStep(args.agentInput)
+      return runInput(args.agentInput)
     } finally {
       args.run.activeSessionId = previousActive
     }
+  }
+
+  /**
+   * Runner 层：解析这一步的执行路由。
+   * `hooks.resolveRunnerRoute`（store 注入，带配置中心 + 环境变量）优先；未接线时按纯函数兜底
+   * （`PAPER_FACTORY_DEFAULT_RUNNER` / builtin），保证没有 store 的测试与旧部署行为不变。
+   */
+  private runnerRouteFor(run: PipelineRecord, roleId: string, group: string): RunnerRoute {
+    try {
+      if (this.hooks.resolveRunnerRoute) {
+        return this.hooks.resolveRunnerRoute({
+          roleId,
+          group,
+          pipeline: run.runner_overrides ?? null,
+        })
+      }
+      return resolveRunnerRoute({ roleId, group, pipeline: run.runner_overrides ?? null })
+    } catch (err) {
+      this.warnSession('Runner 路由解析失败，回落 builtin', err)
+      return resolveRunnerRoute({
+        roleId,
+        group,
+        env: { PAPER_FACTORY_AGENT_RUNNERS: '0' },
+      })
+    }
+  }
+
+  /**
+   * Runner 层：外部 Runner 的执行函数（builtin 返回 null = 保持旧路径，零开销零行为变化）。
+   * 选中外部 Runner 时写一条日志 + `runner_selected` 事件（记录 runner_kind / source / model）。
+   */
+  private stepRunnerFor(
+    route: RunnerRoute,
+    run: PipelineRecord,
+    stage: number,
+    roleId: string,
+    model: string | null | undefined,
+  ): ((input: AgentStepInput) => Promise<AgentStepResult>) | null {
+    const config: AgentRunnerConfig = route.config
+    if (config.kind === 'builtin') return null
+    const modelText = (model ?? '').trim() || null
+    this.pushLog(run, stage, roleId, 'info', `[Runner] ${describeRunnerRoute(route, modelText)}`)
+    this.pushEvent(run, 'runner_selected', {
+      stage,
+      role_id: roleId,
+      runner_kind: config.kind,
+      runner_source: route.source,
+      runner_model: modelText,
+      runner_binary: config.binary ?? null,
+      runner_template: config.command_template ? config.command_template.slice(0, 200) : null,
+      ...(route.warning ? { runner_warning: route.warning } : {}),
+    })
+    return (input: AgentStepInput) => runStepWithRunner(input, config)
   }
 
   // ---------------------------------------------------------------------------
@@ -971,6 +1099,7 @@ export class PipelineEngine {
         linked_session_id: raw.linked_session_id ?? null,
         workspace_path: workspacePath,
         prompt_overrides: raw.prompt_overrides ?? {},
+        runner_overrides: raw.runner_overrides ?? {},
         steps: Array.isArray(raw.steps) ? raw.steps : [],
         logEntries: Array.isArray(raw.logEntries) ? raw.logEntries : [],
         pendingQueue: Array.isArray(raw.pendingQueue) ? raw.pendingQueue : [...INITIAL_QUEUE],
@@ -1131,6 +1260,8 @@ export class PipelineEngine {
     budget_config?: Partial<PipelineBudgetConfig> | null
     agent_model_overrides?: Record<string, string | null> | null
     prompt_overrides?: Record<string, Partial<AgentRoleParamConfig>> | null
+    /** 单条流水线的 Runner 覆盖（形状同配置中心：`{default, groups, roles}`） */
+    runner_overrides?: RunnerScopeConfig | null
     stub_script?: Record<string, unknown> | null
   }): PipelineRecord {
     const id = newId('pipe')
@@ -1182,6 +1313,7 @@ export class PipelineEngine {
       stub_script: params.stub_script ?? {},
       overrides,
       prompt_overrides: promptOverrides,
+      runner_overrides: params.runner_overrides ?? {},
       stageEntered: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 },
       events: [],
       steps: [],
@@ -1256,6 +1388,8 @@ export class PipelineEngine {
       execution_mode?: PipelineExecutionMode
       step_mode?: boolean
       budget_config?: Partial<PipelineBudgetConfig> | null
+      /** Runner 层：单条流水线的覆盖（`null` = 清空覆盖，回到配置中心/builtin） */
+      runner_overrides?: RunnerScopeConfig | null
     },
   ): PipelineRecord {
     const run = this.runs.get(runId)
@@ -1278,6 +1412,9 @@ export class PipelineEngine {
     }
     if (patch.budget_config) {
       run.budget = { ...run.budget, ...patch.budget_config }
+    }
+    if (patch.runner_overrides !== undefined) {
+      run.runner_overrides = patch.runner_overrides ?? {}
     }
     if (patch.execution_mode === 'auto' || patch.execution_mode === 'manual') {
       this.setExecutionMode(runId, patch.execution_mode)
@@ -1497,6 +1634,7 @@ export class PipelineEngine {
       stub_script: { ...run.stub_script },
       overrides: { ...run.overrides },
       prompt_overrides: { ...run.prompt_overrides },
+      runner_overrides: runnerOverridesView(run.runner_overrides),
       global_bindings: { ...globalBindings },
       agent_models: agentModels,
       linked_session: linkedSession,

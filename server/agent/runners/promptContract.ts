@@ -1,0 +1,462 @@
+/**
+ * 外部 CLI 的「任务包 / 结构化交付」契约
+ *
+ * 外部 CLI 不认识自研工具（`apply_patch` / `submit_result` / `get_context_remaining`），
+ * 所以这里把 `AgentStepInput` 渲染成**自包含**的任务 Prompt，并把结构化结果落到一个
+ * 约定文件里（`result.json`），宿主再用**同一套** `validateRolePayload` 校验 ——
+ * 这样「CLI 结果」与「builtin 结果」走同一条验收标准，不会出现两套真相。
+ *
+ * 目录约定（工作区相对）：
+ *   .pf/runs/<run_id>/steps/<step_key>/prompt.md
+ *   .pf/runs/<run_id>/steps/<step_key>/result.json
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import type { AgentStepInput, ChatMessageInput, RoleManifest } from '../types'
+import { validateRolePayload } from '../tools/submitResult'
+
+export const PF_RUNS_DIR = '.pf/runs'
+
+/** 自研工具名 → 外部 CLI 能理解的等价表述（Prompt 里不再出现自研工具名） */
+const BUILTIN_TOOL_REWRITES: Array<[RegExp, string]> = [
+  [/\bsubmit_result\b/g, '把结构化结果写入 result.json'],
+  [/\bapply_patch\b/g, '直接编辑目标文件'],
+  [/\bwrite_file\b/g, '直接写目标文件'],
+  [/\bread_file\b/g, '读取文件'],
+  [/\blist_files\b/g, '列目录'],
+  [/\bexec_command\b/g, '在 shell 里执行命令'],
+  [/\bread_command_output\b/g, '查看命令输出'],
+  [/\bstop_command\b/g, '终止命令'],
+  [/\bget_context_remaining\b/g, '（无需查询上下文余量）'],
+  [/\bupdate_plan\b/g, '维护执行计划'],
+  [/\breport_blocked\b/g, '说明阻塞原因'],
+  [/\bshare_pull\b/g, '从共享目录读取'],
+  [/\bspawn_subagent\b/g, '派生一个子任务'],
+]
+
+/** 把自研工具名换成通用表述（保留语义，避免外部 CLI 去找不存在的工具） */
+export function neutralizeBuiltinToolMentions(text: string): string {
+  let out = text ?? ''
+  for (const [pattern, replacement] of BUILTIN_TOOL_REWRITES) {
+    out = out.replace(pattern, replacement)
+  }
+  return out
+}
+
+/** 文件系统安全的分段名（run_id / step_key 里可能有 `:` `/` 空格） */
+export function safeSegment(value: string, fallback = 'unknown'): string {
+  const cleaned = String(value ?? '')
+    .trim()
+    .replace(/[^\w.-]+/g, '_')
+    .replace(/^[._]+/, '')
+    .slice(0, 80)
+  return cleaned.length > 0 ? cleaned : fallback
+}
+
+/** `step_key`：角色 + stage + attempt + scope（足够区分同一步的多次尝试） */
+export function stepKeyFor(args: {
+  roleId: string
+  stage?: number | null
+  attemptNo?: number | null
+  scopeKey?: string | null
+}): string {
+  const parts = [
+    safeSegment(args.roleId, 'role'),
+    `s${Number.isFinite(Number(args.stage)) ? Number(args.stage) : 0}`,
+    `a${Number.isFinite(Number(args.attemptNo)) ? Number(args.attemptNo) : 1}`,
+    safeSegment(args.scopeKey ?? 'run', 'run'),
+  ]
+  return parts.join('__')
+}
+
+export interface StepArtifactPaths {
+  /** 绝对目录（含 prompt.md / result.json） */
+  dir: string
+  promptPath: string
+  resultPath: string
+  /** 相对工作区根目录的路径（写进 Prompt 给 CLI 看） */
+  relativeDir: string
+  relativePromptPath: string
+  relativeResultPath: string
+}
+
+export function stepArtifactPaths(
+  workspaceRoot: string,
+  runId: string,
+  stepKey: string,
+): StepArtifactPaths {
+  const relativeDir = path.posix.join(
+    PF_RUNS_DIR,
+    safeSegment(runId, 'run'),
+    'steps',
+    safeSegment(stepKey, 'step'),
+  )
+  const dir = path.join(workspaceRoot, ...relativeDir.split('/'))
+  return {
+    dir,
+    promptPath: path.join(dir, 'prompt.md'),
+    resultPath: path.join(dir, 'result.json'),
+    relativeDir,
+    relativePromptPath: path.posix.join(relativeDir, 'prompt.md'),
+    relativeResultPath: path.posix.join(relativeDir, 'result.json'),
+  }
+}
+
+function renderLayerSections(input: AgentStepInput): string[] {
+  const blocks: string[] = []
+  const context = input.context ?? { digest: '' }
+  if (context.goal_context && context.goal_context.trim()) {
+    blocks.push('### 目标（goal）', context.goal_context.trim(), '')
+  }
+  const layers = Array.isArray(context.layers) ? context.layers : []
+  // `instruction` 层由「本次任务」一节承载，避免重复
+  for (const layer of layers) {
+    if (!layer || layer.id === 'instruction') continue
+    const content = String(layer.content ?? '').trim()
+    if (!content) continue
+    blocks.push(`### 上下文层 ${layer.id}（约 ${layer.tokens} tokens）`, content, '')
+  }
+  if (blocks.length === 0) {
+    if (context.digest && context.digest.trim()) blocks.push(context.digest.trim(), '')
+    for (const section of context.sections ?? []) {
+      if (!section) continue
+      blocks.push(`### ${neutralizeBuiltinToolMentions(section.title)}`, String(section.body ?? '').trim(), '')
+    }
+  }
+  return blocks
+}
+
+/** 会话历史（前序 transcript）：只带尾巴，避免把上下文窗口一次性灌满 */
+export function renderHistorySeed(
+  seed: ChatMessageInput[] | undefined,
+  options: { maxChars?: number; maxMessages?: number } = {},
+): string {
+  const list = Array.isArray(seed) ? seed.filter((message) => message && message.role !== 'system') : []
+  if (list.length === 0) return ''
+  const maxChars = options.maxChars ?? 16000
+  const maxMessages = options.maxMessages ?? 30
+  const tail = list.slice(-maxMessages)
+  const lines: string[] = []
+  let used = 0
+  for (let index = tail.length - 1; index >= 0; index -= 1) {
+    const message = tail[index]
+    const text = neutralizeBuiltinToolMentions(String(message.content ?? ''))
+    const entry = `[${message.role}] ${text}`
+    if (used + entry.length > maxChars) break
+    lines.unshift(entry)
+    used += entry.length
+  }
+  return lines.join('\n\n')
+}
+
+export interface RenderCliPromptOptions {
+  /** CLI 名（codex / claude_code / custom_cli），只用于标题与日志 */
+  runnerKind?: string
+  model?: string
+  baseUrl?: string
+  /** 工作区根目录（写给 CLI 看的路径基准） */
+  cwd?: string
+  includeSchema?: boolean
+  includeHistory?: boolean
+}
+
+/** 渲染面向外部 CLI 的自包含任务包 */
+export function renderCliPrompt(
+  input: AgentStepInput,
+  paths: StepArtifactPaths,
+  options: RenderCliPromptOptions = {},
+): string {
+  const role = input.role
+  const includeSchema = options.includeSchema !== false
+  const includeHistory = options.includeHistory !== false
+  const lines: string[] = []
+
+  lines.push('# Paper Factory · 外部 Agent 任务包')
+  lines.push('')
+  lines.push(
+    `你正在以 **${role.display_name ?? role.role_id}**（role_id=${role.role_id} · group=${role.group}）的身份` +
+      `完成科研流水线的一个节点。跑批由宿主编排，你只需要完成本次任务并交付结构化结果。`,
+  )
+  if (options.cwd) {
+    lines.push('')
+    lines.push(`工作区根目录：\`${options.cwd}\`（下文所有相对路径都相对它；请在当前目录内工作）。`)
+  }
+  if (options.runnerKind) {
+    lines.push(
+      `执行通道：${options.runnerKind}` +
+        (options.model ? ` · model=${options.model}` : '') +
+        (options.baseUrl ? ` · endpoint=${options.baseUrl}` : ''),
+    )
+  }
+  lines.push('')
+
+  lines.push('## 角色准则')
+  lines.push(neutralizeBuiltinToolMentions(role.system_prompt ?? '').trim())
+  lines.push('')
+
+  lines.push('## 本次任务')
+  lines.push(neutralizeBuiltinToolMentions(input.instruction ?? '').trim())
+  lines.push('')
+
+  const contextBlocks = renderLayerSections(input)
+  if (contextBlocks.length > 0) {
+    lines.push('## 上下文')
+    lines.push('')
+    lines.push(...contextBlocks)
+  }
+
+  if (includeHistory) {
+    const history = renderHistorySeed(input.historySeed)
+    if (history) {
+      lines.push('## 会话历史（前序消息，供参考）')
+      lines.push('')
+      lines.push(history)
+      lines.push('')
+    }
+  }
+
+  lines.push('## 交付契约（必须严格遵守）')
+  lines.push('')
+  lines.push(
+    `1. 最终结构化结果**必须写入文件**：\`${paths.relativeResultPath}\`（绝对路径 \`${paths.resultPath}\`）；` +
+      '文件内容是一个 JSON 对象，必须满足下面的 JSON Schema。',
+  )
+  lines.push(
+    '2. 只写 JSON 文件是不够的：结束前请用一两句话总结你做了什么、卡在哪里（这段文字只用于日志）。',
+  )
+  lines.push(
+    '3. 所有文件与命令都在当前工作区内完成；不要修改结果文件以外的宿主元数据（`.pf/` 目录只用于交付）。',
+  )
+  lines.push(
+    '4. 无法完成时：仍按 Schema 给出**最有信息量**的结果，并在总结里明确写出缺口与原因（不要编造数据）。',
+  )
+  lines.push('')
+
+  if (includeSchema) {
+    lines.push('### 结果 JSON Schema')
+    lines.push('')
+    lines.push('```json')
+    lines.push(JSON.stringify(role.output_schema, null, 2))
+    lines.push('```')
+    lines.push('')
+    if (role.output_schema_hint && role.output_schema_hint.trim()) {
+      lines.push('### 字段提示')
+      lines.push('')
+      lines.push(neutralizeBuiltinToolMentions(role.output_schema_hint.trim()))
+      lines.push('')
+    }
+  }
+
+  lines.push('---')
+  lines.push(`任务包文件：\`${paths.relativePromptPath}\` · 交付文件：\`${paths.relativeResultPath}\``)
+  lines.push('')
+  return lines.join('\n')
+}
+
+export interface WriteCliPromptArgs {
+  workspaceRoot: string
+  runId: string
+  stepKey: string
+  options?: RenderCliPromptOptions
+}
+
+export interface WriteCliPromptResult {
+  paths: StepArtifactPaths
+  prompt: string
+}
+
+/** 渲染并落盘 `prompt.md`（目录自动创建） */
+export function writeCliPrompt(input: AgentStepInput, args: WriteCliPromptArgs): WriteCliPromptResult {
+  const paths = stepArtifactPaths(args.workspaceRoot, args.runId, args.stepKey)
+  const prompt = renderCliPrompt(input, paths, { cwd: args.workspaceRoot, ...args.options })
+  fs.mkdirSync(paths.dir, { recursive: true })
+  fs.writeFileSync(paths.promptPath, prompt, 'utf8')
+  return { paths, prompt }
+}
+
+/** 清理一次运行产生的任务包目录（调用方在 finally 里用；失败不抛） */
+export function removeStepArtifacts(paths: StepArtifactPaths): void {
+  try {
+    fs.rmSync(paths.dir, { recursive: true, force: true })
+  } catch {
+    /* 清理失败不影响主流程 */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 结构化结果提取与校验
+// ---------------------------------------------------------------------------
+
+export type CliResultSource = 'result_file' | 'stdout_json' | 'none'
+
+export interface CliResultExtraction {
+  ok: boolean
+  payload: Record<string, unknown> | null
+  source: CliResultSource
+  /** `result.json` 是否存在（即使解析失败） */
+  file_present: boolean
+  /** schema / JSON 解析失败的原因（回灌日志用） */
+  issues?: string
+  /** 人类可读的一行错误（日志用） */
+  error?: string
+}
+
+function stripCodeFence(text: string): string {
+  const trimmed = text.trim().replace(/^\uFEFF/, '')
+  const fence = trimmed.match(/^```(?:json)?\s*\n([\s\S]*?)\n?```$/i)
+  if (fence && fence[1] !== undefined) return fence[1].trim()
+  return trimmed
+}
+
+function tryParseJsonObject(text: string): Record<string, unknown> | null {
+  if (!text) return null
+  try {
+    const parsed = JSON.parse(stripCodeFence(text))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    /* 不是合法 JSON */
+  }
+  return null
+}
+
+/**
+ * 从自由文本里提取**最后一个**合法 JSON 对象。
+ * 代码块与裸对象一起按出现位置排序，整体从后往前试 —— 「最后一个」是字面意义上的最后，
+ * 而不是「代码块优先级高于裸对象」（模型常常先给一个示例块，最后再给真正结果）。
+ */
+export function extractLastJsonObject(raw: string): Record<string, unknown> | null {
+  const text = String(raw ?? '')
+  if (!text.trim()) return null
+
+  const candidates: Array<{ index: number; body: string }> = []
+
+  // 1) 代码块（```json ... ``` / ``` ... ```）
+  const fencePattern = /```(?:json|jsonc)?\s*\n([\s\S]*?)```/gi
+  let match = fencePattern.exec(text)
+  while (match) {
+    if (match[1]) candidates.push({ index: match.index, body: match[1] })
+    match = fencePattern.exec(text)
+  }
+
+  // 2) 裸对象：扫描花括号配平（字符串里的花括号不算）
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaped = false
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      continue
+    }
+    if (char === '{') {
+      if (depth === 0) start = index
+      depth += 1
+      continue
+    }
+    if (char === '}') {
+      if (depth === 0) continue
+      depth -= 1
+      if (depth === 0 && start >= 0) {
+        candidates.push({ index: start, body: text.slice(start, index + 1) })
+        start = -1
+      }
+    }
+  }
+
+  candidates.sort((a, b) => a.index - b.index)
+  for (let index = candidates.length - 1; index >= 0; index -= 1) {
+    const parsed = tryParseJsonObject(candidates[index].body)
+    if (parsed) return parsed
+  }
+  return null
+}
+
+export interface ExtractCliResultArgs {
+  /** 约定交付文件绝对路径（`.pf/runs/.../result.json`） */
+  resultFilePath: string
+  /** CLI 最后一段文本输出（stdout / final message） */
+  rawFinalText?: string | null
+  role: Pick<RoleManifest, 'role_id' | 'output_schema'>
+}
+
+/**
+ * 提取 + 校验结构化结果（顺序固定）：
+ * 1. `result.json` 存在 → 用它；
+ * 2. 否则从 `rawFinalText` 里找最后一个合法 JSON 对象；
+ * 3. 两者都不成立 / schema 不过 → 返回可读错误（调用方记日志或做单次纠错）。
+ */
+export function extractAndValidateCliResult(args: ExtractCliResultArgs): CliResultExtraction {
+  const schema = args.role?.output_schema ?? {}
+  let filePresent = false
+  let fileError: string | undefined
+  let filePayload: Record<string, unknown> | null = null
+
+  try {
+    filePresent = fs.existsSync(args.resultFilePath)
+  } catch {
+    filePresent = false
+  }
+  if (filePresent) {
+    try {
+      const raw = fs.readFileSync(args.resultFilePath, 'utf8')
+      filePayload = tryParseJsonObject(raw)
+      if (!filePayload) fileError = 'result.json 不是合法的 JSON 对象'
+    } catch (err) {
+      fileError = `读取 result.json 失败：${(err as Error)?.message ?? String(err)}`
+    }
+  }
+
+  if (filePayload) {
+    const validation = validateRolePayload(filePayload, schema)
+    if (validation.ok) {
+      return { ok: true, payload: validation.payload ?? filePayload, source: 'result_file', file_present: true }
+    }
+    return {
+      ok: false,
+      payload: null,
+      source: 'result_file',
+      file_present: true,
+      issues: validation.issues,
+      error: `result.json 未通过 schema 校验：${validation.issues ?? ''}`,
+    }
+  }
+
+  const fromText = extractLastJsonObject(args.rawFinalText ?? '')
+  if (fromText) {
+    const validation = validateRolePayload(fromText, schema)
+    if (validation.ok) {
+      return { ok: true, payload: validation.payload ?? fromText, source: 'stdout_json', file_present: filePresent }
+    }
+    return {
+      ok: false,
+      payload: null,
+      source: 'stdout_json',
+      file_present: filePresent,
+      issues: validation.issues,
+      error: `标准输出里的 JSON 未通过 schema 校验：${validation.issues ?? ''}`,
+    }
+  }
+
+  const reason = filePresent
+    ? (fileError ?? 'result.json 解析失败')
+    : '既没有 result.json，也没有可解析的 JSON 输出'
+  return {
+    ok: false,
+    payload: null,
+    source: 'none',
+    file_present: filePresent,
+    ...(fileError ? { issues: fileError } : {}),
+    error: reason,
+  }
+}
+
+export default extractAndValidateCliResult
