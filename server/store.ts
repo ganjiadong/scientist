@@ -60,6 +60,7 @@ import type {
 } from './agent/types'
 // Runner 层（可插拔执行引擎）：路由解析（配置中心读写见 stores/runnerConfigStore）
 import { resolveRunnerRoute, type RunnerRoute, type RunnerScopeConfig } from './agent/runners/routing'
+import type { AgentRunnerConfig } from './agent/runners/types'
 import {
   PipelineEventStore,
   syntheticEventsFromRecord,
@@ -580,6 +581,8 @@ export class ScientistStore {
       killContainerProcs: (session) => this.killSessionContainerProcs(session),
       isContainerRunning: (sessionId) => this.isSessionContainerRunning(sessionId),
       resolveSessionEnv: (input) => this.resolveSessionEnvForProject(input.projectId),
+      // Runner 层：会话没显式绑定引擎时按全局路由（配置中心 + 环境变量）解析；缺省 builtin
+      resolveSessionRunner: (session) => this.resolveStandaloneRunner(session),
       // R5（§1）：attached 会话的 `resume` = 放行审阅 checkpoint（下一 turn 由编排器装配）
       routeAttachedResume: (session, options) =>
         this.pipelines.resumeSessionReview(session.id, options),
@@ -2656,6 +2659,11 @@ export class ScientistStore {
         project_id: session.project_id,
         session_id: session.container_id ?? '',
         stage: session.stage,
+        // Runner 层（`in_container`）：把会话绑定的容器透传进执行上下文；
+        // 拿不到就留空 —— 由 Runner 显式报错，绝不静默降级到宿主机执行。
+        ...(session.container_id
+          ? { container_ref: session.container_id, container_id: session.container_id }
+          : {}),
       },
       role,
       instruction,
@@ -2677,6 +2685,20 @@ export class ScientistStore {
       temperature: resolved.binding.temperature,
       // 只有流水线级覆盖才进这里；端点值随 `cfg` 走（见 llm/maxTokens.ts 的两级链）
       maxTokens: resolved.step_max_tokens ?? undefined,
+    }
+  }
+
+  /**
+   * Runner 层：standalone 会话没显式绑定引擎时的全局路由解析。
+   * 与流水线同一套优先级（配置中心[角色] > [分组] > 默认 > 环境变量），缺省 builtin。
+   */
+  private resolveStandaloneRunner(session: AgentSessionRecord): AgentRunnerConfig | null {
+    try {
+      const group = this.resolveRoleExecution(session.role_id, {}, {}).binding.group
+      return this.resolveRunnerRouteFor({ roleId: session.role_id, group }).config
+    } catch (err) {
+      console.warn('[Paper Factory] standalone Runner 路由解析失败（回落 builtin）:', err)
+      return null
     }
   }
 

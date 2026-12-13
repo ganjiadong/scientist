@@ -68,6 +68,8 @@ export interface ProjectsPageProps {
   onSelectProject: (projectId: string) => void
   onProjectsChanged: () => void
   onOpenSession: (sessionId: string) => void
+  /** 打开该项目的流水线（科研驾驶舱）视图 —— 新建项目后的「一键直达」落点 */
+  onOpenProjectPipelines: (projectId: string) => void
   onOpenPipeline: (runId: string) => void
   toast: ToastApi
 }
@@ -446,6 +448,7 @@ export function ProjectsPage({
   onProjectsChanged,
   onOpenSession,
   onOpenPipeline,
+  onOpenProjectPipelines,
   toast,
 }: ProjectsPageProps) {
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null)
@@ -462,6 +465,8 @@ export function ProjectsPage({
   const [createOpen, setCreateOpen] = useState(false)
   const [form, setForm] = useState<ProjectFormState>(() => emptyProjectForm(templates))
   const [creating, setCreating] = useState(false)
+  /** 「创建后自动启动容器并进入 Agent 流程」——默认勾选，把冷启动压成一步 */
+  const [gotoAgentPipeline, setGotoAgentPipeline] = useState(true)
 
   const [proposalForm, setProposalForm] = useState({
     title: '',
@@ -574,15 +579,40 @@ export function ProjectsPage({
         container_spec: specFromForm(form),
         auto_start: form.auto_start,
       })
-      toast.push(
-        created.container_status === 'running'
-          ? `项目已创建并启动 1:1 容器：${created.container_name}`
-          : `项目与独立 task 目录已创建：${created.name}`,
-        'success',
-      )
       setCreateOpen(false)
       onProjectsChanged()
       onSelectProject(created.id)
+      if (!gotoAgentPipeline) {
+        toast.push(
+          created.container_status === 'running'
+            ? `项目已创建并启动 1:1 容器：${created.container_name}`
+            : `项目与独立 task 目录已创建：${created.name}`,
+          'success',
+        )
+        return
+      }
+      // 一键直达科研驾驶舱：容器不可用**不阻塞**跳转（Docker 未装/未授权也能先建课题）
+      if (created.container_status === 'running') {
+        toast.push(`项目已创建，容器 ${created.container_name} 运行中 → 进入科研驾驶舱`, 'success')
+      } else {
+        try {
+          const started = await startProjectContainer(created.id)
+          const running = started.status === 'running' || started.container_id !== null
+          toast.push(
+            running
+              ? '项目已创建，1:1 容器已启动 → 进入科研驾驶舱'
+              : `项目已创建；容器未就绪（${started.detail || started.status}），可在项目页手动启动`,
+            running ? 'success' : 'info',
+          )
+        } catch (containerError) {
+          // 友好提示：容器启动失败不影响已经建好的课题与工作区
+          toast.push(
+            `项目已创建；容器启动失败（Docker 不可用？）：${errorText(containerError)}`,
+            'info',
+          )
+        }
+      }
+      onOpenProjectPipelines(created.id)
     } catch (caught) {
       toast.push(errorText(caught), 'error')
     } finally {
@@ -1487,6 +1517,21 @@ export function ProjectsPage({
             gpuLeases={gpuLeases}
             showAutoStart
           />
+          {/* 一键直达：把「新建课题 → 启动容器 → 进驾驶舱」压成一次点击 */}
+          <label className="flex cursor-pointer items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-1.5 text-xs text-ink-700">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={gotoAgentPipeline}
+              onChange={(event) => setGotoAgentPipeline(event.target.checked)}
+            />
+            <span>
+              <span className="font-medium text-ink-900">创建后自动启动容器并进入 Agent 流程</span>
+              <span className="ml-1 text-ink-500">
+                （Docker 不可用时只提示、仍会进入科研驾驶舱，可稍后再启动容器）
+              </span>
+            </span>
+          </label>
         </div>
       </Modal>
 

@@ -92,6 +92,33 @@ export function runnerKindLabel(kind: string | null | undefined): string {
   return RUNNER_KIND_LABELS[key] ?? key
 }
 
+/** 会话列表 / 详情用的**紧凑** Runner 标签（长文案会挤爆侧栏） */
+export const RUNNER_SHORT_LABELS: Record<string, string> = {
+  builtin: '内置',
+  codex: 'Codex',
+  claude_code: 'Claude',
+  deepseek_harness: 'DeepSeek',
+  antigravity: 'Antigravity',
+  custom_cli: '自定义CLI',
+}
+
+export function runnerShortLabel(kind: string | null | undefined): string {
+  const key = String(kind ?? '').trim()
+  if (!key) return RUNNER_SHORT_LABELS.builtin
+  return RUNNER_SHORT_LABELS[key] ?? key
+}
+
+/** `Codex · 容器内`（builtin 只显示引擎名，避免"内置 · 宿主机"这类废话） */
+export function runnerBadgeText(
+  kind: string | null | undefined,
+  target: string | null | undefined,
+): string {
+  const label = runnerShortLabel(kind)
+  const key = String(kind ?? '').trim()
+  if (!key || key === 'builtin') return label
+  return `${label} · ${executionTargetLabel(target)}`
+}
+
 export function executionTargetLabel(target: string | null | undefined): string {
   if (target === 'in_container') return '项目容器内'
   return '宿主机工作区'

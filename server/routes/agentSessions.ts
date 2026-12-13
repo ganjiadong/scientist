@@ -30,6 +30,12 @@ import { SESSION_STATUSES, SessionLifecycleError, type SessionAction } from '../
 import type { AgentSessionManager } from '../agent/session/manager'
 import { SessionOverloadError } from '../agent/session/semaphore'
 import type { SessionInputKind, SessionMode, SessionStatus } from '../agent/session/types'
+import {
+  AGENT_RUNNER_KINDS,
+  isAgentRunnerKind,
+  normalizeRunnerConfig,
+  type AgentRunnerConfig,
+} from '../agent/runners/types'
 
 const MAX_MESSAGES_LIMIT = 500
 const DEFAULT_MESSAGES_LIMIT = 100
@@ -64,6 +70,24 @@ function optionalString(raw: unknown): string | null {
   if (raw === undefined || raw === null) return null
   const text = String(raw).trim()
   return text.length > 0 ? text : null
+}
+
+/**
+ * Runner 层：`body.runner` → `AgentRunnerConfig`。
+ * 不传 / `null` → 由 manager 按全局路由解析（缺省 builtin）；传了但形状或 kind 不合法 → 422。
+ */
+function parseSessionRunner(raw: unknown): AgentRunnerConfig | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw invalidValue('runner 必须是对象（{kind, execution_target?, binary?, ...}）')
+  }
+  const source = raw as Record<string, unknown>
+  if (!isAgentRunnerKind(source.kind)) {
+    throw invalidValue(
+      `未知 Runner「${String(source.kind)}」（允许：${AGENT_RUNNER_KINDS.join(', ')}）`,
+    )
+  }
+  return normalizeRunnerConfig(source)
 }
 
 /** `note` 原样透传（`trim` / 截断在 manager 的 `sessionNote` 里做，路由不改语义） */
@@ -181,6 +205,9 @@ export function createAgentSessionsRouter(manager: AgentSessionManager): express
           throw invalidValue('attached 会话必须给 pipeline_id（脱离编排请用 mode=standalone）')
         }
         const attemptNo = optionalInt(body.attempt_no, 'attempt_no')
+        // Runner 层（可选）：显式绑定本会话的执行引擎；不传 = 按全局路由解析（默认 builtin）
+        const runnerConfig = parseSessionRunner(body.runner)
+
         const record = await manager.createSession({
           projectId,
           roleId,
@@ -194,6 +221,7 @@ export function createAgentSessionsRouter(manager: AgentSessionManager): express
           containerId: optionalString(body.container_id),
           executionMode: optionalString(body.execution_mode),
           runtimeProfile: optionalString(body.runtime_profile),
+          runnerConfig,
         })
         res.status(201).json({ session: manager.sessionView(record) })
       } catch (err) {

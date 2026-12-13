@@ -138,6 +138,14 @@ export default function App() {
     setView('pipelines')
   }
 
+  /** 新建项目后「一键直达科研驾驶舱」：选中新项目、清掉旧会话/流水线、切到 Agent 流程视图 */
+  const openProjectPipelines = (nextProjectId: string) => {
+    setProjectId(nextProjectId)
+    setSessionId(null)
+    setPipelineRunId(null)
+    setView('pipelines')
+  }
+
   if (!ready) {
     return (
       <div className="flex h-full items-center justify-center bg-canvas text-xs text-ink-500">
@@ -215,6 +223,7 @@ export default function App() {
             }}
             onProjectsChanged={() => setProjectsVersion((value) => value + 1)}
             onOpenSession={openSession}
+            onOpenProjectPipelines={openProjectPipelines}
             onOpenPipeline={openPipeline}
             toast={toasts}
           />

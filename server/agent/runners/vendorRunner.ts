@@ -9,6 +9,7 @@ import path from 'node:path'
 import type { AgentStepInput, AgentStepResult } from '../types'
 import { probeBinaryVersion, splitBinaryArgs } from './childProcess'
 import { buildCliStepResult } from './cliOutcome'
+import { finalizeCliStep } from './cliFinalize'
 import { prepareCliRun } from './cliRun'
 import { createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
@@ -128,23 +129,32 @@ export function createVendorRunner(spec: VendorRunnerSpec): AgentRunner {
           rawFinalText: acc.finalText || child.stdout,
           role: input.role,
         })
+        const finalized = await finalizeCliStep({
+          input,
+          child,
+          extraction,
+          finalText: acc.finalText || child.stdout,
+          resultFilePath: paths.resultPath,
+          readOnly,
+          violations: ctx.readOnlyViolations,
+          notes: [
+            `target=${ctx.target}`,
+            readOnly ? 'permission=read-only' : 'permission=workspace-write',
+            ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
+          ],
+          usage: acc.usage,
+          ...(input.onToken ? { onToken: input.onToken } : {}),
+        })
         return buildCliStepResult({
           input,
           runnerKind: spec.kind,
           paths,
           prompt,
           child,
-          extraction,
-          finalText: acc.finalText || child.stdout,
+          ...finalized,
           toolCalls: acc.toolCalls,
-          usage: acc.usage,
           turns: acc.turns,
           secrets: [input.cfg.api_key],
-          notes: [
-            `target=${ctx.target}`,
-            readOnly ? 'permission=read-only' : 'permission=workspace-write',
-            ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
-          ],
         })
       } finally {
         await localEnv.cleanup()

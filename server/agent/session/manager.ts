@@ -37,6 +37,9 @@ import {
   type SessionApprovalItem,
   type SessionApprovalPort,
 } from './approvals'
+// Runner 层（可插拔执行引擎）：会话显式/全局解析出的引擎非 builtin 时，turn 交给外部 CLI
+import { runStepWithRunner } from '../runners/registry'
+import type { AgentRunnerConfig } from '../runners/types'
 import {
   resolveSessionRuntimeProfile,
   resolveRuntimeProfile,
@@ -99,6 +102,10 @@ export interface SessionView {
   execution_mode_source: 'session' | 'run'
   workspace_path: string | null
   container_id: string | null
+  /** Runner 层：本会话生效的执行引擎（`builtin` = 内置循环；缺省即 builtin） */
+  runner_kind?: string | null
+  /** Runner 层：执行位置（`host_workspace` / `in_container`） */
+  execution_target?: string | null
   budget: AgentSessionRecord['budget']
   usage: AgentSessionRecord['usage']
   turn_count: number
@@ -228,6 +235,11 @@ export interface AgentSessionManagerOptions {
   getRunExecutionMode?: (session: AgentSessionRecord) => string | null
   /** R5（§3）：审批归属（`store` 注入；缺省 → 空列表 + 404） */
   approvals?: SessionApprovalPort
+  /**
+   * Runner 层：会话没显式绑定引擎时，按全局路由（配置中心 + 环境变量）解析。
+   * 返回 `null` / `builtin` 都等价于「走内置循环」，行为与引入 Runner 层之前一致。
+   */
+  resolveSessionRunner?: (session: AgentSessionRecord) => AgentRunnerConfig | null
 }
 
 export interface CreateSessionRequest {
@@ -243,8 +255,9 @@ export interface CreateSessionRequest {
   containerId?: string | null
   executionMode?: string | null
   runtimeProfile?: string | null
+  /** Runner 层：本会话绑定的执行引擎（缺省 = 按全局路由解析，默认 builtin） */
+  runnerConfig?: AgentRunnerConfig | null
 }
-
 /** queue 里没有输入时的默认指令（standalone `start` 首轮） */
 const DEFAULT_STANDALONE_INSTRUCTION = '（调试会话）请先阅读工作区现状，等待控制台下发具体任务。'
 
@@ -319,6 +332,8 @@ export class AgentSessionManager {
   sessionView(record: AgentSessionRecord): SessionView {
     const profile = this.sessionProfile(record)
     const mode = this.effectiveExecutionMode(record)
+    // Runner 层：解析一次即可（显式绑定 > 全局路由 > builtin）
+    const runnerConfig = this.effectiveRunnerConfig(record)
     return {
       session_id: record.id,
       id: record.id,
@@ -346,6 +361,9 @@ export class AgentSessionManager {
       execution_mode_source: mode.source,
       workspace_path: record.workspace_path,
       container_id: record.container_id,
+      // Runner 层：本会话生效的执行引擎（`builtin` = 内置循环，行为与引入前一致）
+      runner_kind: runnerConfig?.kind ?? 'builtin',
+      execution_target: runnerConfig?.execution_target ?? 'host_workspace',
       budget: record.budget,
       usage: record.usage,
       turn_count: record.turn_count,
@@ -366,6 +384,22 @@ export class AgentSessionManager {
   /** run 级 base 档位（宿主注入；缺省读 env，与 `pipelineEngine` 构造时同源） */
   baseRuntimeProfile(): RuntimeProfile {
     return this.options.getBaseRuntimeProfile?.() ?? resolveRuntimeProfile(process.env)
+  }
+
+  /**
+   * Runner 层：本会话**生效**的执行引擎。
+   * 优先级：会话显式绑定 > 宿主全局路由（配置中心 + 环境变量）> `null`(= builtin)。
+   * 返回 `null` / `builtin` 都等价于「走内置循环」，与引入 Runner 层之前逐字节一致。
+   */
+  effectiveRunnerConfig(record: AgentSessionRecord): AgentRunnerConfig | null {
+    const explicit = record.runner_config ?? null
+    if (explicit) return explicit
+    try {
+      return this.options.resolveSessionRunner?.(record) ?? null
+    } catch (err) {
+      this.log('[agent-session] Runner 路由解析失败（回落 builtin）', err)
+      return null
+    }
   }
 
   /** 该会话的**生效档位**（session 覆盖 → 角色收紧 → run 级；只允许收紧） */
@@ -592,6 +626,7 @@ export class AgentSessionManager {
       containerId,
       executionMode: input.executionMode ?? null,
       runtimeProfile: input.runtimeProfile ?? null,
+      runnerConfig: input.runnerConfig ?? null,
     })
     this.events.publish(record.id, 'session_created', {
       mode: record.mode,
@@ -1256,10 +1291,15 @@ export class AgentSessionManager {
     this.registry.setStatus(id, 'running')
     this.events.publish(id, 'session_status', { status: 'running', reason })
 
+    // Runner 层：生效引擎非 builtin 时，本 turn 交给外部 CLI（容器引用由宿主 buildStep 注入 stepInput.run）
+    const runnerConfig = this.effectiveRunnerConfig(record)
     const started = this.runtime.executeTurn(id, {
       instruction,
       memoryQueue: queue,
       signal: controller.signal,
+      ...(runnerConfig && runnerConfig.kind !== 'builtin'
+        ? { runStep: (input) => runStepWithRunner(input, runnerConfig) }
+        : {}),
       build: async (ctx) => {
         const pendingInput = ctx.pendingInput ?? queue
         this.activeQueues.set(id, pendingInput)

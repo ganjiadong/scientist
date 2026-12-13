@@ -21,6 +21,7 @@ import fs from 'node:fs'
 import type { AgentStepInput, AgentStepResult } from '../types'
 import { probeBinaryVersion } from './childProcess'
 import { buildCliStepResult, emptyUsage } from './cliOutcome'
+import { finalizeCliStep } from './cliFinalize'
 import { prepareCliRun } from './cliRun'
 import { createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
@@ -211,23 +212,32 @@ export const customCliRunner: AgentRunner = {
         rawFinalText: stdout,
         role: input.role,
       })
+      const finalized = await finalizeCliStep({
+        input,
+        child,
+        extraction,
+        finalText: stdout.trim() || stderr.trim(),
+        resultFilePath: paths.resultPath,
+        readOnly,
+        violations: ctx.readOnlyViolations,
+        notes: [
+          `target=${ctx.target}`,
+          `command=${(ctx.inContainer ? containerCommand : hostCommand).slice(0, 300)}`,
+          ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
+        ],
+        usage: emptyUsage(),
+        ...(input.onToken ? { onToken: input.onToken } : {}),
+      })
       return buildCliStepResult({
         input,
         runnerKind: 'custom_cli',
         paths,
         prompt,
         child,
-        extraction,
-        finalText: stdout.trim() || stderr.trim(),
+        ...finalized,
         toolCalls: [],
-        usage: emptyUsage(),
         turns: 1,
         secrets: [input.cfg.api_key],
-        notes: [
-          `target=${ctx.target}`,
-          `command=${(ctx.inContainer ? containerCommand : hostCommand).slice(0, 300)}`,
-          ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
-        ],
       })
     } finally {
       await localEnv.cleanup()

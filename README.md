@@ -46,6 +46,10 @@
 - **`in_container` 执行模式**：外部 CLI 可在项目 1:1 容器内用 `docker exec -i -w /workspace` 跑；宿主工作区映射为 `/workspace`，`localhost` 端点自动改写为 `host.docker.internal`；**没有运行中的关联容器时显式失败**，绝不静默降级到宿主机。
 - **结构化交付同一套验收**：任务包写 `.pf/runs/<run_id>/steps/<step_key>/prompt.md`，结果写同目录 `result.json`，宿主用与内置循环**同一个** schema 校验器验收；没有 `result.json` 时从 stdout 的最后一个 JSON 对象兜底。**只读角色**的 Prompt 会禁止写任何文件（含 `result.json`），改为在回复末尾输出 ```json 代码块。
 - **接口**：`GET /api/v1/runners`（实时探测各 Runner 是否安装 / 版本 / 支持特性）、`GET|PUT /api/v1/config/runners`（全局默认 / 分组 / 角色级绑定与自定义参数）。
+- **独立调试会话（Agent Console）同样能用外部引擎**：`POST /api/v1/agent-sessions` 支持可选 `runner`（`{kind, execution_target, ...}`），不传就按全局 Runner 路由解析（默认仍是 builtin）；绑定的引擎落在 `agent_sessions.runner_config_json`，`SessionView` 透出 `runner_kind` / `execution_target`，控制台列表与详情头部有紧凑徽标，新建会话表单可直接选 Runner 与执行位置。生效引擎非 `builtin` 时该会话的每个 turn 都交给外部 CLI，`onEvent` / `onToken` / transcript 落库语义与内置循环一致。
+- **结构化结果自动纠错（1 次，可关）**：外部 CLI 正常退出但 `extractAndValidateCliResult` 因 JSON 残缺或 schema 不符失败时，用**同一次 `input.cfg`** 发一个只修 JSON 的小请求（不重跑任何 shell 命令），把「角色 `output_schema` + 校验报错 + CLI 原始文本/残缺 `result.json`」折成合法对象；拿到后**必须再过一遍** `validateRolePayload`，通过才写回 `result.json` 并累加 usage（日志记 `repaired=1`），不通过则按 `invalid_payload` 失败并保留原始错误 —— 绝不伪造数据。开关：`PAPER_FACTORY_CLI_REPAIR_RETRIES`（默认 `1`，`0` = 关闭，上限 `3`）。
+- **只读角色的越权写入审计**：`readOnly` 角色跑外部 CLI 前后各取一次 `git status --porcelain`（排除 `.pf/`），只报**本次新引入**的工作区改动，命中即写日志（`[audit] ...`）与 `notes`（`read_only_violation=N：...`），便于排查 `custom_cli` / `deepseek_harness` / `antigravity` 越权写入；非 git 工作区自动跳过（不误报）。
+- **新建项目一键直达驾驶舱**：新建项目弹窗默认勾选「创建后自动启动容器并进入 Agent 流程」 —— 创建 → 启动 1:1 容器（Docker 不可用时只提示、不阻塞）→ 选中新项目并切到「科研驾驶舱」，把冷启动路径压成一步。
 
 ---
 
@@ -238,6 +242,7 @@ npm start
 | `HOST` | `0.0.0.0` | 服务监听网卡地址 |
 | `PAPER_FACTORY_DEFAULT_RUNNER` | 空（= `builtin`） | 覆盖 Runner 的**默认槽位**（`builtin` / `codex` / `claude_code` / `custom_cli`）；角色/分组显式绑定仍然优先 |
 | `PAPER_FACTORY_AGENT_RUNNERS` | `1` | `0` = 关闭 Runner 层，所有节点回滚到 `builtin`（应急开关） |
+| `PAPER_FACTORY_CLI_REPAIR_RETRIES` | `1` | 外部 CLI 结构化结果的自动纠错次数（`0` = 关闭，上限 `3`）；修复结果必须再过 schema 校验，绝不伪造 |
 
 ---
 

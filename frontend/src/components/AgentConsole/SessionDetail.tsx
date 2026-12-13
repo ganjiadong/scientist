@@ -23,6 +23,7 @@ import ApprovalControls from './ApprovalControls'
 import Composer from './Composer'
 import SessionTerminal from './SessionTerminal'
 import SessionToolbar from './SessionToolbar'
+import RunnerBadge from './RunnerBadge'
 import Transcript, { type OptimisticUserMessage } from './Transcript'
 import { peekAgentSessionLastSeq, subscribeAgentSessionEvents } from './sessionEventHub'
 
@@ -208,6 +209,7 @@ export function SessionDetail({
         <span className="chip border-line bg-surface font-mono text-[10px] text-ink-500">
           {session.session_id.slice(0, 10)}
         </span>
+        <RunnerBadge kind={session.runner_kind} target={session.execution_target} />
         <button
           type="button"
           className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"

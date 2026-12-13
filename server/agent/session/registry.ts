@@ -6,6 +6,7 @@
  * - 会话定位键 = `(pipeline_id, node_id, scope_key, attempt_no)`（`findOrCreate`）；
  * - 这里不做 prompt / 工具表 / policy 的任何拼装（那是 `pipelineEngine` 的职责）。
  */
+import type { AgentRunnerConfig } from '../runners/types'
 import type { AgentInboxDbRow, AgentMessageDbRow, AgentSessionDbRow } from '../../db'
 import type { ChatMessageInput, TurnInput } from '../types'
 import {
@@ -82,6 +83,7 @@ export function sessionRecordOf(row: AgentSessionDbRow): AgentSessionRecord {
     runtime_profile: row.runtime_profile ?? null,
     workspace_path: row.workspace_path ?? null,
     container_id: row.container_id ?? null,
+    runner_config: parseJson<AgentRunnerConfig | null>(row.runner_config_json ?? null, null),
     budget: parseJson<SessionBudget | null>(row.budget_json, null),
     usage: usageOf(row.usage_json),
     turn_count: Number(row.turn_count ?? 0) || 0,
@@ -109,6 +111,7 @@ export function sessionRowOf(record: AgentSessionRecord): AgentSessionDbRow {
     runtime_profile: record.runtime_profile ?? null,
     workspace_path: record.workspace_path ?? null,
     container_id: record.container_id ?? null,
+    runner_config_json: record.runner_config ? JSON.stringify(record.runner_config) : null,
     budget_json: record.budget ? JSON.stringify(record.budget) : null,
     usage_json: JSON.stringify(record.usage ?? EMPTY_SESSION_USAGE),
     turn_count: record.turn_count,
@@ -205,6 +208,7 @@ export class AgentSessionRegistry {
       runtime_profile: input.runtimeProfile ?? null,
       workspace_path: input.workspacePath ?? null,
       container_id: input.containerId ?? null,
+      runner_config: input.runnerConfig ?? null,
       budget: input.budget ?? null,
       usage: { ...EMPTY_SESSION_USAGE },
       turn_count: 0,

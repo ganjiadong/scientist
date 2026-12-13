@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Loader2, RefreshCw } from 'lucide-react'
+import { Loader2, Plus, RefreshCw } from 'lucide-react'
 
-import { listAgentSessions } from '../../api/agentSessions'
+import { fetchAgentRoles } from '../../api'
+import { createAgentSession, listAgentSessions } from '../../api/agentSessions'
 import { errorText } from '../../api/client'
-import type { AgentSessionView } from '../../api/types'
+import type {
+  AgentRunnerExecutionTargetView,
+  AgentRunnerKindView,
+  AgentSessionView,
+} from '../../api/types'
 import { cx } from '../../lib/format'
+import { EXECUTION_TARGET_OPTIONS, RUNNER_KIND_OPTIONS } from '../runnerMeta'
+import RunnerBadge from './RunnerBadge'
 
 /** 与 `PipelinePage` 的 `POLL_MS` 一致的轮询节奏（列表只做摘要，不建 WS） */
 export const SESSION_LIST_POLL_MS = 1200
@@ -65,6 +72,14 @@ export function SessionList({
   /** 用 ref 持有回调，避免上层每次渲染都重建 load（否则轮询 effect 会被反复重启） */
   const onItemsRef = useRef(onItemsChange)
   onItemsRef.current = onItemsChange
+  /** 独立调试会话表单（Runner 层：可显式绑定执行引擎与执行位置） */
+  const [showCreate, setShowCreate] = useState(false)
+  const [roleOptions, setRoleOptions] = useState<Array<{ role_id: string; display_name: string }>>([])
+  const [createRole, setCreateRole] = useState('')
+  const [runnerMode, setRunnerMode] = useState<AgentRunnerKindView | 'inherit'>('inherit')
+  const [runnerTarget, setRunnerTarget] = useState<AgentRunnerExecutionTargetView>('host_workspace')
+  const [creating, setCreating] = useState(false)
+  const [createError, setCreateError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     if (!pipelineId && !projectId) {
@@ -97,6 +112,59 @@ export function SessionList({
     return () => window.clearInterval(timer)
   }, [load, pollMs])
 
+  /** 角色表只在有项目时拉一次（拿不到就退化成「必须先有项目」的提示，不影响列表） */
+  useEffect(() => {
+    if (!projectId) {
+      setRoleOptions([])
+      return
+    }
+    let alive = true
+    void fetchAgentRoles()
+      .then((response) => {
+        if (!alive) return
+        const options = (response.items ?? []).map((item) => ({
+          role_id: item.role_id,
+          display_name: item.display_name || item.role_id,
+        }))
+        setRoleOptions(options)
+        setCreateRole((current) => current || options[0]?.role_id || '')
+      })
+      .catch(() => {
+        /* 角色表是可选增强：失败就不预填，用户仍可选已有会话 */
+      })
+    return () => {
+      alive = false
+    }
+  }, [projectId])
+
+  /**
+   * 新建 `standalone` 调试会话：Runner 层允许显式指定执行引擎，
+   * 选「继承全局」就不传 `runner`（后端按角色/分组路由解析，默认 builtin）。
+   */
+  const createStandalone = useCallback(async () => {
+    if (!projectId || !createRole.trim()) return
+    setCreating(true)
+    setCreateError(null)
+    try {
+      const created = await createAgentSession({
+        project_id: projectId,
+        role_id: createRole.trim(),
+        stage: 0,
+        mode: 'standalone',
+        ...(runnerMode === 'inherit'
+          ? {}
+          : { runner: { kind: runnerMode, execution_target: runnerTarget } }),
+      })
+      setShowCreate(false)
+      onSelect(created.session.session_id)
+      await load()
+    } catch (caught) {
+      setCreateError(errorText(caught))
+    } finally {
+      setCreating(false)
+    }
+  }, [projectId, createRole, runnerMode, runnerTarget, onSelect, load])
+
   const grouped = useMemo(() => {
     const byStage = new Map<number, AgentSessionView[]>()
     for (const item of items) {
@@ -120,9 +188,23 @@ export function SessionList({
           <span className="font-mono tabular-nums">in-flight {String(concurrency.in_flight)}</span>
         )}
         {loading && <Loader2 className="h-3 w-3 animate-spin text-ink-300" />}
+        {projectId && (
+          <button
+            type="button"
+            className={cx('btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-[10px]', showCreate && 'text-sky-300')}
+            onClick={() => {
+              setShowCreate((open) => !open)
+              setCreateError(null)
+            }}
+            title="新建一个独立（standalone）调试会话，可指定执行引擎"
+          >
+            <Plus className="h-3 w-3" />
+            新建
+          </button>
+        )}
         <button
           type="button"
-          className="btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-[10px]"
+          className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
           onClick={() => void load()}
           title={`轮询 GET /api/v1/agent-sessions（${pollMs}ms）`}
         >
@@ -130,6 +212,68 @@ export function SessionList({
           刷新
         </button>
       </div>
+
+      {projectId && showCreate && (
+        <div className="space-y-1 rounded-md border border-line bg-panel px-2 py-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            <select
+              className="input !py-0.5 font-mono text-[10px]"
+              value={createRole}
+              onChange={(event) => setCreateRole(event.target.value)}
+              title="会话角色（决定 Prompt / 工具白名单 / 只读契约）"
+            >
+              {roleOptions.length === 0 && <option value="">（角色表不可用）</option>}
+              {roleOptions.map((role) => (
+                <option key={role.role_id} value={role.role_id}>
+                  {role.display_name}
+                </option>
+              ))}
+            </select>
+            <select
+              className="input !py-0.5 font-mono text-[10px]"
+              value={runnerMode}
+              onChange={(event) => setRunnerMode(event.target.value as AgentRunnerKindView | 'inherit')}
+              title="执行引擎：继承全局 = 按配置中心的角色/分组路由解析（默认 builtin）"
+            >
+              <option value="inherit">继承全局 Runner</option>
+              {RUNNER_KIND_OPTIONS.map((option) => (
+                <option key={option.kind} value={option.kind}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            {runnerMode !== 'inherit' && runnerMode !== 'builtin' && (
+              <select
+                className="input !py-0.5 font-mono text-[10px]"
+                value={runnerTarget}
+                onChange={(event) =>
+                  setRunnerTarget(event.target.value as AgentRunnerExecutionTargetView)
+                }
+                title="执行位置：宿主机工作区 / 项目容器内（需要运行中的容器）"
+              >
+                {EXECUTION_TARGET_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary !px-1.5 !py-0.5 !text-[10px]"
+              onClick={() => void createStandalone()}
+              disabled={creating || !createRole.trim()}
+            >
+              {creating ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+              创建会话
+            </button>
+          </div>
+          <div className="text-[9px] text-ink-500">
+            standalone 会话不参与流水线编排；可直接在下方对话里下发任务。
+          </div>
+          {createError && <div className="text-[10px] text-rose-300">{createError}</div>}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">
@@ -176,6 +320,7 @@ export function SessionList({
                   <div className="flex items-center gap-1.5">
                     <span className={cx('h-1.5 w-1.5 shrink-0 rounded-full', STATUS_DOT[session.status] ?? 'bg-slate-500')} />
                     <span className="truncate text-[11px] font-medium text-ink-900">{session.role_id}</span>
+                    <RunnerBadge compact kind={session.runner_kind} target={session.execution_target} />
                     <span className={cx('ml-auto shrink-0 font-mono text-[9px]', STATUS_TEXT[session.status] ?? 'text-ink-500')}>
                       {session.status}
                     </span>

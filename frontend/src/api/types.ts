@@ -1372,6 +1372,10 @@ export interface AgentSessionView {
   runtime_profile: string | null
   workspace_path: string | null
   container_id: string | null
+  /** Runner 层：本会话生效的执行引擎（`builtin` = 内置循环） */
+  runner_kind?: string | null
+  /** Runner 层：执行位置（`host_workspace` / `in_container`） */
+  execution_target?: string | null
   budget: AgentSessionBudget | null
   usage: AgentSessionUsage
   turn_count: number
@@ -1430,6 +1434,8 @@ export interface AgentSessionCreatePayload {
   container_id?: string | null
   execution_mode?: string | null
   runtime_profile?: string | null
+  /** Runner 层：本会话显式绑定的执行引擎（缺省 = 按全局 Runner 路由解析，默认 builtin） */
+  runner?: AgentRunnerConfigView | null
 }
 
 export interface AgentSessionCreateResponse {

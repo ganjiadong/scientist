@@ -16,7 +16,13 @@ import {
   stepTempDir,
 } from './containerExec'
 import { containerViewOf, stepArtifactPaths, type StepArtifactPaths } from './promptContract'
-import type { AgentRunnerConfig, AgentRunnerExecutionTarget, RunnerContainerRef } from './types'
+import {
+  resolveSandboxModeForRole,
+  type AgentRunnerConfig,
+  type AgentRunnerExecutionTarget,
+  type RunnerContainerRef,
+} from './types'
+import { newAuditViolations, snapshotGitStatus } from './workspaceAudit'
 
 export interface CliRunOptions {
   /** 宿主机 argv（含 binary 前缀） */
@@ -54,6 +60,10 @@ export interface CliRunContext {
   effectiveBaseUrl: string
   container: RunnerContainerRef | null
   inContainer: boolean
+  /** 只读角色：`run()` 前后做工作区审计（`git status` 差分） */
+  readOnly: boolean
+  /** 只读角色违反约定新写入的工作区文件（已排除 `.pf/`；可读可写，`run()` 内累积） */
+  readOnlyViolations: string[]
   /** 在工作区内开一个 CLI 可见的临时目录（`in_container` 时返回容器路径） */
   tempDir: (name: string) => { hostDir: string; cliDir: string }
   run: (options: CliRunOptions) => Promise<ChildRunResult>
@@ -90,6 +100,9 @@ export function prepareCliRun(
   const safeStep = String(stepKey ?? '').replace(/[^\w.-]+/g, '_') || 'step'
   const hostTempRoot = path.join(workspaceRoot, '.pf', 'tmp', safeStep)
   const created: string[] = []
+  // 只读角色：CLI 在机制上挡不住写文件（custom_cli / vendor CLI），只能用 git 差分审计
+  const auditReadOnly = resolveSandboxModeForRole(input.role.role_id, config) === 'read_only'
+  const violations: string[] = []
 
   return {
     target,
@@ -101,13 +114,17 @@ export function prepareCliRun(
     effectiveBaseUrl,
     container,
     inContainer,
+    readOnly: auditReadOnly,
+    readOnlyViolations: violations,
     tempDir(name: string) {
       const dir = stepTempDir(workspaceRoot, stepKey, name)
       created.push(dir.hostDir)
       return { hostDir: dir.hostDir, cliDir: inContainer ? dir.containerDir : dir.hostDir }
     },
-    run(options: CliRunOptions) {
-      return runCliProcess({
+    async run(options: CliRunOptions) {
+      // 只读角色：先取基线，跑完比对——只报「本次新引入」的改动（排除 .pf/）
+      const auditBefore = auditReadOnly ? snapshotGitStatus(workspaceRoot) : null
+      const result = await runCliProcess({
         target,
         container,
         hostArgv: options.hostArgv ?? [],
@@ -130,6 +147,15 @@ export function prepareCliRun(
         ...(options.onStderrChunk ? { onStderrChunk: options.onStderrChunk } : {}),
         ...(options.verifyContainer !== undefined ? { verifyContainer: options.verifyContainer } : {}),
       })
+      if (auditReadOnly) {
+        const fresh = newAuditViolations(auditBefore, snapshotGitStatus(workspaceRoot))
+        for (const file of fresh) {
+          if (violations.includes(file)) continue
+          violations.push(file)
+          input.onToken?.(`[audit] 只读角色改动了工作区文件：${file}\n`)
+        }
+      }
+      return result
     },
     cleanup() {
       for (const dir of created) {

@@ -139,6 +139,8 @@ export interface AgentSessionDbRow {
   runtime_profile: string | null
   workspace_path: string | null
   container_id: string | null
+  /** Runner 层：会话绑定的执行引擎 JSON（null = 按全局路由解析） */
+  runner_config_json?: string | null
   budget_json: string | null
   usage_json: string | null
   turn_count: number
@@ -674,7 +676,7 @@ export class PaperFactoryDb {
           execution_mode TEXT,
           runtime_profile TEXT,
           workspace_path TEXT, container_id TEXT,
-          budget_json TEXT, usage_json TEXT,
+          budget_json TEXT, usage_json TEXT, runner_config_json TEXT,
           turn_count INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
         );
@@ -698,6 +700,8 @@ export class PaperFactoryDb {
     } catch (err) {
       console.error('[Paper Factory] agent_sessions 建表失败:', err)
     }
+    // Runner 层：会话绑定的执行引擎（旧库幂等加列；`null` = 按全局路由解析，默认 builtin）
+    this.ensureColumn('agent_sessions', 'runner_config_json', 'TEXT')
     // Runner 层（可插拔执行引擎）：配置中心的 Runner 绑定（幂等；不动任何既有表）
     //   scope_key = '__default__' | 'group:<group>' | 'role:<role_id>'
     try {
@@ -2559,9 +2563,9 @@ export class PaperFactoryDb {
       .prepare(
         `INSERT OR REPLACE INTO agent_sessions
          (id, pipeline_id, project_id, stage, role_id, node_id, scope_key, attempt_no, parent_session_id,
-          mode, status, execution_mode, runtime_profile, workspace_path, container_id,
+          mode, status, execution_mode, runtime_profile, workspace_path, container_id, runner_config_json,
           budget_json, usage_json, turn_count, created_at, updated_at, closed_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         sqlStr(row.id, newLocalId('ags')),
@@ -2579,6 +2583,7 @@ export class PaperFactoryDb {
         sqlOptStr(row.runtime_profile ?? null),
         sqlOptStr(row.workspace_path ?? null),
         sqlOptStr(row.container_id ?? null),
+        sqlOptStr(row.runner_config_json ?? null),
         sqlOptStr(row.budget_json ?? null),
         sqlOptStr(row.usage_json ?? null),
         sqlNum(row.turn_count, 0),

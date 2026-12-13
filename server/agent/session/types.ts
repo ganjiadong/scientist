@@ -16,6 +16,7 @@
  */
 export type { AgentSessionAction } from './lifecycle'
 import type { AgentFinishReason, AgentStepError, AgentStepInput, AgentStepResult, ChatMessageInput, TurnInput } from '../types'
+import type { AgentRunnerConfig } from '../runners/types'
 
 /** 状态机（`01-target-architecture.md` §2）：created → running → idle/awaiting_input/failed；paused/stopped 由控制面驱动 */
 export type SessionStatus =
@@ -89,6 +90,8 @@ export interface AgentSessionRecord {
   runtime_profile: string | null
   workspace_path: string | null
   container_id: string | null
+  /** Runner 层：本会话绑定的执行引擎（null = 按全局路由解析；默认 builtin） */
+  runner_config?: AgentRunnerConfig | null
   budget: SessionBudget | null
   usage: SessionUsage
   turn_count: number
@@ -109,6 +112,8 @@ export interface CreateAgentSessionInput {
   mode?: SessionMode
   workspacePath?: string | null
   containerId?: string | null
+  /** Runner 层：本会话绑定的执行引擎（null/缺省 = 按全局路由解析，默认 builtin） */
+  runnerConfig?: AgentRunnerConfig | null
   parentSessionId?: string | null
   executionMode?: string | null
   runtimeProfile?: string | null

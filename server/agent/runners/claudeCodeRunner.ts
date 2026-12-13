@@ -17,6 +17,7 @@ import type { AgentEvent, AgentStepInput, AgentStepResult, ToolCallRecord } from
 import { startAnthropicBridge, type AnthropicBridgeHandle } from './anthropicBridge'
 import { probeBinaryVersion, splitBinaryArgs } from './childProcess'
 import { addUsage, buildCliStepResult, emptyUsage, pickUsageFrom } from './cliOutcome'
+import { finalizeCliStep } from './cliFinalize'
 import { buildClaudeLocalModelEnv, scrubSecrets } from './localModelEnv'
 import { prepareCliRun } from './cliRun'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
@@ -313,24 +314,33 @@ export const claudeCodeRunner: AgentRunner = {
         rawFinalText: acc.finalText || child.stdout,
         role: input.role,
       })
-      return buildCliStepResult({
+      const finalized = await finalizeCliStep({
         input,
-        runnerKind: 'claude_code',
-        paths,
-        prompt,
         child,
         extraction,
         finalText: acc.finalText || child.stdout,
-        toolCalls: acc.toolCalls,
-        usage: acc.usage,
-        turns: acc.turns,
-        secrets,
+        resultFilePath: paths.resultPath,
+        readOnly,
+        violations: ctx.readOnlyViolations,
         notes: [
           readOnly ? 'permission=read-only(Read,Grep,Glob)' : 'permission=bypassPermissions',
           `target=${ctx.target}`,
           ...notes,
           ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
         ],
+        usage: acc.usage,
+        ...(input.onToken ? { onToken: input.onToken } : {}),
+      })
+      return buildCliStepResult({
+        input,
+        runnerKind: 'claude_code',
+        paths,
+        prompt,
+        child,
+        ...finalized,
+        toolCalls: acc.toolCalls,
+        turns: acc.turns,
+        secrets,
       })
     } finally {
       if (bridge) {

@@ -16,6 +16,7 @@ import type { LlmUsage } from '../../llm/types'
 import type { AgentEvent, AgentStepInput, AgentStepResult, ToolCallRecord } from '../types'
 import { probeBinaryVersion, splitBinaryArgs } from './childProcess'
 import { addUsage, buildCliStepResult, codexSandboxFlag, emptyUsage, pickUsageFrom } from './cliOutcome'
+import { finalizeCliStep } from './cliFinalize'
 import { createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
 import { prepareCliRun } from './cliRun'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
@@ -329,23 +330,32 @@ export const codexRunner: AgentRunner = {
         rawFinalText: acc.finalText || child.stdout,
         role: input.role,
       })
+      const finalized = await finalizeCliStep({
+        input,
+        child,
+        extraction,
+        finalText: acc.finalText || child.stdout,
+        resultFilePath: paths.resultPath,
+        readOnly,
+        violations: ctx.readOnlyViolations,
+        notes: [
+          `sandbox=${codexSandboxFlag(sandbox)}`,
+          `target=${ctx.target}`,
+          ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
+        ],
+        usage: acc.usage,
+        ...(input.onToken ? { onToken: input.onToken } : {}),
+      })
       return buildCliStepResult({
         input,
         runnerKind: 'codex',
         paths,
         prompt,
         child,
-        extraction,
-        finalText: acc.finalText || child.stdout,
+        ...finalized,
         toolCalls: acc.toolCalls,
-        usage: acc.usage,
         turns: acc.turns,
         secrets: [input.cfg.api_key],
-        notes: [
-          `sandbox=${codexSandboxFlag(sandbox)}`,
-          `target=${ctx.target}`,
-          ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
-        ],
       })
     } finally {
       await localEnv.cleanup()
