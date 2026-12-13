@@ -12,7 +12,7 @@ allowed_tools: [read_file, list_files, grep, exec_command, get_context_remaining
 max_turns: 12
 max_wall_clock_ms: 360000
 temperature: 0.1
-max_tokens: 262144
+max_tokens: 1536
 output_schema: CriticResult
 ---
 

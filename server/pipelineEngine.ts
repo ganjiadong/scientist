@@ -265,6 +265,12 @@ export interface ResolvedRoleExecution {
   fallbacks: LlmCallConfig[]
   /** R5（§3.2）：该端点的上下文窗口（`LlmProfile.context_window`；缺省走环境变量/128000） */
   context_window?: number | null
+  /**
+   * 端点级输出上限（`LlmProfile.max_tokens`；`null` = 未设置）。
+   * 注意：`binding.max_tokens` 已经是**按优先级链解析后**的值（step > 端点 > 角色 > 4096）；
+   * 这里给的是端点原值，只用于日志/观测，不参与收敛。
+   */
+  max_tokens?: number | null
 }
 
 export interface ContainerHookAction {
@@ -2751,14 +2757,17 @@ export class PipelineEngine {
     const stepExecTaskIds: string[] = []
     /** R3 通道 A：exec 边界的完整日志（task_id → 全文，非截断尾巴） */
     const execLogs = new Map<string, string>()
-    const { binding, llmConfig, fallbacks, context_window } = this.hooks.resolveRoleExecution(
-      roleId,
-      run.overrides,
-      run.prompt_overrides,
-    )
+    const { binding, llmConfig, fallbacks, context_window, max_tokens } =
+      this.hooks.resolveRoleExecution(roleId, run.overrides, run.prompt_overrides)
     /** R5（§3.2）：窗口来自 `LlmProfile.context_window`，缺省 128000（不写死） */
     const contextWindow =
       typeof context_window === 'number' && context_window > 0 ? context_window : null
+    /**
+     * 端点级输出上限（`LlmProfile.max_tokens`）。`binding.max_tokens` 已经按
+     * step > 端点 > 角色 > 4096 解析过，这里只为了把「端点原值」写进日志便于排查。
+     */
+    const endpointMaxTokens =
+      typeof max_tokens === 'number' && max_tokens >= 1 ? max_tokens : null
 
     if (!llmConfig || !llmConfig.base_url.trim() || !llmConfig.model.trim()) {
       throw new Error(
@@ -2779,6 +2788,9 @@ export class PipelineEngine {
         binding.temperature +
         ' · max_tokens=' +
         binding.max_tokens +
+        '（端点=' +
+        (endpointMaxTokens ?? '未设置') +
+        '）' +
         ' · group=' +
         binding.group +
         ' · 档位 ' +

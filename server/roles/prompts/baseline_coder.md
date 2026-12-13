@@ -12,7 +12,7 @@ allowed_tools: [read_file, list_files, grep, apply_patch, write_file, exec_comma
 max_turns: 40
 max_wall_clock_ms: 1200000
 temperature: 0.2
-max_tokens: 262144
+max_tokens: 4096
 output_schema: CoderResult
 instructions: |
   先用 list_files / read_file 了解现有代码结构，不要凭印象改文件。

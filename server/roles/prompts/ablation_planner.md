@@ -12,7 +12,7 @@ allowed_tools: [read_file, list_files, grep, apply_patch, write_file, exec_comma
 max_turns: 40
 max_wall_clock_ms: 1200000
 temperature: 0.2
-max_tokens: 262144
+max_tokens: 2048
 output_schema: AblationPlan
 ---
 

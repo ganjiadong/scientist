@@ -81,6 +81,8 @@ interface LlmDraft {
   model: string
   http_proxy: string
   timeout_sec: number
+  /** max_tokens 输入（字符串草稿，留空 = 未设置 → 提交 null） */
+  maxTokensText: string
   extraParamsText: string
   enabled: boolean
 }
@@ -106,6 +108,7 @@ const EMPTY_LLM: LlmDraft = {
   model: '',
   http_proxy: '',
   timeout_sec: 120,
+  maxTokensText: '',
   extraParamsText: '{"temperature": 0.2}',
   enabled: true,
 }
@@ -132,9 +135,27 @@ function llmToDraft(profile: LLMProfileView): LlmDraft {
     model: profile.model,
     http_proxy: profile.http_proxy,
     timeout_sec: profile.timeout_sec,
+    maxTokensText: profile.max_tokens == null ? '' : String(profile.max_tokens),
     extraParamsText: JSON.stringify(profile.extra_params ?? {}, null, 2),
     enabled: profile.enabled !== false,
   }
+}
+
+/** max_tokens 输入解析：留空 → null（未设置，由角色配置决定）；非法 → 内联错误文案 */
+function parseMaxTokensInput(text: string): { value: number | null; error: string | null } {
+  const trimmed = text.trim()
+  if (!trimmed) return { value: null, error: null }
+  const invalid = 'max_tokens 需为正整数（≥ 1，仅数字）'
+  if (!/^\d+$/.test(trimmed)) return { value: null, error: invalid }
+  const parsed = Number(trimmed)
+  if (!Number.isInteger(parsed) || parsed < 1) return { value: null, error: invalid }
+  if (parsed > 4_000_000) return { value: null, error: 'max_tokens 不能超过 4000000' }
+  return { value: parsed, error: null }
+}
+
+/** 列表展示文案：未设置显示「out 默认」 */
+function formatMaxTokensLabel(maxTokens: number | null | undefined): string {
+  return maxTokens == null ? 'out 默认' : `out ${maxTokens}`
 }
 
 function templateToDraft(template: ContainerTemplateView): TemplateDraft {
@@ -168,6 +189,15 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
   const [testingLlm, setTestingLlm] = useState(false)
   const [testResult, setTestResult] = useState<LlmTestResponse | null>(null)
   const [togglingProfile, setTogglingProfile] = useState(false)
+
+  /** max_tokens 输入实时校验（无额外状态：直接由草稿字符串派生） */
+  const maxTokensParsed = parseMaxTokensInput(llmDraft.maxTokensText)
+
+  /** 当前编辑端点对应的服务端视图（详情里展示 ctx / out，复制后自动沿用） */
+  const selectedLlmProfile = useMemo(
+    () => profiles.find((item) => item.name === llmDraft.name) ?? null,
+    [profiles, llmDraft.name],
+  )
 
   const [dupSourceName, setDupSourceName] = useState<string | null>(null)
   const [dupTargetName, setDupTargetName] = useState('')
@@ -250,6 +280,11 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       toast.push('请填写 Profile 名称', 'error')
       return
     }
+    // max_tokens：留空 → null（未设置）；非整数 / ≤0 / >4_000_000 前端拦截
+    if (maxTokensParsed.error) {
+      toast.push(maxTokensParsed.error, 'error')
+      return
+    }
     let extraParams: Record<string, unknown> = {}
     try {
       extraParams = llmDraft.extraParamsText.trim()
@@ -269,6 +304,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
         model: llmDraft.model,
         http_proxy: llmDraft.http_proxy,
         timeout_sec: llmDraft.timeout_sec,
+        max_tokens: maxTokensParsed.value,
         extra_params: extraParams,
         enabled: llmDraft.enabled,
       })
@@ -872,6 +908,12 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                           <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
                             {profile.model || profile.provider}
                           </div>
+                          <div
+                            className="truncate font-mono text-[10px] text-ink-500"
+                            title={`context_window ${profile.context_window ?? '默认'} · max_tokens ${profile.max_tokens ?? '未设置（由角色配置决定）'}`}
+                          >
+                            ctx {profile.context_window ?? '默认'} · {formatMaxTokensLabel(profile.max_tokens)}
+                          </div>
                         </button>
                       )
                     })
@@ -923,6 +965,19 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       <div className="text-[11px] text-ink-500">
                         支持启用/停用切换与一键复制端点；停用后绑定该端点的 Agent 将自动回退至默认启用端点。
                       </div>
+                      {!llmIsNew && selectedLlmProfile && (
+                        <div
+                          className="mt-0.5 font-mono text-[10px] text-ink-500"
+                          title={
+                            selectedLlmProfile.max_tokens == null
+                              ? 'max_tokens 未设置：由角色配置决定输出上限'
+                              : `max_tokens = ${selectedLlmProfile.max_tokens}`
+                          }
+                        >
+                          ctx {selectedLlmProfile.context_window ?? '默认'} ·{' '}
+                          {formatMaxTokensLabel(selectedLlmProfile.max_tokens)}
+                        </div>
+                      )}
                     </div>
                     {!llmIsNew && (
                       <div className="flex items-center gap-1.5">
@@ -1042,6 +1097,32 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                         onChange={(event) => setLlmDraft({ ...llmDraft, http_proxy: event.target.value })}
                         placeholder="http://127.0.0.1:7890（留空则直接连接或读取系统环境代理）"
                       />
+                    </div>
+                    <div>
+                      <label className="label">最大输出 tokens（max_tokens）</label>
+                      <input
+                        className="input font-mono tabular-nums"
+                        type="number"
+                        min={1}
+                        max={4000000}
+                        step={1}
+                        value={llmDraft.maxTokensText}
+                        onChange={(event) =>
+                          setLlmDraft({ ...llmDraft, maxTokensText: event.target.value })
+                        }
+                        placeholder="留空则由角色配置决定"
+                      />
+                      <div
+                        className={cx(
+                          'mt-1 text-[10px] leading-tight',
+                          maxTokensParsed.error ? 'text-rose-300' : 'text-ink-500',
+                        )}
+                      >
+                        {maxTokensParsed.error ??
+                          (maxTokensParsed.value == null
+                            ? '未设置：由角色配置决定输出上限'
+                            : `输出上限 ${maxTokensParsed.value} tokens`)}
+                      </div>
                     </div>
                   </div>
 

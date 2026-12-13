@@ -49,6 +49,11 @@ export interface LlmCallConfig {
   http_proxy?: string
   timeout_sec: number
   extra_params?: Record<string, unknown>
+  /**
+   * 端点级输出上限（`LlmProfile.max_tokens`；`null` = 未设置）。
+   * 真正发给服务端前还要按窗口收敛：见 `agent/agentLoop.ts` 的 `clampOutputTokens`。
+   */
+  max_tokens?: number | null
   /** 端点故障转移候选（默认不启用，见 PAPER_FACTORY_LLM_FALLBACK） */
   fallbacks?: LlmCallConfig[]
 }

@@ -143,6 +143,8 @@ export interface LLMProfileView {
   enabled: boolean
   /** R5（§3.2）：该端点的上下文窗口（token）；缺省 128000，配置中心可改 */
   context_window?: number
+  /** 该端点的最大输出 tokens；`null` / 缺省表示未设置（由角色配置决定） */
+  max_tokens?: number | null
 }
 
 export interface LLMProfilePayload {
@@ -157,6 +159,8 @@ export interface LLMProfilePayload {
   enabled?: boolean
   /** R5（§3.2）：上下文窗口（token），缺省 128000 */
   context_window?: number
+  /** 最大输出 tokens；`null` / 留空表示未设置（由角色配置决定），整数 ≥1 且 ≤ 4_000_000 */
+  max_tokens?: number | null
 }
 
 export interface LlmTestRequest {

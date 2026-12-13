@@ -599,6 +599,8 @@ export class PaperFactoryDb {
     this.ensureColumn('pipelines', 'workflow_version', 'INTEGER NOT NULL DEFAULT 1')
     // R5（§3.2 / §3.8）：旧库增量列（幂等 `ensureColumn`）
     this.ensureColumn('llm_profiles', 'context_window', 'INTEGER')
+    // 端点级输出上限（`max_tokens`）：NULL = 未设置（回退到角色 front-matter / 4096）
+    this.ensureColumn('llm_profiles', 'max_tokens', 'INTEGER')
     this.ensureColumn('pipeline_steps', 'prompt_tokens', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('pipeline_steps', 'completion_tokens', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('pipeline_steps', 'cached_tokens', 'INTEGER NOT NULL DEFAULT 0')
@@ -930,6 +932,8 @@ export class PaperFactoryDb {
       enabled: number
       /** R5：上下文窗口（可能为 NULL，旧库补列后为 null） */
       context_window?: number | null
+      /** 端点级输出上限（可能为 NULL，旧库补列后为 null） */
+      max_tokens?: number | null
     }>
     return rows.map((r) => ({
       name: r.name,
@@ -946,14 +950,19 @@ export class PaperFactoryDb {
       ...(typeof r.context_window === 'number' && r.context_window > 0
         ? { context_window: r.context_window }
         : {}),
+      // 端点级输出上限：NULL / 非法 → `null`（= 未设置，运行时回退角色值 / 4096）
+      max_tokens:
+        typeof r.max_tokens === 'number' && Number.isFinite(r.max_tokens) && r.max_tokens >= 1
+          ? Math.floor(r.max_tokens)
+          : null,
     }))
   }
 
   upsertProfile(p: DbProfileRow): void {
     this.db
       .prepare(
-        `INSERT INTO llm_profiles (name, provider, base_url, raw_api_key, model, http_proxy, timeout_sec, extra_params_json, enabled, context_window)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO llm_profiles (name, provider, base_url, raw_api_key, model, http_proxy, timeout_sec, extra_params_json, enabled, context_window, max_tokens)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(name) DO UPDATE SET
            provider = excluded.provider,
            base_url = excluded.base_url,
@@ -963,7 +972,8 @@ export class PaperFactoryDb {
            timeout_sec = excluded.timeout_sec,
            extra_params_json = excluded.extra_params_json,
           enabled = excluded.enabled,
-          context_window = excluded.context_window`,
+          context_window = excluded.context_window,
+          max_tokens = excluded.max_tokens`,
       )
       .run(
         sqlStr(p.name),
@@ -976,6 +986,7 @@ export class PaperFactoryDb {
         JSON.stringify(p.extra_params ?? {}),
         p.enabled !== false ? 1 : 0,
         sqlOptNum(p.context_window ?? null),
+        sqlOptNum(p.max_tokens ?? null),
       )
   }
 

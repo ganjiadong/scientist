@@ -95,6 +95,7 @@ import {
 import { DiskFileWorkspace, WorkspaceFileError } from './fileStore'
 import { GpuMonitor } from './gpuMonitor'
 import { type LlmCallConfig } from './llmClient'
+import { asOutputTokenLimit, MAX_OUTPUT_TOKENS_LIMIT, resolveOutputMaxTokens } from './llm/maxTokens'
 import {
   ensureStorageLayout,
   getDataDir,
@@ -214,6 +215,39 @@ export class HttpError extends Error {
     this.status = status
     this.detail = detail
   }
+}
+
+/**
+ * 端点 `max_tokens` 的保存校验（`PUT /api/v1/config/llm-profiles/:name` 的入参门）。
+ *
+ * - `undefined`：本次没提交 → 沿用旧值（不动库里的列）
+ * - `null` / `''`：显式清除 → `null`（= 未设置，运行时回退角色值 / 4096）
+ * - 其余必须是 **≥1 的整数**，且不超过 `MAX_OUTPUT_TOKENS_LIMIT`（4_000_000，防手滑）；
+ *   `0` / 负数 / `'abc'` / 超上限 → `HttpError(400)`
+ *
+ * 为什么在 store：`server.ts` 的 llm-profile 路由只做转发，错误中间件把
+ * `HttpError.status` 原样映射成 HTTP 状态码 —— 校验放这里，其他入口也一并受管。
+ */
+export function normalizeProfileMaxTokens(raw: unknown): number | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  if (typeof raw === 'string' && raw.trim() === '') return null
+  const n =
+    typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : Number.NaN
+  if (!Number.isFinite(n)) {
+    throw new HttpError(400, `max_tokens 必须是 ≥1 的整数（收到 ${JSON.stringify(raw)}）`)
+  }
+  const value = Math.round(n)
+  if (value < 1) {
+    throw new HttpError(400, `max_tokens 必须是 ≥1 的整数（收到 ${JSON.stringify(raw)}）`)
+  }
+  if (value > MAX_OUTPUT_TOKENS_LIMIT) {
+    throw new HttpError(
+      400,
+      `max_tokens 不能超过 ${MAX_OUTPUT_TOKENS_LIMIT}（收到 ${JSON.stringify(raw)}）`,
+    )
+  }
+  return value
 }
 
 export class ScientistStore {
@@ -2751,6 +2785,8 @@ export class ScientistStore {
       ...(typeof p.context_window === 'number' && p.context_window > 0
         ? { context_window: p.context_window }
         : {}),
+      // 端点级输出上限（`null` = 未设置 → 运行时回退角色 front-matter / 4096）
+      max_tokens: asOutputTokenLimit(p.max_tokens),
     }
   }
 
@@ -2762,6 +2798,8 @@ export class ScientistStore {
     const cleanName = name.trim()
     if (!cleanName) throw new HttpError(422, 'Profile 名称不能为空')
     const existing = this.profiles.get(cleanName)
+    // 保存校验：0 / 负数 / 非数字 / > 4_000_000 → HttpError(400)
+    const requestedMaxTokens = normalizeProfileMaxTokens(payload.max_tokens)
     let nextKey = existing?.raw_api_key ?? ''
     if (payload.api_key !== undefined && payload.api_key !== REDACTED_MARKER) {
       nextKey = payload.api_key.trim()
@@ -2783,6 +2821,11 @@ export class ScientistStore {
         : existing?.context_window
           ? { context_window: existing.context_window }
           : {}),
+      // 端点级输出上限：`undefined` = 沿用旧值；`null` = 显式清除（未设置）
+      max_tokens:
+        requestedMaxTokens !== undefined
+          ? requestedMaxTokens
+          : asOutputTokenLimit(existing?.max_tokens),
       enabled: payload.enabled !== undefined ? Boolean(payload.enabled) : (existing?.enabled ?? true),
     }
     this.profiles.set(cleanName, updated)
@@ -3021,14 +3064,23 @@ export class ScientistStore {
 
     const defaultPrompt = role?.default_system_prompt ?? `你是 ${roleId}。`
     const defaultTemp = role?.default_temperature ?? 0.2
-    const defaultTokens = role?.default_max_tokens ?? 2048
 
     const systemPrompt =
       sessionParam?.system_prompt ?? globalParam?.system_prompt ?? defaultPrompt
     const temperature =
       sessionParam?.temperature ?? globalParam?.temperature ?? defaultTemp
-    const maxTokens =
-      sessionParam?.max_tokens ?? globalParam?.max_tokens ?? defaultTokens
+    /**
+     * 输出上限优先级（高 → 低，单点真相在 `llm/maxTokens.ts::resolveOutputMaxTokens`）：
+     * 1. `sessionParam`（per-step / per-session 覆盖，流水线 `prompt_overrides`）→ `AgentStepInput.maxTokens`
+     * 2. 端点 profile 的 `max_tokens`（配置中心「添加 / 编辑端点」填）
+     * 3. 配置中心 `role_params.max_tokens` / 角色 front-matter 的 `max_tokens`（历史回退值）
+     * 4. 兜底 4096
+     */
+    const maxTokens = resolveOutputMaxTokens({
+      step_max_tokens: sessionParam?.max_tokens,
+      endpoint_max_tokens: profile?.max_tokens,
+      role_max_tokens: globalParam?.max_tokens ?? role?.default_max_tokens,
+    })
 
     const promptOverridden = Boolean(
       (sessionParam?.system_prompt && sessionParam.system_prompt !== defaultPrompt) ||
@@ -3069,6 +3121,8 @@ export class ScientistStore {
         typeof profile?.context_window === 'number' && profile.context_window > 0
           ? profile.context_window
           : null,
+      // 端点级输出上限（未收敛；`null` = 未设置 → `binding.max_tokens` 已按优先级链回落）
+      max_tokens: asOutputTokenLimit(profile?.max_tokens),
     }
   }
 
@@ -3095,6 +3149,8 @@ export class ScientistStore {
       http_proxy: profile.http_proxy,
       timeout_sec: profile.timeout_sec,
       extra_params: profile.extra_params,
+      // 端点级输出上限随端点走（`null` = 未设置；agentLoop 按优先级链回落）
+      max_tokens: asOutputTokenLimit(profile.max_tokens),
     }
   }
 
