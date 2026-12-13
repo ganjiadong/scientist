@@ -262,7 +262,8 @@ export const claudeCodeRunner: AgentRunner = {
       let authToken: string
       if (bridgeNeeded) {
         bridge = await startAnthropicBridge({
-          baseUrl: ctx.effectiveBaseUrl,
+          // 桥接进程运行在宿主机：上游必须是宿主机可达的原始地址（容器视图的 host.docker.internal 在 Linux 宿主无法解析）
+          baseUrl: input.cfg.base_url,
           apiKey: input.cfg.api_key,
           model: input.cfg.model,
           host: ctx.inContainer ? '0.0.0.0' : '127.0.0.1',

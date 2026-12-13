@@ -25,8 +25,10 @@
 - **LLM 端点管理**：支持 OpenAI / Anthropic 兼容接口配置、代理设置、一键连通性测试、端点克隆复制、启用/停用切换；停用端点时已绑定角色自动回退至默认或首个可用端点。
   - **输出上限只由端点决定**：每个端点可在添加/编辑时设置 `max_tokens`；**留空 = 自动**（按「上下文窗口 − 当前 prompt − 256」用满余量，模型能出多少出多少）。角色（26 个 Agent）不再各自配置 `max_tokens`，流水线级覆盖仍保留为可选高级项。
   - **上下文窗口自动探测**：保存端点时若 `context_window` 留空，会请求 `{base_url}/models` 自动识别（vLLM 的 `max_model_len`、LM Studio 的 `max_context_length`、网关的 `context_length`）；探测不到则用默认 128000（可用环境变量 `PAPER_FACTORY_DEFAULT_CONTEXT_WINDOW` 兜底）。表单里也有「探测」按钮可手动触发，识别到的值可覆盖。
+  - **本地模型快捷预设**：新建端点时一键填入 vLLM（`:8000`）/ Ollama（`:11434`）/ LM Studio（`:1234`）/ SGLang（`:30000`）的 OpenAI 兼容 `base_url`；本地端点可留空 API Key（CLI Runner 自动注入本地占位值）。
 - **容器模板与安全基线**：统一维护镜像、GPU 分配、共享内存（`shm_size`）、内存限制、默认启动命令前缀与全局容器安全基线。
 - **26 角色全局绑定与参数调优**：按全局默认、角色分组或单角色配置模型绑定与生成参数（`temperature`、System Prompt）；**`max_tokens` 不在角色侧配置**，统一由 LLM 端点决定。
+- **「CLI 运行时」页签（Runner 层）**：实时探测 6 种 Runner 的可用性 / 二进制路径 / 版本 / 能力标签，配置全局默认与 4 个能力分组的 `kind` / `execution_target` / `sandbox`、高级 CLI 参数（`binary` / `extra_args` / `command_template` / `env_overrides`），支持「一键恢复 builtin 默认」；「26 角色」页签已升级为 **Runner × Model 联合视图**，逐角色显示 Runner 绑定与生效来源（`单角色` / `分组` / `默认`），`claude_code` + 非 `anthropic` 端点会标注「自动桥接（OpenAI→Anthropic）」。
 - **动态热生效 IP 访问白名单**：默认关闭，支持 CIDR 白名单配置、防误锁校验、可信反向代理头（`X-Forwarded-For`）及近期拦截记录；规则保存在 `.meta/security.json`，修改后秒级热生效无需重启服务。
 
 ### 5. 统一持久化与目录隔离

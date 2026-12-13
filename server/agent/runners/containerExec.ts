@@ -167,18 +167,6 @@ export function resolveExecTarget(
   return config?.execution_target === 'in_container' ? 'in_container' : 'host_workspace'
 }
 
-/** `docker exec` 的入参（纯数据，便于单测断言参数拼装） */
-export interface DockerExecArgsInput {
-  /** 容器名或 ID */
-  ref: string
-  /** 容器内 cwd（默认 `/workspace`） */
-  cwd?: string
-  /** 只作用于本次 exec 的环境变量（`-e KEY=VALUE`） */
-  env?: Record<string, string>
-  /** 容器内命令（argv） */
-  argv: string[]
-}
-
 /** shell 包装：`custom_cli` 的命令模板需要 shell 语义（管道 / && / 引号） */
 export function buildContainerShellArgv(command: string): string[] {
   return ['sh', '-lc', command]

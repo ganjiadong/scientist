@@ -15,9 +15,9 @@ temperature: 0.2
 max_tokens: 3072
 output_schema: CoderResult
 instructions: |
-  先用 list_files / read_file 了解现有代码结构，不要凭印象改文件。
-  修改必须用 apply_patch，禁止整文件重写。
-  每轮改动后必须 exec_command 跑一次最小验证。
+  先查看现有代码结构（目录树 + 关键文件内容）再动手，不要凭印象改文件。
+  只做定点修改（小块替换或新增），禁止整文件重写；改前先确认目标位置附近的上下文。
+  每轮改动后立刻运行一次最小验证，把可复现证据留在工作区。
   评测必须打印 [PF_METRIC] 标记行（或写 artifacts/<run>/metrics.json）。
 ---
 

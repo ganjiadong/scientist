@@ -1129,6 +1129,8 @@ export interface PipelineAgentModelsPatch {
   group_overrides?: Record<string, string | null> | null
   prompt_overrides?: Record<string, Partial<AgentRoleParamConfig> | null> | null
   reset?: boolean
+  /** Runner 层：单条流水线的 Runner 覆盖（`null` = 清空，回到配置中心/builtin） */
+  runner_overrides?: AgentRunnerOverridesView | null
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,6 +1222,8 @@ export interface PipelineAgentModelsResponse {
   run_id: string
   overrides: Record<string, string | null>
   prompt_overrides: Record<string, Partial<AgentRoleParamConfig>>
+  /** Runner 层：本流水线的 Runner 覆盖（只增字段） */
+  runner_overrides?: AgentRunnerOverridesView
   affected_roles: string[]
   items: AgentRoleBindingView[]
 }

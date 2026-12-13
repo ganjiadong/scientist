@@ -25,6 +25,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Sliders,
+  Terminal,
   Trash2,
   XCircle,
 } from 'lucide-react'
@@ -36,6 +37,7 @@ import {
   fetchAgentRoles,
   fetchContainerBaseline,
   fetchGpuLeases,
+  fetchRunnerConfig,
   fetchSecurityPolicy,
   fetchStorageLayout,
   listLlmProfiles,
@@ -44,6 +46,7 @@ import {
   saveAgentModelBindings,
   saveContainerBaseline,
   saveLlmProfile,
+  saveRunnerConfig,
   saveTemplate,
   setLlmProfileEnabled,
   testLlmProfile,
@@ -54,6 +57,8 @@ import type {
   AgentGroupKey,
   AgentRoleListResponse,
   AgentRoleParamConfig,
+  AgentRunnerConfigStateView,
+  AgentRunnerConfigView,
   ContainerBaselineConfig,
   ContainerTemplateView,
   GpuLeaseView,
@@ -66,6 +71,8 @@ import type {
 import EnvEditor from '../components/EnvEditor'
 import Modal from '../components/Modal'
 import type { ToastApi } from '../components/Toast'
+import RoleRunnerBinding from '../components/RoleRunnerBinding'
+import RunnerConfigPanel from '../components/RunnerConfigPanel'
 import { cx, formatTime } from '../lib/format'
 
 export interface ConfigCenterPageProps {
@@ -73,7 +80,35 @@ export interface ConfigCenterPageProps {
   onConfigChanged: () => void
 }
 
-type Tab = 'llm' | 'templates' | 'agents' | 'security'
+type Tab = 'llm' | 'runners' | 'templates' | 'agents' | 'security'
+
+/** 本地模型快捷预设（点击只填 provider + base_url，不动已填的名称） */
+const LOCAL_MODEL_PRESETS: Array<{ label: string; provider: string; base_url: string; hint: string }> = [
+  {
+    label: 'vLLM 本地',
+    provider: 'openai',
+    base_url: 'http://127.0.0.1:8000/v1',
+    hint: 'vLLM OpenAI 兼容服务（默认端口 8000）',
+  },
+  {
+    label: 'Ollama 本地',
+    provider: 'openai',
+    base_url: 'http://127.0.0.1:11434/v1',
+    hint: 'Ollama OpenAI 兼容接口（默认端口 11434）',
+  },
+  {
+    label: 'LM Studio',
+    provider: 'openai',
+    base_url: 'http://127.0.0.1:1234/v1',
+    hint: 'LM Studio 本地服务（默认端口 1234）',
+  },
+  {
+    label: 'SGLang 本地',
+    provider: 'openai',
+    base_url: 'http://127.0.0.1:30000/v1',
+    hint: 'SGLang OpenAI 兼容服务（默认端口 30000）',
+  },
+]
 
 interface LlmDraft {
   name: string
@@ -554,6 +589,14 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
           </button>
           <button
             type="button"
+            className={cx('tab', tab === 'runners' && 'tab-active')}
+            onClick={() => setTab('runners')}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            CLI 运行时
+          </button>
+          <button
+            type="button"
             className={cx('tab', tab === 'templates' && 'tab-active')}
             onClick={() => setTab('templates')}
           >
@@ -595,7 +638,9 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
         </div>
       )}
 
-      {tab === 'agents' ? (
+      {tab === 'runners' ? (
+        <RunnerConfigPanel toast={toast} onConfigChanged={onConfigChanged} />
+      ) : tab === 'agents' ? (
         <AgentModelTab toast={toast} onConfigChanged={onConfigChanged} />
       ) : tab === 'security' ? (
         <SecurityTab toast={toast} onConfigChanged={onConfigChanged} />
@@ -1092,6 +1137,34 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     )}
                   </div>
 
+                  <div className="rounded border border-line bg-canvas/40 px-2 py-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] text-ink-500">本地模型快捷预设</span>
+                      {LOCAL_MODEL_PRESETS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          className="btn !px-2 !py-0.5 text-[10px]"
+                          title={preset.hint}
+                          onClick={() =>
+                            setLlmDraft((previous) => ({
+                              ...previous,
+                              provider: preset.provider,
+                              base_url: preset.base_url,
+                            }))
+                          }
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-1 text-[10px] leading-tight text-ink-500">
+                      本地模型可留空 API Key，CLI Runner 会自动注入本地占位值；
+                      <span className="font-mono"> claude_code </span>
+                      使用 OpenAI 兼容本地端点时会自动启用内置协议桥接（OpenAI→Anthropic）。
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="label">Profile 标识名称</label>
@@ -1579,6 +1652,9 @@ function AgentModelTab({
   const [groupDraft, setGroupDraft] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [runnerState, setRunnerState] = useState<AgentRunnerConfigStateView | null>(null)
+  const [runnerDraft, setRunnerDraft] = useState<Record<string, AgentRunnerConfigView | null>>({})
+  const [savingRunners, setSavingRunners] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -1594,6 +1670,14 @@ function AgentModelTab({
       setParamDraft(response.role_params ?? {})
       setDefaultDraft(response.default_binding ?? '')
       setGroupDraft({})
+      // Runner 层：与模型绑定同屏展示（失败不影响模型配置的加载）
+      try {
+        const runner = await fetchRunnerConfig()
+        setRunnerState({ default: runner.default, groups: runner.groups, roles: runner.roles })
+        setRunnerDraft({ ...runner.roles })
+      } catch {
+        setRunnerState(null)
+      }
     } catch (error) {
       toast.push(errorText(error), 'error')
     } finally {
@@ -1680,6 +1764,35 @@ function AgentModelTab({
     }
   }
 
+  /** 某角色当前生效端点的协议（用于 Runner×Model 联合视图的「自动桥接」提示） */
+  const providerOfRole = (roleId: string): string | null => {
+    const binding = draft[roleId] ?? ''
+    const effectiveName = binding && !disabledProfileSet.has(binding) ? binding : fallbackEnabledProfile
+    const profile = profileItems.find((item) => item.name === effectiveName)
+    // 兜底分支里的 profile_items 可能只有 name/enabled（缺 provider）
+    const provider = (profile as { provider?: string } | undefined)?.provider
+    return provider ?? null
+  }
+
+  const saveRunners = async () => {
+    setSavingRunners(true)
+    try {
+      const roles: Record<string, AgentRunnerConfigView | null> = {}
+      ;(meta?.items ?? []).forEach((role) => {
+        roles[role.role_id] = runnerDraft[role.role_id] ?? null
+      })
+      const saved = await saveRunnerConfig({ roles })
+      setRunnerState({ default: saved.default, groups: saved.groups, roles: saved.roles })
+      setRunnerDraft({ ...saved.roles })
+      toast.push('已保存 26 个角色的 Runner 绑定', 'success')
+      onConfigChanged()
+    } catch (error) {
+      toast.push(errorText(error), 'error')
+    } finally {
+      setSavingRunners(false)
+    }
+  }
+
   const stages = meta?.stages ?? []
   const rolesByStage = meta?.items ?? []
 
@@ -1753,6 +1866,16 @@ function AgentModelTab({
           <button type="button" className="btn !py-1" onClick={() => void load()} disabled={loading}>
             {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
             重新加载
+          </button>
+          <button
+            type="button"
+            className="btn !py-1"
+            onClick={() => void saveRunners()}
+            disabled={savingRunners || !meta}
+            title="保存每个角色的 Runner 覆盖（保持「继承」的角色不会被写入覆盖）"
+          >
+            {savingRunners ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
+            保存 Runner 绑定
           </button>
           <button
             type="button"
@@ -1849,6 +1972,20 @@ function AgentModelTab({
                             </option>
                           ))}
                         </select>
+                      </div>
+
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 border-t border-line/60 pt-1">
+                        <span className="text-[9px] uppercase tracking-wide text-ink-500">Runner</span>
+                        <RoleRunnerBinding
+                          roleId={role.role_id}
+                          group={role.group}
+                          state={runnerState}
+                          draft={runnerDraft[role.role_id] ?? null}
+                          provider={providerOfRole(role.role_id)}
+                          onChange={(next) =>
+                            setRunnerDraft((previous) => ({ ...previous, [role.role_id]: next }))
+                          }
+                        />
                       </div>
 
                       {isOpen && (

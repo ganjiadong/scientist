@@ -5,6 +5,9 @@ import type {
   AgentModelBindingsResponse,
   AgentModelBindingsUpdate,
   AgentRoleListResponse,
+  AgentRunnerConfigResponse,
+  AgentRunnerConfigUpdate,
+  AgentRunnerListResponse,
   ApplyPatchResult,
   ContainerActionResponse,
   ContainerBaselineConfig,
@@ -339,6 +342,23 @@ export const deleteLlmProfile = (name: string) =>
   request<{ detail: string }>('/api/v1/config/llm-profiles', {
     method: 'DELETE',
     query: { name },
+  })
+
+// ---------------------------------------------------------------------------
+// Runner 层（可插拔执行引擎）：能力探测 + 全局运行时配置
+// ---------------------------------------------------------------------------
+/** `GET /api/v1/runners`：6 种 Runner 的实时探测结果 + 当前绑定 */
+export const fetchRunners = () => request<AgentRunnerListResponse>('/api/v1/runners')
+
+/** `GET /api/v1/config/runners`：全局默认 / 分组 / 单角色的 Runner 绑定 */
+export const fetchRunnerConfig = () =>
+  request<AgentRunnerConfigResponse>('/api/v1/config/runners')
+
+/** `PUT /api/v1/config/runners`：保存 Runner 绑定（`null` 槽位 = 清空） */
+export const saveRunnerConfig = (payload: AgentRunnerConfigUpdate) =>
+  request<AgentRunnerConfigResponse>('/api/v1/config/runners', {
+    method: 'PUT',
+    json: payload,
   })
 
 export type TemplatePayload = {
