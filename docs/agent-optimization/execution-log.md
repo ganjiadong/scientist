@@ -199,3 +199,14 @@ SUMMARY total=9 pass=9 fail=0
 
 - `reject` 未在真机跑通（第二次停靠没等到），只有 6 条单测覆盖；建议下次手动点一次「退回重做」。
 - 「第 N/26 个节点」进度未实现（`AgentSessionView` 没有序号字段）。
+
+## 256k 输出上限（真机反馈）
+
+- 26 个角色的 `max_tokens` 统一从 1536–4096 提到 **262144（256k）**（`server/roles/prompts/*.md` front-matter，每文件只改一行）。
+- 但当前模型窗口是 128k（日志 `tokens=1092/128000`），直接把 262144 发给 OpenAI 兼容服务端会被 400。新增 `clampOutputTokens(requested, window, promptTokens)`（`server/context/tokens.ts`），在 `agentLoop` 调用模型前收敛为 `min(配置值, 窗口 - prompt - 256)`，下限 512；6 条单测锁定。
+- 若模型真的支持 256k 窗口：把 `PAPER_FACTORY_DEFAULT_CONTEXT_WINDOW=262144`，收敛后即配置值本身。
+- 质量门：server tsc 0；`npm run test` **470/470**（464 + 6）。
+
+## 下一轮规划
+
+详见 `round-09-interaction-ux-and-hardening.md`：S1 流式 / S2 节点进度 / S3 reject 真机 / S4 standalone 闸门 / S5 稳定性 / S6 可观测与配额，含依赖波次与子代理任务书模板。

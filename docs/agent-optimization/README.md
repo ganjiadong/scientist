@@ -110,6 +110,7 @@ npm.cmd run build         # tsc + vite build（注意：deploy.sh:225 已改用 
 | `round-07-hardening-and-acceptance.md` | 并发/恢复/审计/metrics/验收脚本 |
 | `known-limits.md` | 本轮之后仍然存在的限制 |
 | `execution-log.md` | 实施台账（当前全部 pending） |
+| `round-09-interaction-ux-and-hardening.md` | **下一轮**（流式 / 节点进度 / reject 真机 / standalone 闸门 / 稳定性 / 可观测）的子任务任务书 |
 
 ## 10. 验收总清单（全部可判定）
 
