@@ -46,6 +46,61 @@
 - **`in_container` 执行模式**：外部 CLI 可在项目 1:1 容器内用 `docker exec -i -w /workspace` 跑；宿主工作区映射为 `/workspace`，`localhost` 端点自动改写为 `host.docker.internal`；**没有运行中的关联容器时显式失败**，绝不静默降级到宿主机。
 - **结构化交付同一套验收**：任务包写 `.pf/runs/<run_id>/steps/<step_key>/prompt.md`，结果写同目录 `result.json`，宿主用与内置循环**同一个** schema 校验器验收；没有 `result.json` 时从 stdout 的最后一个 JSON 对象兜底。**只读角色**的 Prompt 会禁止写任何文件（含 `result.json`），改为在回复末尾输出 ```json 代码块。
 - **接口**：`GET /api/v1/runners`（实时探测各 Runner 是否安装 / 版本 / 支持特性）、`GET|PUT /api/v1/config/runners`（全局默认 / 分组 / 角色级绑定与自定义参数）。
+
+---
+
+## 可插拔 CLI Agent 运行时与本地模型接入
+
+运行时的**细粒度机制**见上文「6. 可插拔 Agent 执行引擎」；本章讲**怎么选、怎么接本地模型、怎么验收**。
+
+### 6 种 Runner 的定位与典型组合
+
+| Runner | 定位 | 适合的角色 | 备注 |
+| --- | --- | --- | --- |
+| `builtin`（默认） | 进程内自研工具循环，直连 LLM 端点 | 兜底 / 首次跑通 | 与未引入 Runner 层时**逐字节一致** |
+| `codex` | `codex exec --json`，事件流与工具调用最完整 | 编码、实验、修脚本 | 写角色跑得最稳 |
+| `claude_code` | `claude -p --output-format stream-json` | 调研 / 评审 / 写作（长文与推理） | 非 Anthropic 端点会自动桥接 |
+| `deepseek_harness` | `deepseek` CLI | 调研 / 评审，或本地 DeepSeek 模型 | 读 `DEEPSEEK_*` + `OPENAI_*` + `PF_LLM_*` |
+| `antigravity` | `antigravity` CLI | 调研 / 写作 | 读 `ANTIGRAVITY_*` + `OPENAI_*` + `PF_LLM_*` |
+| `custom_cli` | 任意命令模板（`{{prompt_file}}` / `{{output_file}}` / `{{cwd}}` / `{{model}}` / `{{base_url}}`） | 自研脚本、离线 mock、验收 | 必须提供 `command_template` |
+
+**推荐组合**（在「配置中心 → CLI 运行时」按分组设置即可）：
+
+- **编码与实验组 → `codex` + `项目容器内`**：补丁、训练、消融都在项目 1:1 容器里跑，工作区与共享缓存的隔离最彻底；
+- **调研与构思组 / 评审组 / 写作与终审组 → `claude_code`（或 `deepseek_harness`）+ `宿主机工作区`**：这三组主要是读材料、写结论，宿主机执行少一层路径映射，排障更快；
+- 规模小的任务可以先全组 `builtin` 跑通流程，再逐组替换成 CLI Runner（每一步都会记录 `runner_selected` 事件，页面上的步骤卡片直接显示生效 Runner / 执行位置 / 模型）。
+
+任意粒度都能覆盖：`流水线[角色] > 流水线[分组] > 配置中心[角色] > 配置中心[分组] > 默认 > builtin`。
+单条流水线的覆盖在「Agent 流程 → 运行时覆盖（Runner）」里改，或直接 `PATCH /api/v1/pipelines/:id`（`runner_overrides: null` = 清空覆盖）。
+
+### 接入本地模型（vLLM / Ollama / LM Studio / SGLang）
+
+1. **加一个 LLM 端点**：配置中心 → LLM 端点 → 新建，点预设按钮一键填 `base_url`（vLLM `:8000` / Ollama `:11434` / LM Studio `:1234` / SGLang `:30000`），`provider` 选 `openai`；
+2. **API Key 可以留空**：本地端点通常不校验，Runner 会自动注入占位值（`local-no-key`），不会把空 key 传给 CLI 导致拒绝启动；
+3. **每个步骤单独注入环境**：Codex 用临时 `CODEX_HOME`（内含按端点生成的 `config.toml`，`wire_api = "chat"`），Claude Code 注入 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL`，DeepSeek / Antigravity 注入各自厂商前缀 + `OPENAI_*` + `PF_LLM_*`；**只作用于该子进程**，跑完即删，绝不改宿主机 `~/.codex` / `~/.claude`；
+4. **容器内执行时自动改写地址**：`execution_target = in_container` 时，`base_url` 的 host 若是 `localhost` / `127.0.0.1` / `0.0.0.0` / `[::1]`，会自动替换成 `host.docker.internal`（容器创建时已注入 `--add-host=host.docker.internal:host-gateway`）；局域网/公网地址保持原样。
+
+**`claude_code` 为什么能直连 OpenAI 兼容端点**：Claude Code CLI 只认 Anthropic Messages 接口，而 vLLM / Ollama / LM Studio 暴露的是 OpenAI Chat Completions。平台在**每一步**启动一个仅本步骤可用的本地桥接（随机端口 + 一次性 Bearer Token，`/v1/messages` ↔ `/v1/chat/completions` 双向转换，含 SSE 流与 `tools` / `tool_use` / `tool_result`），把 `ANTHROPIC_BASE_URL` 指向它，步骤结束立刻关闭释放端口。桥接进程在宿主机，因此它的上游永远是宿主机可达的原始 `base_url`；容器内看到的才是 `host.docker.internal:<port>`。
+
+### 验收：`npm run acceptance:runners`
+
+三种模式（脚本：`scripts/acceptance/acceptance-cli-runners.mjs`，默认读 `PF_API` 环境变量）：
+
+```bash
+# 1) 探测（默认，只读）：6 种 Runner 的安装状态 / 版本 / 支持特性 + 当前绑定 + 已启用的 LLM 端点
+npm run acceptance:runners -- --base-url http://127.0.0.1:3000
+
+# 2) 离线 mock 端到端（不需要装 codex/claude，也不调用任何模型）：
+#    临时项目 + 临时 mock CLI（custom_cli 命令模板）+ 快速原型预算 + step_mode，跑完第一步即断言并清理
+npm run acceptance:runners -- --mock            # 加 --keep 保留临时项目与脚本
+
+# 3) 真机单步冒烟（GPU 服务器上验证真实 CLI + 本地模型）：
+npm run acceptance:runners -- --smoke --runner codex --target in_container --profile qwen-local
+npm run acceptance:runners -- --smoke --runner claude_code --target host_workspace
+```
+
+断言内容：步骤成功产出结构化结果（非 simulation）且落库、流水线事件里出现 `runner_selected`（记录 `runner_kind` / `runner_source` / `runner_model`），结束后自动删除临时项目与临时脚本（`--keep` 时保留）。真机模式额外打印耗时、token 用量与结果校验状态。
+
 ---
 
 ## 安全模型

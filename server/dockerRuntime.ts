@@ -7,6 +7,9 @@ import { dnsFilterEnabled } from './policy/dnsFilter'
 
 const execFileAsync = promisify(execFile)
 
+/** docker 可执行文件（`PAPER_FACTORY_DOCKER_BIN` 可覆盖；默认从 PATH 找 `docker`） */
+const DOCKER_BIN = (process.env.PAPER_FACTORY_DOCKER_BIN ?? '').trim() || 'docker'
+
 export interface DockerHealthInfo {
   docker_available: boolean
   docker_version: string | null
@@ -170,7 +173,7 @@ export class DockerRuntime {
     if (this.bridgeGateway !== undefined) return this.bridgeGateway
     try {
       const { stdout } = await execFileAsync(
-        'docker',
+        DOCKER_BIN,
         ['network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}'],
         { timeout: 4000 },
       )
@@ -188,7 +191,7 @@ export class DockerRuntime {
     }
     try {
       const { stdout: verOut } = await execFileAsync(
-        'docker',
+        DOCKER_BIN,
         ['version', '--format', '{{.Server.Version}}'],
         { timeout: 3500 },
       )
@@ -196,7 +199,7 @@ export class DockerRuntime {
       let nvidiaReady = false
       try {
         const { stdout: infoOut } = await execFileAsync(
-          'docker',
+          DOCKER_BIN,
           ['info', '--format', '{{json .Runtimes}}'],
           { timeout: 3500 },
         )
@@ -235,7 +238,7 @@ export class DockerRuntime {
     for (const labelPrefix of ['paperfactory', 'scientisttwo']) {
       try {
         const { stdout } = await execFileAsync(
-          'docker',
+          DOCKER_BIN,
           [
             'ps',
             '-a',
@@ -273,7 +276,7 @@ export class DockerRuntime {
     if (!containerId) return []
     try {
       const { stdout } = await execFileAsync(
-        'docker',
+        DOCKER_BIN,
         ['top', containerId, '-eo', 'pid'],
         { timeout: 2500 },
       )
@@ -302,7 +305,7 @@ export class DockerRuntime {
     if (!containerIdOrName) return false
     try {
       const { stdout } = await execFileAsync(
-        'docker',
+        DOCKER_BIN,
         ['inspect', '-f', '{{.State.Running}}', containerIdOrName],
         { timeout: 3000 },
       )
@@ -315,7 +318,7 @@ export class DockerRuntime {
   async startExistingContainer(containerIdOrName: string): Promise<boolean> {
     if (!containerIdOrName) return false
     try {
-      await execFileAsync('docker', ['start', containerIdOrName], { timeout: 15_000 })
+      await execFileAsync(DOCKER_BIN, ['start', containerIdOrName], { timeout: 15_000 })
       return true
     } catch {
       return false
@@ -338,7 +341,7 @@ export class DockerRuntime {
     fs.mkdirSync(path.join(absShared, 'models', 'torch'), { recursive: true })
 
     // Clean up any stale container using the same 1:1 project container name
-    await execFileAsync('docker', ['rm', '-f', containerName], { timeout: 5000 }).catch(() => undefined)
+    await execFileAsync(DOCKER_BIN, ['rm', '-f', containerName], { timeout: 5000 }).catch(() => undefined)
 
     const securityFlags = buildSecurityFlagsList(opts.security)
     const shareMode = resolveShareMode()
@@ -419,7 +422,7 @@ export class DockerRuntime {
     )
 
     try {
-      const { stdout } = await execFileAsync('docker', args, { timeout: 180_000 })
+      const { stdout } = await execFileAsync(DOCKER_BIN, args, { timeout: 180_000 })
       const containerId = stdout.trim()
       if (!containerId) {
         throw new Error('docker run 未返回容器 ID')
@@ -428,7 +431,7 @@ export class DockerRuntime {
     } catch (err) {
       const typed = err as Error & { stderr?: string }
       const errMsg = (typed.stderr || typed.message || '未知 Docker 启动错误').trim()
-      await execFileAsync('docker', ['rm', '-f', containerName], { timeout: 5000 }).catch(
+      await execFileAsync(DOCKER_BIN, ['rm', '-f', containerName], { timeout: 5000 }).catch(
         () => undefined,
       )
       throw new Error(`启动实验容器失败（image=${opts.image}）：${errMsg}`)
@@ -438,13 +441,13 @@ export class DockerRuntime {
   async stopContainer(containerIdOrName: string | null, removeContainer: boolean): Promise<void> {
     if (!containerIdOrName) return
     try {
-      await execFileAsync('docker', ['stop', '-t', '10', containerIdOrName], { timeout: 15_000 })
+      await execFileAsync(DOCKER_BIN, ['stop', '-t', '10', containerIdOrName], { timeout: 15_000 })
     } catch {
       /* ignore missing or already stopped container */
     }
     if (removeContainer) {
       try {
-        await execFileAsync('docker', ['rm', '-f', containerIdOrName], { timeout: 10_000 })
+        await execFileAsync(DOCKER_BIN, ['rm', '-f', containerIdOrName], { timeout: 10_000 })
       } catch {
         /* ignore */
       }
@@ -484,7 +487,7 @@ export class DockerRuntime {
       'if command -v setsid >/dev/null 2>&1; then exec setsid /bin/sh -c \'echo $$ > "$1"; shift; exec /bin/sh -c "$1"\' _ "$PF_PID_FILE" "$PF_CMD"; else echo $$ > "$PF_PID_FILE"; exec /bin/sh -c "$PF_CMD"; fi',
     )
 
-    const child = spawn('docker', args, {
+    const child = spawn(DOCKER_BIN, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
@@ -495,7 +498,7 @@ export class DockerRuntime {
     const killContainerProcessGroup = async () => {
       try {
         await execFileAsync(
-          'docker',
+          DOCKER_BIN,
           [
             'exec',
             params.containerId,
@@ -542,7 +545,7 @@ export class DockerRuntime {
       if (settled) return
       settled = true
       if (timeoutTimer) clearTimeout(timeoutTimer)
-      void execFileAsync('docker', ['exec', params.containerId, 'rm', '-f', pidFile], {
+      void execFileAsync(DOCKER_BIN, ['exec', params.containerId, 'rm', '-f', pidFile], {
         timeout: 3000,
       }).catch(() => undefined)
       params.onExit({ exitCode: code, signal: signal ?? null, timedOut })

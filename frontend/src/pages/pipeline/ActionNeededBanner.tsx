@@ -87,7 +87,37 @@ export default function ActionNeededBanner({
   onOpenPolicy,
 }: ActionNeededBannerProps) {
   const mode = bannerModeOf(detail)
-  if (!mode) return null
+
+  // 没有流程态告警、但仍有未处理审批：running 时最容易漏看，这里单独给一条醒目的横幅
+  if (!mode) {
+    if (approvalsPending <= 0) return null
+    return (
+      <div className="rounded-md border border-rose-500/50 bg-rose-500/15 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-rose-100">
+              <span>待处理审批：{approvalsPending} 条</span>
+              <span className="chip border-rose-400/40 bg-rose-500/20 font-mono text-[10px] text-rose-100">
+                {detail.status} · S{detail.current_stage}
+                {detail.current_role ? ` · ${detail.current_role}` : ''}
+              </span>
+            </div>
+            <div className="text-[11px] leading-relaxed text-rose-200/90">
+              策略闸门拦下了高风险工具调用，需要人工放行；未处理前该步骤会一直等待。
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn border-rose-400/50 bg-rose-500 font-semibold text-slate-950 hover:bg-rose-400 !py-1"
+            onClick={onOpenPolicy}
+          >
+            <ShieldAlert className="h-3 w-3" /> 前往策略与审批
+          </button>
+        </div>
+      </div>
+    )
+  }
 
   const style = MODE_STYLE[mode]
   const awaitingStep = detail.awaiting_step_id

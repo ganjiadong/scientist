@@ -12,7 +12,8 @@
     "lint": "npm run typecheck",
     "test": "node --import tsx --test --test-concurrency=1 \"server/**/*.test.ts\"",
     "build": "npm run typecheck && vite build --config frontend/vite.config.ts",
-    "preview": "NODE_ENV=production tsx server.ts"
+    "preview": "NODE_ENV=production tsx server.ts",
+    "acceptance:runners": "node scripts/acceptance/acceptance-cli-runners.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

@@ -12,7 +12,6 @@ import type {
   PipelineExecutionMode,
   PipelineLogEntry,
   PipelineProgressView,
-  PipelineStageProgressView,
   PipelineStateSnapshot,
   PipelineStatus,
   PipelineStepArtifact,
@@ -23,7 +22,6 @@ import { type LlmCallConfig } from './llmClient'
 import {
   callLlm,
   getRoleOutputHint,
-  getRoleOutputSchema,
   isAbortError,
   isStructuredOutputError,
 } from './llm'
@@ -34,53 +32,36 @@ import { AgentSessionRuntime } from './agent/session/runtime'
 import type { AgentSessionRecord } from './agent/session/types'
 // Runner 层（可插拔执行引擎）：路由解析 + 统一执行入口（默认 builtin，零破坏）
 import { runStepWithRunner } from './agent/runners/registry'
-import {
-  describeRunnerRoute,
-  resolveRunnerRoute,
-  type RunnerRoute,
-  type RunnerScopeConfig,
-} from './agent/runners/routing'
+import type { RunnerRoute, RunnerScopeConfig } from './agent/runners/routing'
 import type { AgentRunnerConfig } from './agent/runners/types'
-import { redactSecret as redactRunnerSecret } from './agent/runners/localModelEnv'
-
-const RUNNER_SECRET_KEY_PATTERN = /(key|token|secret|password|passwd|credential)/i
-
-/** `runner_overrides` 的视图态：去掉 undefined 槽位，并把敏感 env 脱敏（绝不回明文） */
-function runnerOverridesView(overrides: RunnerScopeConfig | null | undefined): {
-  default?: AgentRunnerConfig
-  groups?: Record<string, AgentRunnerConfig>
-  roles?: Record<string, AgentRunnerConfig>
-} {
-  const mask = (config: AgentRunnerConfig): AgentRunnerConfig => {
-    if (!config.env_overrides) return { ...config }
-    const masked: Record<string, string> = {}
-    for (const [key, value] of Object.entries(config.env_overrides)) {
-      masked[key] = RUNNER_SECRET_KEY_PATTERN.test(key) ? redactRunnerSecret(value) : value
-    }
-    return { ...config, env_overrides: masked }
-  }
-  const out: {
-    default?: AgentRunnerConfig
-    groups?: Record<string, AgentRunnerConfig>
-    roles?: Record<string, AgentRunnerConfig>
-  } = {}
-  if (overrides?.default) out.default = mask(overrides.default)
-  if (overrides?.groups) {
-    const groups: Record<string, AgentRunnerConfig> = {}
-    for (const [key, value] of Object.entries(overrides.groups)) {
-      if (value) groups[key] = mask(value)
-    }
-    if (Object.keys(groups).length > 0) out.groups = groups
-  }
-  if (overrides?.roles) {
-    const roles: Record<string, AgentRunnerConfig> = {}
-    for (const [key, value] of Object.entries(overrides.roles)) {
-      if (value) roles[key] = mask(value)
-    }
-    if (Object.keys(roles).length > 0) out.roles = roles
-  }
-  return out
-}
+// Runner 层集成（视图脱敏 / 路由解析 / 容器引用 / runner_selected 负载）已抽到 pipeline/：
+// 本文件只保留「取 hooks → 调这里 → 写日志与事件」的胶水。
+import {
+  containerRefFromSessionDetail,
+  disabledRunnerRoute,
+  formatRunnerSelectedEvent,
+  resolveEngineRunnerRoute,
+  runnerOverridesView,
+  runnerSelectedLogLine,
+  type RunnerContainerRef,
+} from './pipeline/runnerIntegration'
+// 纯投影 / 格式化辅助（进度、阶段、steer 队列、台账、schema 声明字段）已抽到 pipeline/views：
+import {
+  CODING_ROLES,
+  abortErrorOf,
+  attachPendingInputView,
+  buildProgressView,
+  buildRoleManifest,
+  clearPendingInputs,
+  currentPendingInput,
+  headShaOf,
+  ledgerOf,
+  newId,
+  nowIso,
+  sessionQueueOf,
+} from './pipeline/views'
+// 兼容既有导出（store.ts / 单测从 './pipelineEngine' 引 buildRoleManifest）
+export { buildRoleManifest }
 import { PaperFactoryDb } from './db'
 import { allowAllPolicy } from './agent/policy'
 import {
@@ -536,91 +517,6 @@ export type SerializedPipelineRecord = Omit<
   | 'attempts'
 > & { generation?: number }
 
-function nowIso(): string {
-  return new Date().toISOString()
-}
-
-function newId(prefix: string): string {
-  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`
-}
-
-// ---------------------------------------------------------------------------
-// R3（§8）：steer 队列按 session 分组 + `run.pendingInput` 兼容 getter
-// ---------------------------------------------------------------------------
-
-/** 取（必要时建）某个 session 的内存 steer 队列 */
-function sessionQueueOf(run: PipelineRecord, sessionId: string): TurnInput[] {
-  const existing = run.pendingInputBySession.get(sessionId)
-  if (existing) return existing
-  const created: TurnInput[] = []
-  run.pendingInputBySession.set(sessionId, created)
-  return created
-}
-
-/**
- * `run.pendingInput` 的取值规则（旧代码的兼容视图）：
- * 有 active session → 该 session 的队列；否则 → run 级兜底队列。
- * 返回的都是**数组本体**（`push` / `splice` 语义与旧代码一致）。
- */
-function currentPendingInput(run: PipelineRecord): TurnInput[] {
-  const active = run.activeSessionId
-  if (active) return sessionQueueOf(run, active)
-  if (!Array.isArray(run.fallbackPendingInput)) run.fallbackPendingInput = []
-  return run.fallbackPendingInput
-}
-
-/** 给 `run` 挂上 `pendingInput` getter（不可枚举：`{...run}` 不会把它带进序列化） */
-function attachPendingInputView(run: PipelineRecord): void {
-  Object.defineProperty(run, 'pendingInput', {
-    configurable: true,
-    enumerable: false,
-    get(): TurnInput[] {
-      return currentPendingInput(run)
-    },
-  })
-}
-
-/** 清空全部 steer 队列（restart / 换 goal 时用；等价于旧的 `run.pendingInput = []`） */
-function clearPendingInputs(run: PipelineRecord): void {
-  run.pendingInputBySession.clear()
-  run.fallbackPendingInput = []
-  run.activeSessionId = null
-}
-
-/** R3：`state.metric_ledger`（只增字段）→ `MetricRecord[]`（缺省字段补全，旧记录兼容） */
-function ledgerOf(run: PipelineRecord): MetricRecord[] {
-  const views = run.state.metric_ledger ?? []
-  return views.map((view) => ({
-    metric_id: view.metric_id,
-    pipeline_id: view.pipeline_id ?? run.id,
-    idea_id: view.idea_id ?? null,
-    attempt_id: view.attempt_id,
-    name: view.name,
-    value: view.value,
-    higher_is_better: view.higher_is_better,
-    split: view.split,
-    seed: view.seed,
-    config_hash: view.config_hash,
-    code_git_sha: view.code_git_sha,
-    protocol_hash: view.protocol_hash,
-    source: view.source,
-    source_ref: view.source_ref,
-    created_at: view.created_at,
-  }))
-}
-
-/** R3：工作区 HEAD（DiskFileWorkspace 结构满足；不可用时返回 null，不编造） */
-function headShaOf(workspace: AgentWorkspaceLike | null | undefined): string | null {
-  if (!workspace) return null
-  const probe = workspace as unknown as { getHeadSha?: () => string | null }
-  if (typeof probe.getHeadSha !== 'function') return null
-  try {
-    return probe.getHeadSha() ?? null
-  } catch {
-    return null
-  }
-}
-
 const INITIAL_QUEUE: string[] = [
   // Stage 1
   'limitation_extractor',
@@ -678,84 +574,6 @@ const ROLE_OUTPUT_TYPE: Record<string, string> = {
   meta_reviewer: 'MetaReviewDecision',
   ref_verifier: 'RefIntegrityReport',
   method_code_auditor: 'IntegrityAuditReport',
-}
-
-const CODING_ROLES = new Set([
-  'baseline_coder',
-  'subset_coder',
-  'subset_engineer',
-  'fullset_coder',
-  'fullset_engineer',
-  'ablation_coder',
-])
-
-/** 角色结构化输出提示（单一真相：server/llm/schemas/roleOutputs.ts） */
-function roleJsonSchemaHint(roleId: string): string {
-  return getRoleOutputHint(roleId)
-}
-
-/**
- * R2 B 波：`AgentRoleBindingView` → `RoleManifest`（B 波的 `buildRoleManifest`）。
- * 只读绑定字段，schema 仍以 `server/llm/schemas/roleOutputs.ts` 为单一真相。
- */
-export function buildRoleManifest(roleId: string, binding: AgentRoleBindingView): RoleManifest {
-  return {
-    role_id: roleId,
-    display_name: binding.display_name,
-    group: binding.group,
-    system_prompt: binding.system_prompt,
-    output_schema: withClaimFields(roleId, getRoleOutputSchema(roleId)),
-    output_schema_hint: roleJsonSchemaHint(roleId),
-    temperature: binding.temperature,
-    max_tokens: binding.max_tokens,
-  }
-}
-
-/**
- * R3（§3.4）：编码类角色的 submit_result 增加**声明**字段（只增不改）。
- * - `primary_metric_name`：声明的主指标名
- * - `metric_source_task_id`：它认为这个数字来自哪次 exec_command
- * - `verdict_evidence`：可选，引用了哪些台账条目（met_...）
- * 字段是「可选」的：旧 payload 仍能通过 schema，但声明校验会把「缺来源」的声明的数字判为不可入账。
- */
-function withClaimFields(roleId: string, schema: Record<string, unknown>): Record<string, unknown> {
-  if (!CODING_ROLES.has(roleId)) return schema
-  const properties =
-    schema.properties && typeof schema.properties === 'object'
-      ? (schema.properties as Record<string, unknown>)
-      : {}
-  const extra: Record<string, unknown> = {
-    primary_metric_name: {
-      type: 'string',
-      description: '声明的主指标名（必须与 [PF_METRIC] / metrics.json 里的 name 一致）',
-    },
-    metric_source_task_id: {
-      type: 'string',
-      description: '该数字来自哪次 exec_command 的 task_id（宿主用它核对台账实测值）',
-    },
-    verdict_evidence: {
-      type: 'array',
-      items: { type: 'string' },
-      description: '可选：引用了哪些台账条目（met_...）',
-    },
-    code_git_sha: {
-      type: 'string',
-      description: '可选：产生该指标的 git commit（宿主会与当前 HEAD 核对；不一致会要求重跑）',
-    },
-  }
-  return { ...schema, properties: { ...properties, ...extra } }
-}
-
-/** 把本地取消信号转成与 LLM 层一致的 aborted 错误（不走 pauseOnFailure） */
-function abortErrorOf(signal: AbortSignal): Error {
-  const reason = signal.reason
-  const message =
-    reason instanceof Error && reason.message ? `已取消：${reason.message}` : '流水线已取消'
-  return Object.assign(new Error(message), {
-    name: 'AbortError',
-    kind: 'aborted',
-    retryable: false,
-  })
 }
 export class PipelineEngine {
   private runs = new Map<string, PipelineRecord>()
@@ -901,21 +719,15 @@ export class PipelineEngine {
    */
   private runnerRouteFor(run: PipelineRecord, roleId: string, group: string): RunnerRoute {
     try {
-      if (this.hooks.resolveRunnerRoute) {
-        return this.hooks.resolveRunnerRoute({
-          roleId,
-          group,
-          pipeline: run.runner_overrides ?? null,
-        })
-      }
-      return resolveRunnerRoute({ roleId, group, pipeline: run.runner_overrides ?? null })
-    } catch (err) {
-      this.warnSession('Runner 路由解析失败，回落 builtin', err)
-      return resolveRunnerRoute({
+      return resolveEngineRunnerRoute({
         roleId,
         group,
-        env: { PAPER_FACTORY_AGENT_RUNNERS: '0' },
+        pipeline: run.runner_overrides ?? null,
+        resolver: this.hooks.resolveRunnerRoute,
       })
+    } catch (err) {
+      this.warnSession('Runner 路由解析失败，回落 builtin', err)
+      return disabledRunnerRoute({ roleId, group })
     }
   }
 
@@ -932,18 +744,12 @@ export class PipelineEngine {
   ): ((input: AgentStepInput) => Promise<AgentStepResult>) | null {
     const config: AgentRunnerConfig = route.config
     if (config.kind === 'builtin') return null
-    const modelText = (model ?? '').trim() || null
-    this.pushLog(run, stage, roleId, 'info', `[Runner] ${describeRunnerRoute(route, modelText)}`)
-    this.pushEvent(run, 'runner_selected', {
-      stage,
-      role_id: roleId,
-      runner_kind: config.kind,
-      runner_source: route.source,
-      runner_model: modelText,
-      runner_binary: config.binary ?? null,
-      runner_template: config.command_template ? config.command_template.slice(0, 200) : null,
-      ...(route.warning ? { runner_warning: route.warning } : {}),
-    })
+    this.pushLog(run, stage, roleId, 'info', runnerSelectedLogLine(route, model))
+    this.pushEvent(
+      run,
+      'runner_selected',
+      formatRunnerSelectedEvent({ stage, roleId, route, model }),
+    )
     return (input: AgentStepInput) => runStepWithRunner(input, config)
   }
 
@@ -951,21 +757,11 @@ export class PipelineEngine {
    * Runner 层（`in_container`）：取该 run 关联的项目容器引用。
    * 拿不到就返回 null —— 由 Runner 显式报错（不静默降级到宿主机执行）。
    */
-  private runnerContainerRefFor(
-    run: PipelineRecord,
-  ): { ref: string; container_name: string | null; container_id: string | null } | null {
+  private runnerContainerRefFor(run: PipelineRecord): RunnerContainerRef | null {
     if (!run.linked_session_id) return null
     try {
       const detail = this.hooks.getSessionDetail?.(run.linked_session_id) ?? null
-      const containerId = String(detail?.container_id ?? '').trim()
-      const containerName = String(detail?.effective_config?.container_name ?? '').trim()
-      const ref = containerName || containerId
-      if (!ref) return null
-      return {
-        ref,
-        container_name: containerName || null,
-        container_id: containerId || null,
-      }
+      return containerRefFromSessionDetail(detail)
     } catch (err) {
       this.warnSession('读取关联容器失败（in_container 执行将显式失败）', err)
       return null
@@ -1593,60 +1389,8 @@ export class PipelineEngine {
       (role) => this.hooks.resolveRoleExecution(role.role_id, run.overrides, run.prompt_overrides).binding,
     )
 
-    const stages: PipelineStageProgressView[] = ALL_STAGES.map((stage) => {
-      const status = run.state.stage_status[String(stage)] ?? 'pending'
-      const active =
-        (run.status === 'running' || run.status === 'paused' || run.status === 'awaiting_review') &&
-        run.current_stage === stage
-      let detail = '等待进入'
-      if (stage === 1) {
-        detail = `局限 ${run.state.limitations?.limitations?.length ?? 0} · 种子 ${run.state.seed_ideas.length}`
-      } else if (stage === 2) {
-        detail = `Good ${run.state.good_ideas.length} · 淘汰 ${run.state.eliminated_ideas.length}`
-      } else if (stage === 3) {
-        detail = run.state.h_best ? `h_best: ${run.state.h_best.idea_id ?? run.state.h_best.title}` : '待选择最优想法'
-      } else if (stage === 4) {
-        detail = run.state.comparison
-          ? `Δ=${run.state.comparison.delta?.toFixed(3) ?? '0'}`
-          : '待消融比较'
-      } else if (stage === 5) {
-        const bestScore = run.state.peer_reviews.reduce(
-          (acc, item) => Math.max(acc, item.score ?? 0),
-          0,
-        )
-        detail = bestScore > 0 ? `最高审稿分 ${bestScore.toFixed(1)}` : '待初稿与评审'
-      } else if (stage === 6) {
-        detail = run.state.integrity?.passed ? '完整性审计通过' : '待终审'
-      }
-      return {
-        stage,
-        label: STAGE_LABELS[stage],
-        status,
-        active,
-        entered: run.stageEntered[stage] ?? 0,
-        active_role: active ? run.current_role : null,
-        detail,
-      }
-    })
-
-    const scores = run.state.peer_reviews
-      .map((r) => r.score)
-      .filter((v): v is number => typeof v === 'number')
-    const progress: PipelineProgressView = {
-      stages,
-      current_stage: run.current_stage,
-      limitations: run.state.limitations?.limitations?.length ?? 0,
-      seed_ideas: run.state.seed_ideas.length,
-      good_ideas: run.state.good_ideas.length,
-      eliminated_ideas: run.state.eliminated_ideas.length,
-      best_review_score: scores.length > 0 ? Math.max(...scores) : null,
-      agent_calls: run.state.total_agent_calls,
-      total_agent_budget: run.budget.max_total_agent_calls,
-      loop_counters: { ...run.state.loops },
-      h_best_id: run.state.h_best?.idea_id ?? null,
-      h_best_title: run.state.h_best?.title ?? null,
-      finished_reason: run.state.finished_reason,
-    }
+    // 六阶段投影 + 进度汇总（纯函数，见 pipeline/views.ts）
+    const progress: PipelineProgressView = buildProgressView(run)
 
     const linkedSession =
       run.linked_session_id && this.hooks.getSessionDetail
