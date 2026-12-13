@@ -1,0 +1,200 @@
+/**
+ * Agent 流程页顶部的「项目 1:1 容器常驻状态条」。
+ *
+ * 目的：在流水线页面就能启停/重建容器、看到 GPU 与工作区路径，不必频繁跳回独立实验工作台。
+ * 当有角色配置为 `in_container` 执行、但容器未运行时给出高亮警告（严格失败语义的前置提醒）。
+ */
+import { useCallback, useEffect, useState } from 'react'
+import { AlertTriangle, Box, Loader2, Play, RotateCcw, Square, ArrowUpRight } from 'lucide-react'
+
+import { getProject, rebuildProjectContainer, startProjectContainer, stopProjectContainer } from '../../api'
+import { errorText } from '../../api/client'
+import type { ProjectDetailResponse } from '../../api/types'
+import type { ToastApi } from '../../components/Toast'
+import { cx } from '../../lib/format'
+
+export interface ContainerStatusBarProps {
+  projectId: string | null
+  toast: ToastApi
+  /** 流水线关联会话 id（容器尚未创建时用于「打开独立工作台」兜底） */
+  linkedSessionId?: string | null
+  onOpenSession: (sessionId: string) => void
+  /** 是否有角色配置为 `in_container` 执行（true 且容器未运行 → 黄色警告） */
+  containerRequired?: boolean
+  /** 父组件触发的刷新令牌（例如流水线切换 / 容器动作之后） */
+  refreshToken?: string | number | null
+}
+
+type ContainerTone = 'running' | 'stopped' | 'missing'
+
+const TONE_STYLE: Record<ContainerTone, string> = {
+  running: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+  stopped: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+  missing: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+}
+
+const TONE_LABEL: Record<ContainerTone, string> = {
+  running: '运行中',
+  stopped: '已停止',
+  missing: '未创建',
+}
+
+/** 后端 `container_status` 归一成三种用户可理解的语义 */
+export function normalizeContainerTone(status: string | null | undefined): ContainerTone {
+  const value = String(status ?? '').toLowerCase()
+  if (value === 'running' || value === 'up' || value === 'started') return 'running'
+  if (!value || value === 'missing' || value === 'none' || value === 'not_found') return 'missing'
+  return 'stopped'
+}
+
+export default function ContainerStatusBar({
+  projectId,
+  toast,
+  linkedSessionId,
+  onOpenSession,
+  containerRequired = false,
+  refreshToken,
+}: ContainerStatusBarProps) {
+  const [project, setProject] = useState<ProjectDetailResponse | null>(null)
+  const [busy, setBusy] = useState<'start' | 'stop' | 'rebuild' | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const load = useCallback(async () => {
+    if (!projectId) {
+      setProject(null)
+      return
+    }
+    try {
+      setProject(await getProject(projectId))
+      setLoadError(null)
+    } catch (error) {
+      setProject(null)
+      setLoadError(errorText(error))
+    }
+  }, [projectId])
+
+  useEffect(() => {
+    void load()
+  }, [load, refreshToken])
+
+  const runAction = async (action: 'start' | 'stop' | 'rebuild') => {
+    if (!projectId) return
+    setBusy(action)
+    try {
+      const result =
+        action === 'start'
+          ? await startProjectContainer(projectId)
+          : action === 'stop'
+            ? await stopProjectContainer(projectId)
+            : await rebuildProjectContainer(projectId)
+      if (result.error) toast.push(`${result.detail}：${result.error}`, 'error')
+      else toast.push(result.detail, 'success')
+      await load()
+    } catch (error) {
+      toast.push(errorText(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  if (!projectId) return null
+
+  const tone = normalizeContainerTone(project?.container_status)
+  const sessionId = project?.container_session_id ?? linkedSessionId ?? null
+  const gpuIds = project?.container_spec?.gpu_ids ?? []
+  const workspacePath = project?.task_dir_path ?? project?.root_path ?? ''
+  const warnContainerRequired = containerRequired && tone !== 'running'
+
+  return (
+    <div
+      className={cx(
+        'card flex flex-wrap items-center gap-2 px-2.5 py-1.5',
+        warnContainerRequired && 'border-amber-500/45 bg-amber-500/10',
+      )}
+    >
+      <Box className={cx('h-3.5 w-3.5 shrink-0', tone === 'running' ? 'text-emerald-400' : 'text-ink-500')} />
+      <span className="text-[11px] font-semibold text-ink-900">项目容器</span>
+      <span className="truncate font-mono text-[10px] text-ink-500" title={project?.container_name ?? ''}>
+        {project?.container_name || '（尚未创建）'}
+      </span>
+      <span className={cx('chip !py-0 text-[10px]', TONE_STYLE[tone])}>{TONE_LABEL[tone]}</span>
+      <span
+        className={cx(
+          'chip !py-0 font-mono text-[10px]',
+          gpuIds.length > 0
+            ? 'border-sky-500/35 bg-sky-500/15 text-sky-300'
+            : 'border-line bg-surface text-ink-500',
+        )}
+        title="容器分配的 GPU"
+      >
+        {gpuIds.length > 0 ? `GPU ${gpuIds.join(',')}` : 'CPU'}
+      </span>
+      {workspacePath && (
+        <span
+          className="hidden max-w-[22rem] truncate font-mono text-[10px] text-ink-500 lg:inline"
+          title={`/workspace ← ${workspacePath}`}
+        >
+          /workspace ← {workspacePath}
+        </span>
+      )}
+      {warnContainerRequired && (
+        <span className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+          <AlertTriangle className="h-2.5 w-2.5" />
+          当前有角色配置为容器内执行，请先启动容器
+        </span>
+      )}
+      {loadError && (
+        <span className="truncate text-[10px] text-rose-300" title={loadError}>
+          容器状态读取失败
+        </span>
+      )}
+
+      <div className="ml-auto flex items-center gap-1.5">
+        <button
+          type="button"
+          className="btn !py-0.5 text-[10px]"
+          disabled={busy !== null || tone === 'running'}
+          onClick={() => void runAction('start')}
+          title="启动本项目 1:1 容器（已停止/未创建时可用）"
+        >
+          {busy === 'start' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+          启动
+        </button>
+        <button
+          type="button"
+          className="btn !py-0.5 text-[10px]"
+          disabled={busy !== null || tone !== 'running'}
+          onClick={() => void runAction('stop')}
+          title="停止容器（工作区保留）"
+        >
+          {busy === 'stop' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
+          停止
+        </button>
+        <button
+          type="button"
+          className="btn !py-0.5 text-[10px]"
+          disabled={busy !== null}
+          onClick={() => void runAction('rebuild')}
+          title="按项目容器配置重建（模板 / GPU / 环境变更后使用）"
+        >
+          {busy === 'rebuild' ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <RotateCcw className="h-3 w-3" />
+          )}
+          重建
+        </button>
+        <button
+          type="button"
+          className="chip border-sky-500/35 bg-sky-500/15 font-mono text-[10px] text-sky-300 hover:bg-sky-500/25"
+          disabled={!sessionId}
+          onClick={() => sessionId && onOpenSession(sessionId)}
+          title="打开独立实验工作台（终端 / 文件 / 任务日志）"
+        >
+          <ArrowUpRight className="h-3 w-3" />
+          打开独立工作台
+        </button>
+      </div>
+    </div>
+  )
+}

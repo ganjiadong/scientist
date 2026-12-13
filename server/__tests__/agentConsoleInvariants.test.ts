@@ -32,6 +32,11 @@ const componentFiles = [
 const apiPath = new URL('../../frontend/src/api/agentSessions.ts', import.meta.url)
 const typesPath = new URL('../../frontend/src/api/types.ts', import.meta.url)
 const pipelinePagePath = new URL('../../frontend/src/pages/PipelinePage.tsx', import.meta.url)
+/** 旧对话页签在第四步抽成独立组件，约束不变、只是换了文件 */
+const pipelineChatTabPath = new URL(
+  '../../frontend/src/pages/pipeline/AgentChatTab.tsx',
+  import.meta.url,
+)
 const workbenchPagePath = new URL(
   '../../frontend/src/pages/ExperimentWorkbenchPage.tsx',
   import.meta.url,
@@ -242,10 +247,19 @@ test('PipelinePage：挂载节点审批台（默认展开）并给旧对话页�
 })
 
 test('PipelinePage：旧对话页签的放行改为跳转控制台审批', () => {
-  const src = read(pipelinePagePath)
-  assert.equal(src.includes('去控制台审批该 Agent'), true, '旧页签按钮文案应为「去控制台审批该 Agent」')
-  assert.equal(src.includes('onAdvance'), false, '旧页签不应再直接 onAdvance（放行统一走控制台审批）')
-  assert.equal(src.includes('onOpenConsole'), true, '旧页签应通过 onOpenConsole 打开右侧控制台')
+  // 旧对话页签已抽到 pages/pipeline/AgentChatTab.tsx（第四步瘦身），约束逐一保留
+  const tabSrc = read(pipelineChatTabPath)
+  assert.equal(tabSrc.includes('去控制台审批该 Agent'), true, '旧页签按钮文案应为「去控制台审批该 Agent」')
+  assert.equal(
+    tabSrc.includes('onAdvance'),
+    false,
+    '旧页签不应再直接 onAdvance（放行统一走控制台审批）',
+  )
+  assert.equal(tabSrc.includes('onOpenConsole'), true, '旧页签应通过 onOpenConsole 打开右侧控制台')
+  // 页面仍挂载抽出的页签组件（不是遗留内联实现）
+  const pageSrc = read(pipelinePagePath)
+  assert.match(pageSrc, /import AgentChatTab from '\.\/pipeline\/AgentChatTab'/, '页面应引用抽出的页签组件')
+  assert.match(pageSrc, /<AgentChatTab\s/, '页面应挂载 AgentChatTab')
 })
 
 test('ExperimentWorkbenchPage：右栏三页签含交互终端与 Agent 控制台', () => {

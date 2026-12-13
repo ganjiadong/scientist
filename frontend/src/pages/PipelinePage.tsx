@@ -18,15 +18,12 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Send,
   ShieldCheck,
   SkipForward,
   Sliders,
-  Sparkles,
   Square,
   Terminal as TerminalIcon,
   Trash2,
-  User,
   Workflow,
   XCircle,
 } from 'lucide-react'
@@ -39,8 +36,9 @@ import {
   execCommand,
   fetchAgentRoles,
   fetchPipelineLogs,
+  fetchRunApprovals,
+  fetchRunnerConfig,
   getPipeline,
-  getProject,
   listPipelines,
   listSessionTasks,
   patchPipelineAgentModels,
@@ -61,6 +59,8 @@ import type {
   AgentRoleBindingView,
   AgentRoleListResponse,
   AgentRoleParamConfig,
+  AgentRunnerConfigStateView,
+  AgentRunnerOverridesView,
   ContainerTemplateView,
   ExecTaskView,
   LLMProfileView,
@@ -70,19 +70,22 @@ import type {
   PipelineExecutionMode,
   PipelineLogEntry,
   PipelineProgressView,
-  PipelineStepArtifact,
   PipelineView,
-  ProjectDetailResponse,
 } from '../api/types'
 import FileExplorer from '../components/FileExplorer'
 import AgentConsolePanel from '../components/AgentConsole/AgentConsolePanel'
-import { Modal } from '../components/Modal'
 import TerminalLogViewer from '../components/TerminalLogViewer'
 import type { ToastApi } from '../components/Toast'
 import PolicyTab from '../components/PolicyTab'
-import ContextCostCard from './pipeline/ContextCostCard'
-import StepEvidencePanel from './pipeline/EvidencePanel'
 import WorkflowBoard from './pipeline/WorkflowBoard'
+import ActionNeededBanner from './pipeline/ActionNeededBanner'
+import ContainerStatusBar from './pipeline/ContainerStatusBar'
+import PipelineCreateModal from './pipeline/PipelineCreateModal'
+import PipelineRunnerModal from './pipeline/PipelineRunnerModal'
+import { mergeRunnerState } from './pipeline/runnerLabel'
+import { DeletePipelineModal, EditPipelineModal, RestartPipelineModal } from './pipeline/PipelineModals'
+import AgentChatTab from './pipeline/AgentChatTab'
+import { DEFAULT_BUDGET } from './pipeline/budgetPresets'
 import { cx, formatTime } from '../lib/format'
 
 export interface PipelinePageProps {
@@ -97,45 +100,6 @@ export interface PipelinePageProps {
 type CenterTab = 'chat' | 'logs' | 'files' | 'terminal' | 'coe' | 'policy'
 
 const POLL_MS = 1200
-
-const DEFAULT_BUDGET: PipelineBudgetConfig = {
-  max_limitation_rounds: 3,
-  n_seed: 3,
-  n_eng: 2,
-  n_0: 2,
-  max_evolve_rounds: 2,
-  n_k: 2,
-  n_e: 2,
-  target_good_ideas: 2,
-  h_best: 1,
-  n_abl: 2,
-  review_accept_threshold: 8,
-  n_peer: 2,
-  n_meta: 1,
-  max_total_agent_calls: 400,
-  // R5（§3.8）：成本 / token / 墙钟闸门（0 = 不限）
-  max_cost_usd: 0,
-  max_tokens_per_step: 0,
-  max_tokens_total: 0,
-  max_wall_clock_sec: 0,
-}
-
-const BUDGET_FIELDS: Array<{ key: keyof PipelineBudgetConfig; label: string; step?: number }> = [
-  { key: 'n_seed', label: '种子想法 n_seed' },
-  { key: 'n_0', label: '首轮评估 n_0' },
-  { key: 'target_good_ideas', label: 'Good 目标数' },
-  { key: 'h_best', label: 'h_best' },
-  { key: 'max_evolve_rounds', label: '最大进化轮' },
-  { key: 'n_k', label: '进化想法 n_k' },
-  { key: 'n_e', label: '未测种子 n_e' },
-  { key: 'n_eng', label: '工程精修轮 n_eng' },
-  { key: 'max_limitation_rounds', label: '局限轮上限' },
-  { key: 'n_abl', label: '消融轮 n_abl' },
-  { key: 'review_accept_threshold', label: '审稿阈值', step: 0.5 },
-  { key: 'n_peer', label: 'Rebuttal 轮 n_peer' },
-  { key: 'n_meta', label: '元评审轮 n_meta' },
-  { key: 'max_total_agent_calls', label: '总调用硬上限' },
-]
 
 const GROUP_LABELS: Record<AgentGroupKey, string> = {
   ideation: '调研与构思组',
@@ -195,44 +159,8 @@ const LOG_LEVEL_STYLE: Record<PipelineLogEntry['level'], string> = {
   error: 'text-rose-300',
 }
 
-const QUICK_PROMPTS = [
-  '解释关键假设与理论依据',
-  '检查当前实验边界条件与潜在偏差',
-  '补充消融验证依据与量化结论',
-]
-
 function statusChip(status: string): string {
   return STATUS_STYLE[status] ?? STATUS_STYLE.pending
-}
-
-function verdictTone(verdict: string): string {
-  if (
-    verdict === 'Good' ||
-    verdict === 'Accept' ||
-    verdict === 'Passed' ||
-    verdict === 'Verified' ||
-    verdict === 'StrictlyBetter'
-  ) {
-    return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-  }
-  if (verdict === 'Engineer' || verdict === 'Refine' || verdict === 'Rebuttal' || verdict === 'NotBetter') {
-    return 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-  }
-  if (verdict === 'Bad' || verdict === 'Rejected' || verdict === 'Failed' || verdict === 'Reject') {
-    return 'border-rose-500/40 bg-rose-500/15 text-rose-300'
-  }
-  return 'border-line bg-surface text-ink-700'
-}
-
-/** R2 B 波：工具调用参数预览（单行截断，避免撑爆步骤详情） */
-function previewToolArgs(args: Record<string, unknown> | undefined, maxChars = 300): string {
-  if (!args) return '{}'
-  try {
-    const text = JSON.stringify(args)
-    return text.length > maxChars ? `${text.slice(0, maxChars)}...` : text
-  } catch {
-    return '{...}'
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -486,413 +414,6 @@ function AgentConsoleAside({
           onPendingCountChange={setPending}
         />
       </div>
-    </div>
-  )
-}
-
-function AgentChatTab({
-  detail,
-  selectedStepId,
-  onSelectStep,
-  onSendChat,
-  onOpenConsole,
-  chatBusy,
-}: {
-  detail: PipelineDetailResponse
-  selectedStepId: string | null
-  onSelectStep: (stepId: string) => void
-  onSendChat: (stepId: string, message: string, reviseOutput: boolean) => Promise<void>
-  /**
-   * 放行改由「Agent 控制台（节点审批台）」的 `通过并继续` 负责（会话级 `POST /:id/approve`），
-   * 旧页签这里只做入口跳转，避免两个入口的语义打架。
-   */
-  onOpenConsole: () => void
-  chatBusy: boolean
-}) {
-  const [draftMsg, setDraftMsg] = useState('')
-  const [reviseOutput, setReviseOutput] = useState(true)
-  const scrollRef = useRef<HTMLDivElement | null>(null)
-
-  const activeStep: PipelineStepArtifact | null = useMemo(() => {
-    if (detail.steps.length === 0) return null
-    if (selectedStepId) {
-      const found = detail.steps.find((s) => s.step_id === selectedStepId)
-      if (found) return found
-    }
-    if (detail.awaiting_step_id) {
-      const awaiting = detail.steps.find((s) => s.step_id === detail.awaiting_step_id)
-      if (awaiting) return awaiting
-    }
-    return detail.steps[detail.steps.length - 1]
-  }, [detail.steps, detail.awaiting_step_id, selectedStepId])
-
-  useEffect(() => {
-    const el = scrollRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [activeStep?.step_id, activeStep?.conversation.length])
-
-  const submitChat = async () => {
-    if (!activeStep || !draftMsg.trim() || chatBusy) return
-    const msg = draftMsg.trim()
-    setDraftMsg('')
-    await onSendChat(activeStep.step_id, msg, reviseOutput)
-  }
-
-  if (detail.steps.length === 0) {
-    return (
-      <div className="card flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-        <Bot className="h-7 w-7 text-sky-400/70" />
-        <div className="text-xs font-medium text-ink-900">流水线尚未产出台账步骤</div>
-        <div className="max-w-md text-[11px] text-ink-500">
-          点击顶部「启动」推进 26 个子 Agent 流程。
-          {detail.execution_mode === 'manual'
-            ? '当前为手动审阅模式：每个 Agent 完成自身子任务后会自动停靠在此，等待您追问、精修并手动放行下一 Agent。'
-            : '当前为全自动模式：Agent 之间将自动衔接推进直至 Stage 6 CoE 终审。'}
-        </div>
-      </div>
-    )
-  }
-
-  const isAwaitingThis =
-    detail.status === 'awaiting_review' && activeStep?.step_id === detail.awaiting_step_id
-  const summaryText =
-    typeof activeStep?.output_summary?.text === 'string'
-      ? activeStep.output_summary.text
-      : JSON.stringify(activeStep?.output_summary ?? {})
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2">
-      {/* R6：新控制台上线，本页签保留一个版本周期（round-06 §风险与回滚） */}
-      <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-snug text-amber-200">
-        旧对话页签：只对「已产出的 step」追问，不是实时会话。请改用右侧「Agent 控制台」
-        （流式对话 / 工具调用 / 生命周期按钮 / 容器内交互终端，支持运行中插话）。
-      </div>
-      {/* 步骤选择器 */}
-      <div className="card flex items-center gap-1.5 overflow-x-auto px-2 py-1.5">
-        <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-ink-500">
-          执行步骤 ({detail.steps.length})
-        </span>
-        {detail.steps.map((step) => {
-          const isSelected = activeStep?.step_id === step.step_id
-          const isAwaiting = detail.status === 'awaiting_review' && detail.awaiting_step_id === step.step_id
-          return (
-            <button
-              key={step.step_id}
-              type="button"
-              onClick={() => onSelectStep(step.step_id)}
-              className={cx(
-                'inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] transition',
-                isSelected
-                  ? 'border-sky-400/50 bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/30'
-                  : isAwaiting
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                    : 'border-line bg-surface text-ink-700 hover:border-slate-600 hover:text-ink-900',
-              )}
-            >
-              <span className="font-mono text-[10px] opacity-75">
-                #{step.step_index + 1}·S{step.stage}
-              </span>
-              <span className="font-medium">{step.role_display_name}</span>
-              {isAwaiting && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />}
-            </button>
-          )
-        })}
-      </div>
-
-      {/* 选中步骤成果与对话区 */}
-      {activeStep && (
-        <div className="card flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* 步骤头与结构化产出 */}
-          <div className="border-b border-line bg-surface/60 px-3 py-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="chip border-line bg-panel font-mono text-[10px] text-ink-700">
-                S{activeStep.stage} · #{activeStep.step_index + 1}
-              </span>
-              <span className="text-xs font-semibold text-ink-900">
-                {activeStep.role_display_name}
-              </span>
-              <span className="font-mono text-[10px] text-ink-500">{activeStep.role_id}</span>
-              <span
-                className="chip border-emerald-500/40 bg-emerald-500/15 text-[10px] text-emerald-300"
-              >
-                真实端点
-              </span>
-              <span className="chip border-indigo-500/35 bg-indigo-500/15 font-mono text-[10px] text-indigo-300">
-                {activeStep.llm_profile_name || 'default'} / {activeStep.model}
-              </span>
-              {activeStep.verdict && (
-                <span className={cx('chip text-[10px]', verdictTone(activeStep.verdict))}>
-                  {activeStep.verdict}
-                </span>
-              )}
-              <span className="ml-auto font-mono text-[10px] text-ink-500 tabular-nums">
-                {activeStep.duration_ms.toFixed(0)} ms · {formatTime(activeStep.updated_at)}
-              </span>
-            </div>
-
-            <div className="mt-1.5 rounded border border-line bg-console-bg/70 px-2.5 py-1.5 text-[11px] text-ink-700">
-              <span className="font-medium text-sky-300">产出摘要：</span>
-              {summaryText}
-            </div>
-
-            {Array.isArray(activeStep.output?.container_exec_results) &&
-              activeStep.output.container_exec_results.length > 0 && (
-                <div className="mt-1.5 rounded border border-cyan-500/30 bg-cyan-500/5 px-2.5 py-1.5">
-                  <div className="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-cyan-300">
-                    <TerminalIcon className="h-3 w-3" />
-                    <span>docker exec 容器隔离执行记录 ({activeStep.output.container_exec_results.length})</span>
-                  </div>
-                  <div className="space-y-1">
-                    {(activeStep.output.container_exec_results as Array<Record<string, unknown>>).map(
-                      (item, idx) => {
-                        const isPatch = item.type === 'patch'
-                        const ok = item.ok !== false
-                        const exitCode =
-                          typeof item.exit_code === 'number' ? item.exit_code : null
-                        const title = isPatch
-                          ? `PATCH /workspace/${String(item.path ?? '')}`
-                          : `docker exec ${String(item.command ?? item.cmd ?? item.task_id ?? '')}`
-                        const tail = typeof item.tail === 'string' ? item.tail.trim() : ''
-                        return (
-                          <div
-                            key={`${idx}-${String(item.task_id ?? item.path ?? idx)}`}
-                            className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[10px]"
-                          >
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span
-                                className={cx(
-                                  'chip !px-1 !py-0 text-[9px]',
-                                  ok
-                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                                    : 'border-rose-500/40 bg-rose-500/15 text-rose-300',
-                                )}
-                              >
-                                {isPatch ? 'WRITE' : exitCode !== null ? `exit=${exitCode}` : String(item.status ?? 'ok')}
-                              </span>
-                              <span className="truncate text-ink-900">{title}</span>
-                              {typeof item.commit_sha === 'string' && item.commit_sha && (
-                                <span className="ml-auto text-[9px] text-ink-500">
-                                  git {item.commit_sha.slice(0, 8)}
-                                </span>
-                              )}
-                              {typeof item.task_id === 'string' && item.task_id && (
-                                <span className="ml-auto text-[9px] text-ink-500">
-                                  task {item.task_id.slice(0, 8)}
-                                </span>
-                              )}
-                            </div>
-                            {tail && (
-                              <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap text-[9px] leading-relaxed text-ink-500">
-                                {tail}
-                              </pre>
-                            )}
-                          </div>
-                        )
-                      },
-                    )}
-                  </div>
-                </div>
-              )}
-
-            {Array.isArray(activeStep.tool_calls) && activeStep.tool_calls.length > 0 && (
-              <details className="mt-1.5 rounded border border-indigo-500/30 bg-indigo-500/5 px-2.5 py-1.5">
-                <summary className="cursor-pointer text-[10px] font-semibold text-indigo-300">
-                  <TerminalIcon className="mr-1 inline h-3 w-3" />
-                  工具调用 ({activeStep.tool_calls.length})
-                  {typeof activeStep.turns === 'number' ? ` · ${activeStep.turns} 轮` : ''}
-                </summary>
-                <div className="mt-1 space-y-1">
-                  {activeStep.tool_calls.map((call, callIndex) => (
-                    <div
-                      key={call.call_id || `${call.name}-${callIndex}`}
-                      className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[10px]"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={cx(
-                            'chip !px-1 !py-0 text-[9px]',
-                            call.ok
-                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                              : 'border-rose-500/40 bg-rose-500/15 text-rose-300',
-                          )}
-                        >
-                          {call.ok ? 'ok' : 'fail'}
-                        </span>
-                        <span className="font-semibold text-ink-900">{call.name}</span>
-                        {typeof call.exit_code === 'number' && (
-                          <span className="text-ink-500">exit={call.exit_code}</span>
-                        )}
-                        <span className="text-ink-500 tabular-nums">
-                          {Math.round(call.duration_ms)}ms
-                        </span>
-                        {call.truncated && <span className="text-amber-300">已截断</span>}
-                        <span className="ml-auto max-w-[45%] truncate text-[9px] text-ink-500">
-                          {previewToolArgs(call.arguments)}
-                        </span>
-                      </div>
-                      {(call.spill_path || call.error || call.hint) && (
-                        <div className="mt-0.5 space-y-0.5 text-[9px] leading-relaxed">
-                          {call.spill_path && (
-                            <div className="text-ink-500">spill: {call.spill_path}</div>
-                          )}
-                          {call.error && <div className="text-rose-300/80">{call.error}</div>}
-                          {call.hint && <div className="text-amber-300/80">hint: {call.hint}</div>}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
-
-            {/* R3：步骤「证据」页签（指标台账 + task_id + spill + repro） */}
-            <StepEvidencePanel step={activeStep} ledger={detail.state.metric_ledger ?? []} />
-
-            <ContextCostCard step={activeStep} steps={detail.steps} />
-
-            <details className="mt-1.5">
-              <summary className="cursor-pointer text-[10px] text-ink-500 hover:text-ink-900">
-                查看本步结构化输出 JSON（{activeStep.output_type}）
-              </summary>
-              <pre className="mt-1 max-h-48 overflow-auto rounded border border-line bg-console-bg p-2 font-mono text-[10px] leading-relaxed text-ink-700">
-                {JSON.stringify(activeStep.output, null, 2)}
-              </pre>
-            </details>
-          </div>
-
-          {/* 手动等待放行提示条：放行入口已挪到右侧「Agent 控制台」（节点审批台） */}
-          {isAwaitingThis && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] text-amber-200">
-                <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-                <span>
-                  该 Agent 已完成内部流程，正在等待您审阅。您可以继续对话追问/修订，满意后到右侧
-                  「Agent 控制台」点「通过并继续」，不满意就「退回重做」并附言。
-                </span>
-              </div>
-              <button
-                type="button"
-                className="btn border-emerald-400/40 bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400 !py-1"
-                onClick={onOpenConsole}
-                title="打开右侧「Agent 控制台」，在会话级审批里放行该 Agent"
-              >
-                <Check className="h-3 w-3" />
-                去控制台审批该 Agent
-              </button>
-            </div>
-          )}
-
-          {/* 对话历史 */}
-          <div ref={scrollRef} className="min-h-0 flex-1 space-y-2.5 overflow-auto p-3">
-            {activeStep.conversation.map((msg) => (
-              <div
-                key={msg.id}
-                className={cx(
-                  'flex gap-2',
-                  msg.role === 'user' ? 'justify-end' : 'justify-start',
-                )}
-              >
-                {msg.role === 'assistant' && (
-                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-sky-500/35 bg-sky-500/15 text-sky-300">
-                    <Bot className="h-3.5 w-3.5" />
-                  </div>
-                )}
-                <div
-                  className={cx(
-                    'max-w-[85%] rounded-lg border px-3 py-2 text-xs leading-relaxed',
-                    msg.role === 'user'
-                      ? 'border-sky-500/40 bg-sky-500/15 text-sky-100'
-                      : 'border-line bg-surface text-ink-900',
-                  )}
-                >
-                  <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] text-ink-500">
-                    <span className="font-medium text-ink-700">
-                      {msg.role === 'user' ? '研究者（您）' : activeStep.role_display_name}
-                    </span>
-                    {msg.model && <span className="font-mono">{msg.model}</span>}
-                    {msg.revised && (
-                      <span className="chip border-emerald-500/40 bg-emerald-500/15 !py-0 text-[9px] text-emerald-300">
-                        已同步修订产出
-                      </span>
-                    )}
-                    <span className="ml-auto">{formatTime(msg.created_at)}</span>
-                  </div>
-                  <div className="whitespace-pre-wrap break-words">{msg.content}</div>
-                </div>
-                {msg.role === 'user' && (
-                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-line bg-surface text-ink-700">
-                    <User className="h-3.5 w-3.5" />
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-
-          {/* 追问与精修输入区 */}
-          <div className="border-t border-line bg-surface/50 p-2.5">
-            <div className="mb-1.5 flex flex-wrap items-center gap-1">
-              {QUICK_PROMPTS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  className="rounded border border-line bg-panel px-2 py-0.5 text-[10px] text-ink-500 transition hover:border-sky-500/40 hover:text-sky-300"
-                  onClick={() => setDraftMsg(preset)}
-                >
-                  {preset}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-end gap-2">
-              <textarea
-                className="input min-h-[52px] flex-1 resize-y text-xs"
-                value={draftMsg}
-                onChange={(e) => setDraftMsg(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault()
-                    void submitChat()
-                  }
-                }}
-                placeholder={`向「${activeStep.role_display_name}」追问、要求解释或下达修订意见（Ctrl/Cmd + Enter 发送）…`}
-              />
-              <button
-                type="button"
-                className="btn btn-primary h-[52px] shrink-0 px-3"
-                disabled={chatBusy || !draftMsg.trim()}
-                onClick={() => void submitChat()}
-              >
-                {chatBusy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Send className="h-3.5 w-3.5" />
-                )}
-                发送
-              </button>
-            </div>
-            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <label className="flex cursor-pointer items-center gap-1.5 text-ink-700">
-                <input
-                  type="checkbox"
-                  checked={reviseOutput}
-                  onChange={(e) => setReviseOutput(e.target.checked)}
-                />
-                <span>同时修订本步产出（写入结构化结果供下游 Agent 继承）</span>
-              </label>
-              {(detail.status === 'awaiting_review' || detail.status === 'paused') && (
-                <button
-                  type="button"
-                  className="btn border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 !py-1"
-                  onClick={onOpenConsole}
-                  title="打开右侧「Agent 控制台」，在会话级审批里放行该 Agent"
-                >
-                  <Check className="h-3 w-3" />
-                  去控制台审批该 Agent
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   )
 }
@@ -1737,263 +1258,6 @@ function ModelAndPromptPanel({
 // ---------------------------------------------------------------------------
 // 新建流水线会话弹窗（自动绑定当前项目 1:1 隔离容器）
 // ---------------------------------------------------------------------------
-function CreatePipelineModal({
-  open,
-  busy,
-  projectId,
-  profiles,
-  roles,
-  onClose,
-  onCreate,
-}: {
-  open: boolean
-  busy: boolean
-  projectId: string | null
-  templates?: ContainerTemplateView[]
-  profiles: LLMProfileView[]
-  roles: AgentRoleListResponse | null
-  onClose: () => void
-  onCreate: (payload: PipelineCreateRequest) => void
-}) {
-  const [title, setTitle] = useState('')
-  const [problem, setProblem] = useState('')
-  const [executionMode, setExecutionMode] = useState<PipelineExecutionMode>('manual')
-  const [projectDetail, setProjectDetail] = useState<ProjectDetailResponse | null>(null)
-  const [budget, setBudget] = useState<PipelineBudgetConfig>(DEFAULT_BUDGET)
-  const [groupProfiles, setGroupProfiles] = useState<Record<string, string>>({})
-
-  const profileOptions = useMemo(() => {
-    if (profiles.length > 0) return profiles.map((item) => ({ name: item.name, enabled: item.enabled }))
-    if (roles?.profile_items && roles.profile_items.length > 0) {
-      return roles.profile_items.map((item) => ({ name: item.name, enabled: item.enabled }))
-    }
-    return (roles?.profiles ?? []).map((name) => ({ name, enabled: true }))
-  }, [profiles, roles])
-
-  useEffect(() => {
-    if (!open) return
-    setTitle(`Paper Factory 科研任务 ${new Date().toLocaleTimeString()}`)
-    setProblem('')
-    setExecutionMode('manual')
-    setBudget(DEFAULT_BUDGET)
-    const seeded: Record<string, string> = {}
-    ;(roles?.groups ?? []).forEach((group) => {
-      seeded[group.key] = ''
-    })
-    setGroupProfiles(seeded)
-
-    if (projectId) {
-      void getProject(projectId)
-        .then((proj) => setProjectDetail(proj))
-        .catch(() => setProjectDetail(null))
-    } else {
-      setProjectDetail(null)
-    }
-  }, [open, projectId, roles])
-
-  const submit = () => {
-    const trimmed = title.trim()
-    if (!trimmed) return
-    const overrides: Record<string, string | null> = {}
-    Object.entries(groupProfiles).forEach(([group, profile]) => {
-      if (!profile) return
-      const roleIds = roles?.groups.find((item) => item.key === group)?.role_ids ?? []
-      roleIds.forEach((roleId) => {
-        overrides[roleId] = profile
-      })
-    })
-    onCreate({
-      title: trimmed,
-      problem_statement: problem.trim(),
-      execution_mode: executionMode,
-      step_mode: false,
-      budget_config: budget,
-      agent_model_overrides: Object.keys(overrides).length ? overrides : null,
-      container_binding: {
-        mode: 'project_container',
-      },
-    })
-  }
-
-  return (
-    <Modal
-      open={open}
-      title="新建 Paper Factory 流水线任务"
-      description="自动绑定所属项目的 1:1 隔离 Docker 容器，全部 Agent 操作通过 docker exec 在 /workspace 与 /share 内安全执行"
-      onClose={onClose}
-      width="max-w-3xl"
-      footer={
-        <>
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>
-            取消
-          </button>
-          <button type="button" className="btn btn-primary" onClick={submit} disabled={busy}>
-            {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
-            创建会话
-          </button>
-        </>
-      }
-    >
-      <div className="space-y-3">
-        <div>
-          <label className="label">任务标题</label>
-          <input
-            className="input"
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            placeholder="例如：长尾样本下的动态路由稀疏注意力"
-          />
-        </div>
-
-        <div>
-          <label className="label">研究问题 / 问题陈述</label>
-          <textarea
-            className="input h-16 resize-y text-xs"
-            value={problem}
-            onChange={(event) => setProblem(event.target.value)}
-            placeholder="明确待突破的技术瓶颈与实验评估指标，供各 Stage Agent 共享使用"
-          />
-        </div>
-
-        {/* 运行协作模式 */}
-        <div>
-          <label className="label">流水线推进模式</label>
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => setExecutionMode('manual')}
-              className={cx(
-                'rounded-md border p-2.5 text-left transition',
-                executionMode === 'manual'
-                  ? 'border-amber-400/60 bg-amber-500/15 text-amber-100'
-                  : 'border-line bg-surface text-ink-700 hover:border-slate-600',
-              )}
-            >
-              <div className="flex items-center gap-1.5 text-xs font-semibold">
-                <MessageSquare className="h-3.5 w-3.5 text-amber-400" />
-                手动审阅对话模式（Manual）
-              </div>
-              <div className="mt-1 text-[10px] leading-relaxed text-ink-500">
-                Agent 内部流程全自动完成；每个 Agent 完成产出后暂停，支持您与其多轮追问、修订产出，满意后手动放行下一 Agent。
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setExecutionMode('auto')}
-              className={cx(
-                'rounded-md border p-2.5 text-left transition',
-                executionMode === 'auto'
-                  ? 'border-sky-400/60 bg-sky-500/15 text-sky-100'
-                  : 'border-line bg-surface text-ink-700 hover:border-slate-600',
-              )}
-            >
-              <div className="flex items-center gap-1.5 text-xs font-semibold">
-                <Play className="h-3.5 w-3.5 text-sky-400" />
-                全自动模式（Auto）
-              </div>
-              <div className="mt-1 text-[10px] leading-relaxed text-ink-500">
-                Agent 内部与 Agent 之间全部自动推进，从研究构思、编码实验、消融对比一路直达 Stage 6 CoE 审计报告。
-              </div>
-            </button>
-          </div>
-        </div>
-
-        {/* 1:1 项目隔离容器自动绑定卡 */}
-        <div className="rounded-md border border-sky-500/35 bg-sky-500/5 p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-emerald-400" />
-            <span className="text-xs font-semibold text-ink-900">
-              1:1 项目沙箱容器自动绑定（docker exec）
-            </span>
-            {projectDetail && (
-              <span className="ml-auto chip border-line bg-surface font-mono text-[10px] text-sky-300">
-                {projectDetail.container_name} · {projectDetail.container_status}
-              </span>
-            )}
-          </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-ink-500">
-            本流水线所有 Stage（Stage 1~6）的调研脚本、代码补丁、训练与消融实验均自动执行在所属项目的 1:1 隔离容器中；若容器当前处于停止状态，启动流水线时将自动拉起容器。
-          </p>
-          {projectDetail && (
-            <div className="mt-2 grid grid-cols-2 gap-2 rounded border border-line bg-panel/80 px-2.5 py-2 font-mono text-[10px] text-ink-700">
-              <div className="truncate">
-                镜像：{projectDetail.container_spec.image}
-              </div>
-              <div>
-                GPU：{projectDetail.container_spec.gpu_ids.join(',') || 'CPU'}
-              </div>
-              <div className="truncate" title={projectDetail.workspace.task_dir}>
-                /workspace ← {projectDetail.workspace.task_dir}
-              </div>
-              <div className="truncate" title={projectDetail.workspace.shared_dir}>
-                /share ← {projectDetail.workspace.shared_dir}
-              </div>
-            </div>
-          )}
-        </div>
-
-        <details>
-          <summary className="cursor-pointer text-[11px] font-medium text-ink-700">
-            初始模型选配（按能力分组，可留空跟随全局默认）
-          </summary>
-          <div className="mt-1.5 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-            {(roles?.groups ?? []).map((group) => (
-              <label key={group.key} className="block">
-                <span className="text-[10px] text-ink-500">{group.label}</span>
-                <select
-                  className="input !py-0.5 font-mono text-[10px]"
-                  value={groupProfiles[group.key] ?? ''}
-                  onChange={(event) =>
-                    setGroupProfiles((previous) => ({
-                      ...previous,
-                      [group.key]: event.target.value,
-                    }))
-                  }
-                >
-                  <option value="">跟随全局</option>
-                  {profileOptions.map((item) => (
-                    <option key={item.name} value={item.name}>
-                      {item.name}
-                      {item.enabled === false ? ' (已停用)' : ''}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ))}
-          </div>
-        </details>
-
-        <details>
-          <summary className="cursor-pointer text-[11px] font-medium text-ink-700">
-            预算参数（硬预算守卫）
-          </summary>
-          <div className="mt-1.5 grid grid-cols-4 gap-1.5">
-            {BUDGET_FIELDS.map((field) => (
-              <label key={field.key} className="block">
-                <span className="text-[10px] text-ink-500">{field.label}</span>
-                <input
-                  className="input !py-0.5"
-                  type="number"
-                  step={field.step ?? 1}
-                  min={0}
-                  value={Number(budget[field.key] ?? 0)}
-                  onChange={(event) =>
-                    setBudget((previous) => ({
-                      ...previous,
-                      [field.key]: Number(event.target.value),
-                    }))
-                  }
-                />
-              </label>
-            ))}
-          </div>
-        </details>
-      </div>
-    </Modal>
-  )
-}
-
 // ---------------------------------------------------------------------------
 // 页面主体
 // ---------------------------------------------------------------------------
@@ -2046,6 +1310,13 @@ export function PipelinePage({
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
+  /** Runner 层：配置中心全局绑定 / 流水线覆盖弹窗 / 审批计数 */
+  const [runnerState, setRunnerState] = useState<AgentRunnerConfigStateView | null>(null)
+  const [runnerModalOpen, setRunnerModalOpen] = useState(false)
+  const [runnerHighlightRole, setRunnerHighlightRole] = useState<string | null>(null)
+  const [savingRunners, setSavingRunners] = useState(false)
+  const [approvalsPending, setApprovalsPending] = useState(0)
+
   useEffect(() => {
     if (initialRunId) {
       setRunId(initialRunId)
@@ -2059,6 +1330,26 @@ export function PipelinePage({
       toast.push(errorText(error), 'error')
     }
   }, [toast])
+
+  /** 配置中心的全局 Runner 绑定（节点徽标 / 「继承」预览用；失败不阻塞页面） */
+  const loadRunnerState = useCallback(async () => {
+    try {
+      const config = await fetchRunnerConfig()
+      setRunnerState({ default: config.default, groups: config.groups, roles: config.roles })
+    } catch {
+      setRunnerState(null)
+    }
+  }, [])
+
+  /** 未处理的人工审批数（Action Needed 横幅右侧计数） */
+  const loadApprovalsPending = useCallback(async (id: string) => {
+    try {
+      const response = await fetchRunApprovals(id)
+      setApprovalsPending(Number(response.pending ?? 0))
+    } catch {
+      setApprovalsPending(0)
+    }
+  }, [])
 
   const loadRuns = useCallback(async () => {
     if (!projectId) {
@@ -2128,6 +1419,31 @@ export function PipelinePage({
     const timer = window.setInterval(() => void loadDetail(runId), POLL_MS)
     return () => window.clearInterval(timer)
   }, [runId, detail, loadDetail])
+
+  useEffect(() => {
+    void loadRunnerState()
+  }, [loadRunnerState])
+
+  // 未处理审批数：随流水线切换 / 状态变化刷新
+  useEffect(() => {
+    if (!runId) {
+      setApprovalsPending(0)
+      return
+    }
+    void loadApprovalsPending(runId)
+  }, [runId, detail?.status, loadApprovalsPending])
+
+  /** 合并「配置中心 + 本流水线覆盖」后，是否真的有角色在容器内执行（驱动状态条黄色警告） */
+  const containerRequiredForRun = useMemo(() => {
+    const state = mergeRunnerState(runnerState, detail?.runner_overrides ?? null)
+    if (!state) return false
+    const configs = [
+      state.default,
+      ...Object.values(state.groups ?? {}),
+      ...Object.values(state.roles ?? {}),
+    ]
+    return configs.some((config) => config?.execution_target === 'in_container')
+  }, [runnerState, detail])
 
   const runAction = useCallback(
     async (action: PipelineAction) => {
@@ -2230,6 +1546,40 @@ export function PipelinePage({
       }
     },
     [runId, toast, loadDetail],
+  )
+
+  /**
+   * 流水线级 Runner 覆盖热切换：`null` = 清空（回到继承配置中心）。
+   * `alsoRetry` 为真时保存成功后立刻重试当前失败步骤（「切换 Runner 后重试」的闭环）。
+   */
+  const saveRunnerOverrides = useCallback(
+    async (overrides: AgentRunnerOverridesView | null, alsoRetry: boolean) => {
+      if (!runId) return
+      setSavingRunners(true)
+      try {
+        const updated = await updatePipeline(runId, { runner_overrides: overrides })
+        setDetail(updated)
+        toast.push(
+          overrides
+            ? '已保存本流水线的 Runner 覆盖'
+            : '已清空本流水线的 Runner 覆盖（恢复继承配置中心）',
+          'success',
+        )
+        setRunnerModalOpen(false)
+        setRunnerHighlightRole(null)
+        if (alsoRetry) {
+          await controlPipeline(runId, 'retry')
+          toast.push('已按新的 Runner 配置重试当前步骤', 'success')
+          await loadDetail(runId)
+          await loadRuns()
+        }
+      } catch (error) {
+        toast.push(errorText(error), 'error')
+      } finally {
+        setSavingRunners(false)
+      }
+    },
+    [runId, toast, loadDetail, loadRuns],
   )
 
   const handleCreate = useCallback(
@@ -2518,6 +1868,19 @@ export function PipelinePage({
         <button
           type="button"
           className="btn !py-1"
+          disabled={!runId || !detail}
+          onClick={() => {
+            setRunnerHighlightRole(null)
+            setRunnerModalOpen(true)
+          }}
+          title="查看并热修改本流水线的 Runner 覆盖（全局默认 / 4 个分组 / 单角色）"
+        >
+          <TerminalIcon className="h-3 w-3" /> 运行时覆盖（Runner）
+        </button>
+
+        <button
+          type="button"
+          className="btn !py-1"
           disabled={loading}
           onClick={() => {
             void loadRuns()
@@ -2549,6 +1912,36 @@ export function PipelinePage({
           )}
         </div>
       </div>
+
+      {/* 项目 1:1 容器常驻状态条（启停 / 重建 / GPU / 工作区，免跳转工作台） */}
+      <ContainerStatusBar
+        projectId={projectId}
+        toast={toast}
+        linkedSessionId={detail?.linked_session_id ?? null}
+        onOpenSession={onOpenSession}
+        containerRequired={containerRequiredForRun}
+        refreshToken={detail?.linked_session_id ?? null}
+      />
+
+      {/* 待处理事项（Action Needed）：只在需要人决策时出现 */}
+      {detail && (
+        <ActionNeededBanner
+          detail={detail}
+          roles={roles}
+          busy={busy}
+          approvalsPending={approvalsPending}
+          onAdvance={() => void runAction('advance')}
+          onRetry={() => void runAction('retry')}
+          onResume={() => void runAction('resume')}
+          onStep={() => void runAction('step')}
+          onChat={() => setCenterTab('chat')}
+          onSwitchRunner={() => {
+            setRunnerHighlightRole(detail.failed_role_id ?? detail.current_role ?? null)
+            setRunnerModalOpen(true)
+          }}
+          onOpenPolicy={() => setCenterTab('policy')}
+        />
+      )}
 
       {detail?.error_message && (
         <div className="flex flex-wrap items-start gap-2.5 rounded-md border border-rose-500/45 bg-rose-500/15 px-3 py-2.5 text-[11px] text-rose-200">
@@ -2706,6 +2099,7 @@ export function PipelinePage({
                   onSendChat={handleChat}
                   onOpenConsole={() => setAgentConsoleOpen(true)}
                   chatBusy={chatBusy}
+                  runnerState={runnerState}
                 />
               )}
 
@@ -2778,7 +2172,23 @@ export function PipelinePage({
         </div>
       )}
 
-      <CreatePipelineModal
+      {/* 流水线级运行时覆盖（Runner 热切换） */}
+      <PipelineRunnerModal
+        open={runnerModalOpen}
+        detail={detail}
+        globalState={runnerState}
+        roles={roles}
+        highlightRoleId={runnerHighlightRole}
+        saving={savingRunners}
+        onClose={() => {
+          setRunnerModalOpen(false)
+          setRunnerHighlightRole(null)
+        }}
+        onSave={(overrides) => void saveRunnerOverrides(overrides, false)}
+        onSaveAndRetry={(overrides) => void saveRunnerOverrides(overrides, true)}
+      />
+
+      <PipelineCreateModal
         open={showCreate}
         busy={creating}
         projectId={projectId}
@@ -2789,219 +2199,37 @@ export function PipelinePage({
         onCreate={(payload) => void handleCreate(payload)}
       />
 
-      {/* 编辑任务弹窗 */}
-      <Modal
+      {/* 编辑 / 重启 / 删除确认弹窗（已抽到 pages/pipeline/PipelineModals.tsx） */}
+      <EditPipelineModal
         open={editOpen}
-        title="编辑流水线任务"
-        description="修改任务标题、研究问题陈述、推进模式及预算参数"
+        saving={savingEdit}
+        draft={editForm}
+        onChange={setEditForm}
         onClose={() => setEditOpen(false)}
-        width="max-w-2xl"
-        footer={
-          <>
-            <button type="button" className="btn" onClick={() => setEditOpen(false)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={savingEdit || !editForm.title.trim()}
-              onClick={() => void submitEdit()}
-            >
-              {savingEdit && <Loader2 className="h-3 w-3 animate-spin" />}
-              保存修改
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <div>
-            <label className="label">任务标题</label>
-            <input
-              className="input"
-              value={editForm.title}
-              onChange={(event) => setEditForm({ ...editForm, title: event.target.value })}
-            />
-          </div>
-          <div>
-            <label className="label">研究问题 / 问题陈述</label>
-            <textarea
-              className="input h-20 resize-y text-xs"
-              value={editForm.problem_statement}
-              onChange={(event) =>
-                setEditForm({ ...editForm, problem_statement: event.target.value })
-              }
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="label">推进模式</label>
-              <select
-                className="input text-xs"
-                value={editForm.execution_mode}
-                onChange={(event) =>
-                  setEditForm({
-                    ...editForm,
-                    execution_mode: event.target.value as PipelineExecutionMode,
-                  })
-                }
-              >
-                <option value="manual">手动审阅对话模式（Manual）</option>
-                <option value="auto">全自动模式（Auto）</option>
-              </select>
-            </div>
-            <label className="flex cursor-pointer items-center gap-2 pt-5 text-xs text-ink-700">
-              <input
-                type="checkbox"
-                checked={editForm.step_mode}
-                onChange={(event) => setEditForm({ ...editForm, step_mode: event.target.checked })}
-              />
-              <span>启用 Stage 级单步断点</span>
-            </label>
-          </div>
-          <details>
-            <summary className="cursor-pointer text-[11px] font-medium text-ink-700">
-              预算参数（硬预算守卫）
-            </summary>
-            <div className="mt-1.5 grid grid-cols-4 gap-1.5">
-              {BUDGET_FIELDS.map((field) => (
-                <label key={field.key} className="block">
-                  <span className="text-[10px] text-ink-500">{field.label}</span>
-                  <input
-                    className="input !py-0.5"
-                    type="number"
-                    step={field.step ?? 1}
-                    min={0}
-                    value={Number(editForm.budget_config[field.key] ?? 0)}
-                    onChange={(event) =>
-                      setEditForm((prev) => ({
-                        ...prev,
-                        budget_config: {
-                          ...prev.budget_config,
-                          [field.key]: Number(event.target.value),
-                        },
-                      }))
-                    }
-                  />
-                </label>
-              ))}
-            </div>
-          </details>
-        </div>
-      </Modal>
+        onSubmit={() => void submitEdit()}
+      />
 
-      {/* 重启任务确认弹窗 */}
-      <Modal
+      <RestartPipelineModal
         open={restartOpen}
-        title="确认重启流水线任务"
-        description="将清空该任务全部历史会话、步骤产出与日志记录"
+        busy={restarting}
+        title={detail?.title}
+        workspacePath={detail?.workspace_path}
+        cleanCode={restartCleanCode}
+        autoStart={restartAutoStart}
+        onCleanCodeChange={setRestartCleanCode}
+        onAutoStartChange={setRestartAutoStart}
         onClose={() => setRestartOpen(false)}
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn"
-              disabled={restarting}
-              onClick={() => setRestartOpen(false)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn border-amber-400/50 bg-amber-500 font-semibold text-slate-950 hover:bg-amber-400"
-              disabled={restarting}
-              onClick={() => void confirmRestart()}
-            >
-              {restarting ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <RotateCcw className="h-3 w-3" />
-              )}
-              确认清空并重启
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <div className="flex items-start gap-2.5 rounded-md border border-amber-500/45 bg-amber-500/10 p-3 text-xs text-amber-100">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <div className="space-y-1">
-              <div className="font-semibold">即将重置任务「{detail?.title}」</div>
-              <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-amber-200/90">
-                <li>清空全部历史步骤产出、Agent 多轮对话记录、CoE 报告与实时日志；</li>
-                <li>保持项目 1:1 隔离容器继续绑定，跨任务共享缓存 <code className="font-mono">/share</code> 不受影响；</li>
-                <li>
-                  清空 <code className="font-mono">{detail?.workspace_path}</code> 下的{' '}
-                  <code className="font-mono">stages/</code>、<code className="font-mono">artifacts/</code>、{' '}
-                  <code className="font-mono">logs/</code> 阶段产物并重建标准目录结构。
-                </li>
-              </ul>
-            </div>
-          </div>
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-700">
-            <input
-              type="checkbox"
-              checked={restartCleanCode}
-              onChange={(event) => setRestartCleanCode(event.target.checked)}
-            />
-            <span>
-              同时清空 <code className="font-mono text-amber-300">workspace/</code> 实验代码与{' '}
-              <code className="font-mono text-amber-300">research/</code>（勾选将彻底擦除代码沙箱文件）
-            </span>
-          </label>
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-700">
-            <input
-              type="checkbox"
-              checked={restartAutoStart}
-              onChange={(event) => setRestartAutoStart(event.target.checked)}
-            />
-            <span>清空重置完成后立即从 Stage 1 重新启动流水线</span>
-          </label>
-        </div>
-      </Modal>
+        onConfirm={() => void confirmRestart()}
+      />
 
-      {/* 删除任务确认弹窗 */}
-      <Modal
+      <DeletePipelineModal
         open={deleteOpen}
-        title="确认删除流水线任务"
-        description="此操作不可恢复"
+        busy={deleting}
+        title={detail?.title}
+        workspacePath={detail?.workspace_path}
         onClose={() => setDeleteOpen(false)}
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn"
-              disabled={deleting}
-              onClick={() => setDeleteOpen(false)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={deleting}
-              onClick={() => void confirmDelete()}
-            >
-              {deleting ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Trash2 className="h-3 w-3" />
-              )}
-              确认彻底删除
-            </button>
-          </>
-        }
-      >
-        <div className="flex items-start gap-2.5 rounded-md border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-          <div className="space-y-1">
-            <div className="font-semibold">即将删除流水线任务「{detail?.title}」</div>
-            <p className="text-[11px] leading-relaxed text-rose-200/85">
-              删除将终止任务运行、清理绑定容器会话及任务独立工作目录{' '}
-              <code className="font-mono">{detail?.workspace_path}</code> 下的全部历史文件。
-            </p>
-          </div>
-        </div>
-      </Modal>
+        onConfirm={() => void confirmDelete()}
+      />
     </div>
   )
 }
