@@ -40,6 +40,7 @@ import {
   fetchStorageLayout,
   listLlmProfiles,
   listTemplates,
+  probeLlmProfile,
   saveAgentModelBindings,
   saveContainerBaseline,
   saveLlmProfile,
@@ -57,6 +58,7 @@ import type {
   ContainerTemplateView,
   GpuLeaseView,
   LLMProfileView,
+  LlmProbeResponse,
   LlmTestResponse,
   SecurityPolicyView,
   StorageLayoutView,
@@ -81,7 +83,9 @@ interface LlmDraft {
   model: string
   http_proxy: string
   timeout_sec: number
-  /** max_tokens 输入（字符串草稿，留空 = 未设置 → 提交 null） */
+  /** context_window 输入（字符串草稿，留空 = 自动探测 / 默认 128000 → 不提交该字段） */
+  contextWindowText: string
+  /** max_tokens 输入（字符串草稿，留空 = 自动（窗口余量）→ 提交 null） */
   maxTokensText: string
   extraParamsText: string
   enabled: boolean
@@ -108,6 +112,7 @@ const EMPTY_LLM: LlmDraft = {
   model: '',
   http_proxy: '',
   timeout_sec: 120,
+  contextWindowText: '',
   maxTokensText: '',
   extraParamsText: '{"temperature": 0.2}',
   enabled: true,
@@ -135,13 +140,14 @@ function llmToDraft(profile: LLMProfileView): LlmDraft {
     model: profile.model,
     http_proxy: profile.http_proxy,
     timeout_sec: profile.timeout_sec,
+    contextWindowText: profile.context_window == null ? '' : String(profile.context_window),
     maxTokensText: profile.max_tokens == null ? '' : String(profile.max_tokens),
     extraParamsText: JSON.stringify(profile.extra_params ?? {}, null, 2),
     enabled: profile.enabled !== false,
   }
 }
 
-/** max_tokens 输入解析：留空 → null（未设置，由角色配置决定）；非法 → 内联错误文案 */
+/** max_tokens 输入解析：留空 → null（自动：窗口余量）；非法 → 内联错误文案 */
 function parseMaxTokensInput(text: string): { value: number | null; error: string | null } {
   const trimmed = text.trim()
   if (!trimmed) return { value: null, error: null }
@@ -153,9 +159,21 @@ function parseMaxTokensInput(text: string): { value: number | null; error: strin
   return { value: parsed, error: null }
 }
 
-/** 列表展示文案：未设置显示「out 默认」 */
+/** context_window 输入解析：留空 → undefined（保存时由后端自动探测回填）；非法 → 内联错误文案 */
+function parseContextWindowInput(text: string): { value: number | undefined; error: string | null } {
+  const trimmed = text.trim()
+  if (!trimmed) return { value: undefined, error: null }
+  const invalid = 'context_window 需为正整数（≥ 1，仅数字）'
+  if (!/^\d+$/.test(trimmed)) return { value: undefined, error: invalid }
+  const parsed = Number(trimmed)
+  if (!Number.isInteger(parsed) || parsed < 1) return { value: undefined, error: invalid }
+  if (parsed > 4_000_000) return { value: undefined, error: 'context_window 不能超过 4000000' }
+  return { value: parsed, error: null }
+}
+
+/** 列表展示文案：未设置显示「out 自动」 */
 function formatMaxTokensLabel(maxTokens: number | null | undefined): string {
-  return maxTokens == null ? 'out 默认' : `out ${maxTokens}`
+  return maxTokens == null ? 'out 自动' : `out ${maxTokens}`
 }
 
 function templateToDraft(template: ContainerTemplateView): TemplateDraft {
@@ -189,9 +207,20 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
   const [testingLlm, setTestingLlm] = useState(false)
   const [testResult, setTestResult] = useState<LlmTestResponse | null>(null)
   const [togglingProfile, setTogglingProfile] = useState(false)
+  const [probingLlm, setProbingLlm] = useState(false)
+  const [probeResult, setProbeResult] = useState<LlmProbeResponse | null>(null)
 
-  /** max_tokens 输入实时校验（无额外状态：直接由草稿字符串派生） */
+  /** context_window / max_tokens 输入实时校验（无额外状态：直接由草稿字符串派生） */
+  const contextWindowParsed = parseContextWindowInput(llmDraft.contextWindowText)
   const maxTokensParsed = parseMaxTokensInput(llmDraft.maxTokensText)
+
+  /** 探测返回的模型列表不含当前 Model ID 时给黄色提示（不阻塞保存） */
+  const probeModelMismatch = useMemo(() => {
+    const model = llmDraft.model.trim().toLowerCase()
+    const models = probeResult?.models ?? []
+    if (!probeResult || !model || models.length === 0) return null
+    return models.some((item) => item.toLowerCase() === model) ? null : models
+  }, [probeResult, llmDraft.model])
 
   /** 当前编辑端点对应的服务端视图（详情里展示 ctx / out，复制后自动沿用） */
   const selectedLlmProfile = useMemo(
@@ -280,7 +309,12 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       toast.push('请填写 Profile 名称', 'error')
       return
     }
-    // max_tokens：留空 → null（未设置）；非整数 / ≤0 / >4_000_000 前端拦截
+    // context_window：留空 → 保存时由后端自动探测回填；非整数 / ≤0 / >4_000_000 前端拦截
+    if (contextWindowParsed.error) {
+      toast.push(contextWindowParsed.error, 'error')
+      return
+    }
+    // max_tokens：留空 → null（自动：窗口余量）；非整数 / ≤0 / >4_000_000 前端拦截
     if (maxTokensParsed.error) {
       toast.push(maxTokensParsed.error, 'error')
       return
@@ -304,6 +338,11 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
         model: llmDraft.model,
         http_proxy: llmDraft.http_proxy,
         timeout_sec: llmDraft.timeout_sec,
+        // 留空 → 不提交该字段，由后端自动探测回填（探测不到则默认 128000）
+        ...(contextWindowParsed.value == null
+          ? {}
+          : { context_window: contextWindowParsed.value }),
+        // 留空 → null = 自动（窗口余量，模型能出多少出多少）
         max_tokens: maxTokensParsed.value,
         extra_params: extraParams,
         enabled: llmDraft.enabled,
@@ -343,6 +382,39 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
     }
   }
 
+  /** 探测端点：识别上下文窗口，并用返回的模型列表校验 Model ID（POST /llm-profiles/probe） */
+  const runLlmProbe = async () => {
+    const baseUrl = llmDraft.base_url.trim()
+    if (!baseUrl) {
+      toast.push('请先填写 Base URL 再探测', 'error')
+      return
+    }
+    setProbingLlm(true)
+    setProbeResult(null)
+    try {
+      const res = await probeLlmProfile({
+        base_url: baseUrl,
+        model: llmDraft.model.trim() || undefined,
+        api_key: llmDraft.api_key,
+      })
+      setProbeResult(res)
+      const window = res.detected?.context_window
+      if (typeof window === 'number' && window > 0) {
+        setLlmDraft((previous) => ({ ...previous, contextWindowText: String(window) }))
+        toast.push(
+          `已识别：窗口 ${window}（${res.detected?.source_field ?? '—'}）`,
+          'success',
+        )
+      } else {
+        toast.push('端点已连通，但未探测到上下文窗口（可手动填写后保存）', 'info')
+      }
+    } catch (caught) {
+      toast.push(errorText(caught), 'error')
+    } finally {
+      setProbingLlm(false)
+    }
+  }
+
   const removeLlm = async () => {
     const name = llmDraft.name.trim()
     if (!name) return
@@ -353,6 +425,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       setLlmDraft(EMPTY_LLM)
       setLlmIsNew(true)
       setTestResult(null)
+      setProbeResult(null)
       await load()
       onConfigChanged()
     } catch (caught) {
@@ -400,6 +473,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       setLlmDraft(llmToDraft(cloned))
       setLlmIsNew(false)
       setTestResult(null)
+      setProbeResult(null)
       await load()
       onConfigChanged()
     } catch (caught) {
@@ -848,6 +922,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     setLlmDraft(EMPTY_LLM)
                     setLlmIsNew(true)
                     setTestResult(null)
+                    setProbeResult(null)
                   } else {
                     setTemplateDraft(EMPTY_TEMPLATE)
                     setTemplateIsNew(true)
@@ -869,6 +944,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                             setLlmDraft(llmToDraft(profile))
                             setLlmIsNew(false)
                             setTestResult(null)
+                            setProbeResult(null)
                           }}
                           className={cx(
                             'block w-full rounded px-2.5 py-2 text-left text-[11px] transition',
@@ -910,7 +986,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                           </div>
                           <div
                             className="truncate font-mono text-[10px] text-ink-500"
-                            title={`context_window ${profile.context_window ?? '默认'} · max_tokens ${profile.max_tokens ?? '未设置（由角色配置决定）'}`}
+                            title={`context_window ${profile.context_window ?? '自动'} · max_tokens ${profile.max_tokens ?? '自动（窗口余量）'}`}
                           >
                             ctx {profile.context_window ?? '默认'} · {formatMaxTokensLabel(profile.max_tokens)}
                           </div>
@@ -970,7 +1046,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                           className="mt-0.5 font-mono text-[10px] text-ink-500"
                           title={
                             selectedLlmProfile.max_tokens == null
-                              ? 'max_tokens 未设置：由角色配置决定输出上限'
+                              ? 'max_tokens 自动：窗口余量（模型能出多少出多少）'
                               : `max_tokens = ${selectedLlmProfile.max_tokens}`
                           }
                         >
@@ -1049,12 +1125,28 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     </div>
                     <div>
                       <label className="label">Model ID</label>
-                      <input
-                        className="input font-mono text-[11px]"
-                        value={llmDraft.model}
-                        onChange={(event) => setLlmDraft({ ...llmDraft, model: event.target.value })}
-                        placeholder="Qwen4-35B-A3B"
-                      />
+                      <div className="flex gap-1">
+                        <input
+                          className="input flex-1 font-mono text-[11px]"
+                          value={llmDraft.model}
+                          onChange={(event) => setLlmDraft({ ...llmDraft, model: event.target.value })}
+                          placeholder="Qwen4-35B-A3B"
+                        />
+                        <button
+                          type="button"
+                          className="btn shrink-0 !px-2 text-[11px]"
+                          disabled={probingLlm || !llmDraft.base_url.trim()}
+                          onClick={() => void runLlmProbe()}
+                          title="探测该端点：自动识别上下文窗口，并列出可用模型用于校验 Model ID"
+                        >
+                          {probingLlm ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5 text-sky-400" />
+                          )}
+                          探测
+                        </button>
+                      </div>
                     </div>
                     <div>
                       <label className="label">API Key（密文落盘，回传 ***REDACTED*** 时保留原值）</label>
@@ -1099,6 +1191,32 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       />
                     </div>
                     <div>
+                      <label className="label">上下文窗口（context_window）</label>
+                      <input
+                        className="input font-mono tabular-nums"
+                        type="number"
+                        min={1}
+                        max={4000000}
+                        step={1}
+                        value={llmDraft.contextWindowText}
+                        onChange={(event) =>
+                          setLlmDraft({ ...llmDraft, contextWindowText: event.target.value })
+                        }
+                        placeholder="留空 = 自动探测 / 默认 128000"
+                      />
+                      <div
+                        className={cx(
+                          'mt-1 text-[10px] leading-tight',
+                          contextWindowParsed.error ? 'text-rose-300' : 'text-ink-500',
+                        )}
+                      >
+                        {contextWindowParsed.error ??
+                          (contextWindowParsed.value == null
+                            ? '留空 = 保存时自动探测（探测不到则用默认 128000）'
+                            : `窗口 ${contextWindowParsed.value} tokens`)}
+                      </div>
+                    </div>
+                    <div>
                       <label className="label">最大输出 tokens（max_tokens）</label>
                       <input
                         className="input font-mono tabular-nums"
@@ -1110,7 +1228,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                         onChange={(event) =>
                           setLlmDraft({ ...llmDraft, maxTokensText: event.target.value })
                         }
-                        placeholder="留空则由角色配置决定"
+                        placeholder="留空 = 自动（窗口余量）"
                       />
                       <div
                         className={cx(
@@ -1120,10 +1238,46 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       >
                         {maxTokensParsed.error ??
                           (maxTokensParsed.value == null
-                            ? '未设置：由角色配置决定输出上限'
+                            ? '留空 = 自动（窗口余量；模型能出多少出多少）'
                             : `输出上限 ${maxTokensParsed.value} tokens`)}
                       </div>
                     </div>
+                    {probeModelMismatch && (
+                      <div className="col-span-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                          <div className="min-w-0 flex-1">
+                            Model ID「{llmDraft.model.trim()}」不在该端点返回的模型列表里（仍可保存）：
+                            <span className="ml-1 font-mono text-[10px] text-amber-300/90">
+                              {probeModelMismatch.slice(0, 6).join(' / ')}
+                              {probeModelMismatch.length > 6 ? ' …' : ''}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    {probeResult && (
+                      <div className="col-span-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                        <div className="flex items-start gap-2">
+                          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="font-semibold">
+                              {probeResult.detected?.context_window != null
+                                ? `已识别：窗口 ${probeResult.detected.context_window}（${probeResult.detected.source_field ?? '—'}）`
+                                : '端点已连通，但未探测到上下文窗口（可手动填写）'}
+                            </div>
+                            <div className="font-mono text-[10px] opacity-80">
+                              可用模型 {probeResult.models.length} 个
+                              {probeResult.models.length > 0
+                                ? `：${probeResult.models.slice(0, 4).join(' / ')}${
+                                    probeResult.models.length > 4 ? ' …' : ''
+                                  }`
+                                : ''}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -1503,8 +1657,7 @@ function AgentModelTab({
         if (
           !custom ||
           ((custom.system_prompt === undefined || custom.system_prompt === role.default_system_prompt) &&
-            (custom.temperature === undefined || custom.temperature === role.default_temperature) &&
-            (custom.max_tokens === undefined || custom.max_tokens === role.default_max_tokens))
+            (custom.temperature === undefined || custom.temperature === role.default_temperature))
         ) {
           roleParamsPayload[role.role_id] = null
         } else {
@@ -1536,7 +1689,10 @@ function AgentModelTab({
         <div className="mb-1.5 flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-ink-900">能力分组批量映射与全局兜底</span>
           <span className="text-[10px] text-ink-500">
-            可按分组一键设定模型，并可对下方每个子 Agent 单独微调 System Prompt / Temperature / Max Tokens
+            可按分组一键设定模型，并可对下方每个子 Agent 单独微调 System Prompt / Temperature
+          </span>
+          <span className="w-full text-[10px] text-ink-500">
+            输出上限由 LLM 端点决定，不再按角色设置
           </span>
         </div>
         <div className="grid grid-cols-4 gap-2">
@@ -1623,11 +1779,9 @@ function AgentModelTab({
                   const custom = paramDraft[role.role_id] ?? {}
                   const currentPrompt = custom.system_prompt ?? role.default_system_prompt
                   const currentTemp = custom.temperature ?? role.default_temperature
-                  const currentTokens = custom.max_tokens ?? role.default_max_tokens
                   const isCustom =
                     currentPrompt !== role.default_system_prompt ||
-                    currentTemp !== role.default_temperature ||
-                    currentTokens !== role.default_max_tokens
+                    currentTemp !== role.default_temperature
                   const isOpen = expandedRole === role.role_id
                   const selectedBinding = draft[role.role_id] ?? ''
                   const isConfiguredDisabled =
@@ -1711,7 +1865,6 @@ function AgentModelTab({
                                     [role.role_id]: {
                                       system_prompt: role.default_system_prompt,
                                       temperature: role.default_temperature,
-                                      max_tokens: role.default_max_tokens,
                                     },
                                   }))
                                 }
@@ -1734,47 +1887,25 @@ function AgentModelTab({
                               }
                             />
                           </div>
-                          <div className="grid grid-cols-2 gap-3">
-                            <div>
-                              <label className="label">Temperature ({currentTemp})</label>
-                              <input
-                                className="w-full accent-sky-400"
-                                type="range"
-                                min={0}
-                                max={1.5}
-                                step={0.05}
-                                value={currentTemp}
-                                onChange={(event) =>
-                                  setParamDraft((prev) => ({
-                                    ...prev,
-                                    [role.role_id]: {
-                                      ...prev[role.role_id],
-                                      temperature: Number(event.target.value),
-                                    },
-                                  }))
-                                }
-                              />
-                            </div>
-                            <div>
-                              <label className="label">Max Tokens</label>
-                              <input
-                                className="input font-mono text-[11px]"
-                                type="number"
-                                min={128}
-                                max={32768}
-                                step={128}
-                                value={currentTokens}
-                                onChange={(event) =>
-                                  setParamDraft((prev) => ({
-                                    ...prev,
-                                    [role.role_id]: {
-                                      ...prev[role.role_id],
-                                      max_tokens: Number(event.target.value) || 2048,
-                                    },
-                                  }))
-                                }
-                              />
-                            </div>
+                          <div>
+                            <label className="label">Temperature ({currentTemp})</label>
+                            <input
+                              className="w-full accent-sky-400"
+                              type="range"
+                              min={0}
+                              max={1.5}
+                              step={0.05}
+                              value={currentTemp}
+                              onChange={(event) =>
+                                setParamDraft((prev) => ({
+                                  ...prev,
+                                  [role.role_id]: {
+                                    ...prev[role.role_id],
+                                    temperature: Number(event.target.value),
+                                  },
+                                }))
+                              }
+                            />
                           </div>
                         </div>
                       )}

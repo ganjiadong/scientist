@@ -1501,7 +1501,6 @@ function ModelAndPromptPanel({
   const [editingRoleId, setEditingRoleId] = useState<string | null>(null)
   const [promptDraft, setPromptDraft] = useState('')
   const [tempDraft, setTempDraft] = useState(0.3)
-  const [maxTokensDraft, setMaxTokensDraft] = useState(2048)
 
   const openEditor = (item: AgentRoleBindingView) => {
     if (editingRoleId === item.role_id) {
@@ -1511,7 +1510,6 @@ function ModelAndPromptPanel({
     setEditingRoleId(item.role_id)
     setPromptDraft(item.system_prompt)
     setTempDraft(item.temperature)
-    setMaxTokensDraft(item.max_tokens)
   }
 
   const effectiveByRole = new Map(detail.agent_models.map((item) => [item.role_id, item]))
@@ -1676,7 +1674,7 @@ function ModelAndPromptPanel({
                               onChange={(e) => setPromptDraft(e.target.value)}
                             />
                           </div>
-                          <div className="grid grid-cols-2 gap-1.5">
+                          <div>
                             <label className="block">
                               <span className="text-[10px] text-ink-500">Temperature</span>
                               <input
@@ -1689,18 +1687,9 @@ function ModelAndPromptPanel({
                                 onChange={(e) => setTempDraft(Number(e.target.value))}
                               />
                             </label>
-                            <label className="block">
-                              <span className="text-[10px] text-ink-500">Max Tokens</span>
-                              <input
-                                type="number"
-                                step={128}
-                                min={128}
-                                max={32768}
-                                className="input !py-0.5 font-mono text-[10px]"
-                                value={maxTokensDraft}
-                                onChange={(e) => setMaxTokensDraft(Number(e.target.value))}
-                              />
-                            </label>
+                            <div className="mt-1 text-[10px] text-ink-500">
+                              输出上限由 LLM 端点决定，不再按角色设置
+                            </div>
                           </div>
                           <div className="flex items-center justify-end gap-1.5">
                             <button
@@ -1722,7 +1711,6 @@ function ModelAndPromptPanel({
                                 onSavePromptOverride(item.role_id, {
                                   system_prompt: promptDraft,
                                   temperature: tempDraft,
-                                  max_tokens: maxTokensDraft,
                                 })
                                 setEditingRoleId(null)
                               }}

@@ -11,6 +11,7 @@ import { WorkspaceFileError } from './server/fileStore'
 import { testLlmConnectivity } from './server/llmClient'
 import { DynamicIpFilter } from './server/security'
 import { HttpError, REDACTED_MARKER, ScientistStore } from './server/store'
+import { probeEndpointModels } from './server/llm/probe'
 import { isApprovalChoice } from './server/policy/approvals'
 import { DockerSocketClient } from './server/terminal/dockerSocket'
 import type { OpenTerminalResult, TerminalError } from './server/terminal/session'
@@ -173,9 +174,68 @@ function createApiRouter(): express.Router {
     }
   })
 
-  router.put('/config/llm-profiles/:name', (req, res) => {
-    const saved = store.saveProfile(req.params.name, req.body ?? {})
-    res.json(saved)
+  router.put('/config/llm-profiles/:name', async (req, res, next) => {
+    try {
+      // 保存时若窗口未填会**自动探测** `{base_url}/models` 回填（探测失败不影响保存）
+      const saved = await store.saveProfile(req.params.name, req.body ?? {})
+      res.json(saved)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  /**
+   * 端点能力探测（前端「探测」按钮）：顺带回填表单里的 `context_window`。
+   *
+   * 请求：`{ base_url, model?, api_key?, name? }`
+   * - `api_key` 缺省（或传了脱敏标记）→ 用同名 / 同 base_url 的已存端点的 key；
+   * - `base_url` / `model` 缺省 → 用该端点已存的。
+   *
+   * 响应（成功 200）：`{ ok: true, base_url, model, models: string[], detected, context_window, source_field }`
+   * 响应（失败）：缺 `base_url` → 400 `{ detail }`；端点探测失败 → 502 `{ detail, ok: false, error, models: [] }`
+   */
+  router.post('/config/llm-profiles/probe', async (req, res, next) => {
+    try {
+      const body = req.body ?? {}
+      const requested = String(body.base_url ?? '').trim()
+      const byName = body.name ? store.getRawProfile(String(body.name)) : undefined
+      const stored =
+        byName ??
+        (requested
+          ? (store
+              .listProfiles()
+              .map((p) => store.getRawProfile(p.name))
+              .find((p) => p && p.base_url.trim() === requested) ?? undefined)
+          : undefined)
+      let apiKey = body.api_key !== undefined ? String(body.api_key) : ''
+      if ((!apiKey || apiKey === REDACTED_MARKER) && stored) apiKey = stored.raw_api_key
+      const baseUrl = requested || String(stored?.base_url ?? '').trim()
+      const model = String(body.model ?? stored?.model ?? '').trim()
+      if (!baseUrl) throw new HttpError(400, 'base_url 不能为空：探测需要端点地址（如 http://host:8000/v1）')
+      const probe = await probeEndpointModels({ base_url: baseUrl, api_key: apiKey, model })
+      if (!probe.ok) {
+        res.status(502).json({
+          ok: false,
+          detail: `端点探测失败：${probe.error ?? '未知错误'}`,
+          error: probe.error ?? '未知错误',
+          base_url: baseUrl,
+          model,
+          models: [],
+        })
+        return
+      }
+      res.json({
+        ok: true,
+        base_url: baseUrl,
+        model,
+        models: probe.models,
+        detected: probe.detected ?? null,
+        context_window: probe.detected?.context_window ?? null,
+        source_field: probe.detected?.source_field ?? null,
+      })
+    } catch (err) {
+      next(err)
+    }
   })
 
   router.patch('/config/llm-profiles/:name/enabled', (req, res) => {

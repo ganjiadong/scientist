@@ -267,10 +267,15 @@ export interface ResolvedRoleExecution {
   context_window?: number | null
   /**
    * 端点级输出上限（`LlmProfile.max_tokens`；`null` = 未设置）。
-   * 注意：`binding.max_tokens` 已经是**按优先级链解析后**的值（step > 端点 > 角色 > 4096）；
+   * 注意：`binding.max_tokens` 是**解析后**的视图值（`0` = 不额外限制 = 窗口余量）；
    * 这里给的是端点原值，只用于日志/观测，不参与收敛。
    */
   max_tokens?: number | null
+  /**
+   * 流水线级覆盖（`prompt_overrides.<role>.max_tokens`；`null` = 没覆盖）。
+   * 只有它才该进 `AgentStepInput.maxTokens`（高级逃生口），**角色 front-matter 不参与**。
+   */
+  step_max_tokens?: number | null
 }
 
 export interface ContainerHookAction {
@@ -2757,14 +2762,14 @@ export class PipelineEngine {
     const stepExecTaskIds: string[] = []
     /** R3 通道 A：exec 边界的完整日志（task_id → 全文，非截断尾巴） */
     const execLogs = new Map<string, string>()
-    const { binding, llmConfig, fallbacks, context_window, max_tokens } =
+    const { binding, llmConfig, fallbacks, context_window, max_tokens, step_max_tokens } =
       this.hooks.resolveRoleExecution(roleId, run.overrides, run.prompt_overrides)
     /** R5（§3.2）：窗口来自 `LlmProfile.context_window`，缺省 128000（不写死） */
     const contextWindow =
       typeof context_window === 'number' && context_window > 0 ? context_window : null
     /**
-     * 端点级输出上限（`LlmProfile.max_tokens`）。`binding.max_tokens` 已经按
-     * step > 端点 > 角色 > 4096 解析过，这里只为了把「端点原值」写进日志便于排查。
+     * 端点级输出上限（`LlmProfile.max_tokens`）。`binding.max_tokens` 是解析后的视图值
+     * （`0` = 不额外限制 = 窗口余量），这里只为了把「端点原值」写进日志便于排查。
      */
     const endpointMaxTokens =
       typeof max_tokens === 'number' && max_tokens >= 1 ? max_tokens : null
@@ -2787,9 +2792,13 @@ export class PipelineEngine {
         ') · temp=' +
         binding.temperature +
         ' · max_tokens=' +
-        binding.max_tokens +
+        (binding.max_tokens >= 1 ? binding.max_tokens : 'auto(窗口余量)') +
         '（端点=' +
         (endpointMaxTokens ?? '未设置') +
+        ' · 流水线覆盖=' +
+        (typeof step_max_tokens === 'number' && step_max_tokens >= 1
+          ? step_max_tokens
+          : '无') +
         '）' +
         ' · group=' +
         binding.group +
@@ -3250,7 +3259,8 @@ export class PipelineEngine {
           : { ok: false, error: result.error ?? '声明校验未通过' }
       },
       temperature: binding.temperature,
-      maxTokens: binding.max_tokens,
+      // 只有流水线级覆盖（`prompt_overrides`）才走这条；端点值随 `cfg` 走，角色值不参与
+      maxTokens: step_max_tokens ?? undefined,
       onToken: (piece) => {
         tokenBuf += piece
         flushTokenBuf(false)
@@ -4020,7 +4030,8 @@ export class PipelineEngine {
       ...(input.exec ? { exec: input.exec } : {}),
       ...(input.share ? { share: input.share } : {}),
       temperature: binding.temperature,
-      maxTokens: binding.max_tokens,
+      // 同 runLiveStep：只有流水线级覆盖才进 `AgentStepInput.maxTokens`
+      maxTokens: resolved.step_max_tokens ?? undefined,
       ...(this.hooks.agentLlmCall ? { llmCall: this.hooks.agentLlmCall } : {}),
       tokenBudget,
       onEvent: (event) => {
@@ -4690,7 +4701,7 @@ export class PipelineEngine {
               currentStage,
               currentRole,
               'error',
-              '[修复指引] 该角色 max_tokens 不足导致输出被截断，请调高 max_tokens 后重试该步骤',
+              '[修复指引] 端点输出上限（max_tokens）不足导致输出被截断：请在配置中心把该 LLM 端点的 max_tokens / context_window 调大后重试（角色 front-matter 不再参与）',
             )
           }
         }

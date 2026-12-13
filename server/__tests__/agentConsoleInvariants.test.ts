@@ -36,6 +36,10 @@ const workbenchPagePath = new URL(
   '../../frontend/src/pages/ExperimentWorkbenchPage.tsx',
   import.meta.url,
 )
+const configCenterPagePath = new URL(
+  '../../frontend/src/pages/ConfigCenterPage.tsx',
+  import.meta.url,
+)
 
 function read(path: URL): string {
   return readFileSync(path, 'utf8')
@@ -252,4 +256,31 @@ test('ExperimentWorkbenchPage：右栏三页签含交互终端与 Agent 控制�
   assert.match(src, /<AgentConsolePanel\s+projectId=/, 'Agent 页签应按 projectId 列会话')
   assert.equal(src.includes('LeftTab'), true, '左栏页签不应被删')
   assert.equal(src.includes('TerminalLogViewer'), true, '任务日志页签不应被删')
+})
+
+test('配置中心：端点上下文窗口可编辑 + 探测按钮，且不再按角色设置 max_tokens', () => {
+  const src = read(configCenterPagePath)
+  assert.equal(src.includes('probeLlmProfile'), true, '端点表单应调用探测接口')
+  assert.equal(src.includes('contextWindowText'), true, 'context_window 应为可编辑草稿')
+  assert.equal(src.includes('已识别：窗口'), true, '探测成功应展示「已识别：窗口 ...」')
+  assert.equal(src.includes('out 自动'), true, '未设置 max_tokens 应显示 out 自动')
+  assert.equal(src.includes('由角色配置决定'), false, '不应再有「由角色配置决定」的旧文案')
+  assert.equal(
+    src.includes('输出上限由 LLM 端点决定，不再按角色设置'),
+    true,
+    '应说明按角色 max_tokens 入口已移除',
+  )
+  assert.equal(
+    src.includes('max_tokens: Number(event.target.value)'),
+    false,
+    '不应再有按角色的 max_tokens 输入',
+  )
+
+  const pipeline = read(pipelinePagePath)
+  assert.equal(pipeline.includes('maxTokensDraft'), false, '流水线弹窗不应再覆盖 max_tokens')
+  assert.equal(
+    pipeline.includes('输出上限由 LLM 端点决定'),
+    true,
+    '流水线弹窗应提示输出上限由端点决定',
+  )
 })

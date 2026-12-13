@@ -9,7 +9,11 @@
  * 2. **模型自停是正常结束路径**，`submit_result` / `finish` 只是更可靠的交付方式
  */
 import { addUsage, callLlm, emptyUsage, extractJsonObject, isAbortError } from '../llm/index'
-import { resolveOutputMaxTokens } from '../llm/maxTokens'
+import {
+  clampOutputMaxTokens,
+  describeOutputMaxTokens,
+  resolveOutputMaxTokensWithSource,
+} from '../llm/maxTokens'
 import type { LlmResult } from '../llm/types'
 import type {
   AgentEvent,
@@ -44,7 +48,6 @@ import type { PolicyDecision, RegisteredTool, ToolResult } from './types'
 import { LAYER_TITLES } from '../context/assemble'
 import { withGlobalGate } from './concurrency'
 import {
-  clampOutputTokens,
   createTokenBudget,
   estimateTokensWithCalibration,
   recordActualUsage,
@@ -605,17 +608,20 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
   const startedAt = Date.now()
   const temperature = input.temperature ?? role.temperature
   /**
-   * 输出上限优先级（高 → 低，单点真相 `llm/maxTokens.ts::resolveOutputMaxTokens`）：
-   * 1. `input.maxTokens`（per-step 覆盖，流水线 `prompt_overrides` 走这里）
+   * 输出上限链（高 → 低，单点真相 `llm/maxTokens.ts::resolveOutputMaxTokensWithSource`）：
+   * 1. `input.maxTokens`（流水线级覆盖，可选高级项；**角色不该用它**）
    * 2. 端点 profile 的 `max_tokens`（随 `cfg` 走）
-   * 3. 角色 front-matter 的 `max_tokens`
-   * 4. 兜底 4096
+   * 3. 都没有 → `null` = 不额外限制，由 `clampOutputMaxTokens` 用「窗口 − prompt − 256」封顶
+   *
+   * 角色 front-matter / `role_params` 的 `max_tokens` **已从解析链摘除**（字段保留但不读）：
+   * 输出上限是模型能力属性，31 个角色各写一个值只会漂移。
    */
-  const maxTokens = resolveOutputMaxTokens({
+  const resolvedMaxTokens = resolveOutputMaxTokensWithSource({
     step_max_tokens: input.maxTokens,
     endpoint_max_tokens: input.cfg?.max_tokens,
-    role_max_tokens: role.max_tokens,
   })
+  const maxTokens = resolvedMaxTokens.value
+  console.log('[llm] max_tokens=%s', describeOutputMaxTokens(resolvedMaxTokens))
 
   const historySeed = sanitizeHistorySeed(input.historySeed)
   const history: ChatMessageInput[] = [
@@ -645,7 +651,11 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
   let claimFailures = 0
   /** R2B：宿主已接受的阻塞声明 */
   let blockedRequest: { reason: string; needs: string } | null = null
-  /** R5：本步上下文预算与压缩计数（两级压缩 + get_context_remaining 的数据来源） */
+  /**
+   * R5：本步上下文预算与压缩计数（两级压缩 + get_context_remaining 的数据来源）。
+   * `reserve_output = null`（端点没配上限）时按 0 预留：输入预算给满窗口，
+   * 输出侧的实际上限由下面每轮的 `clampOutputMaxTokens` 用窗口余量算。
+   */
   const tokenBudget = input.tokenBudget ?? createTokenBudget({ reserve_output: maxTokens })
   let compactions = 0
 
@@ -835,9 +845,9 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
     emit({ type: 'agent_turn_started', turn, history_bytes: historyBytes(history) })
 
     // 输出上限不能超过「窗口 - 当前 prompt」，否则 OpenAI 兼容服务端会直接 400。
-    // 端点/角色可以配到 262144（256k），实际请求按窗口余量收敛；模型真有 256k 窗口时
-    // 把该端点的 `context_window`（或 PAPER_FACTORY_DEFAULT_CONTEXT_WINDOW）调大即可原样放行。
-    const requestMaxTokens = clampOutputTokens(
+    // `maxTokens === null`（端点没配）= 不额外限制 → 直接用窗口余量；
+    // 有显式值时按窗口余量封顶（模型真有 256k 窗口时把该端点的 `context_window` 调大即可原样放行）。
+    const requestMaxTokens = clampOutputMaxTokens(
       maxTokens,
       tokenBudget.window,
       estimateHistoryTokens(history),
@@ -879,7 +889,7 @@ export async function runAgentStep(input: AgentStepInput): Promise<AgentStepResu
     if (res.finish_reason === 'length' || res.truncated) {
       return fail(
         'budget',
-        '模型输出被截断（finish_reason=length）：请拆分任务或提高该角色 max_tokens',
+        '模型输出被截断（finish_reason=length）：请拆分任务，或在配置中心给该 LLM 端点设置更大的 max_tokens / context_window（输出上限由端点决定，角色 front-matter 不再参与）',
       )
     }
 

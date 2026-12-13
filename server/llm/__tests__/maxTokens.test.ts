@@ -1,36 +1,38 @@
 /**
- * 端点级输出上限（`llm_profiles.max_tokens`）· 解析优先级 + 收敛
+ * 端点级输出上限（`llm_profiles.max_tokens`）· 两级解析链 + 窗口余量收敛
  *
- * 锁死三件事：
- * 1. 优先级链：`AgentStepInput.maxTokens` > 端点 profile > 角色 front-matter > 4096；
- * 2. 端点的值一定要走 `clampOutputTokens(requested, window, promptTokens)` 收敛
- *    （窗口取该端点 `context_window`），否则 OpenAI 兼容服务端会 400；
- * 3. 收敛不改既有行为：配置值小于余量时原样放行。
+ * 锁死四件事：
+ * 1. 解析链只有两级：`AgentStepInput.maxTokens`（流水线级覆盖，高级项）> 端点 profile；
+ *    都没有 → `null`（= 不额外限制），**不再有 4096 兜底**；
+ * 2. 角色 front-matter / `role_params` 的 `max_tokens` **不参与解析**（即便塞进来也不读）；
+ * 3. 真正发给服务端的值一定过 `clampOutputMaxTokens(resolved, window, promptTokens)`
+ *    （= `clampOutputTokens`），窗口取该端点 `context_window`，否则 OpenAI 兼容服务端会 400；
+ * 4. 端点没设 `max_tokens` 时，请求上限就是「窗口 − prompt − 256」。
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { buildInstructionMessage, buildSystemPrompt, estimateHistoryTokens, runAgentStep } from '../../agent/agentLoop'
 import { resolveStepTools } from '../../agent/tools/registry'
-import { resetCalibration } from '../../context/tokens'
-import { createTokenBudget } from '../../context/tokens'
+import { clampOutputTokens, createTokenBudget, resetCalibration } from '../../context/tokens'
 import { FAKE_CFG, makeFakeLlm, makeRole, makeStepInput, makeTempWorkspace } from '../../agent/__tests__/helpers'
 import {
   asOutputTokenLimit,
-  DEFAULT_MAX_OUTPUT_TOKENS,
+  clampOutputMaxTokens,
+  describeOutputMaxTokens,
   MAX_OUTPUT_TOKENS_LIMIT,
   resolveOutputMaxTokens,
+  resolveOutputMaxTokensWithSource,
+  WINDOW_ROOM_OUTPUT_TOKENS,
 } from '../maxTokens'
 
 // ---------------------------------------------------------------------------
-// 纯函数：优先级链
+// 纯函数：两级链
 // ---------------------------------------------------------------------------
 
-test('resolveOutputMaxTokens：端点值覆盖角色 front-matter 值', () => {
-  assert.equal(
-    resolveOutputMaxTokens({ endpoint_max_tokens: 262144, role_max_tokens: 4096 }),
-    262144,
-  )
+test('resolveOutputMaxTokens：端点值原样透出', () => {
+  assert.equal(resolveOutputMaxTokens({ endpoint_max_tokens: 262144 }), 262144)
+  assert.equal(resolveOutputMaxTokens({ endpoint_max_tokens: 8192 }), 8192)
 })
 
 test('resolveOutputMaxTokens：AgentStepInput.maxTokens 覆盖端点值', () => {
@@ -38,24 +40,49 @@ test('resolveOutputMaxTokens：AgentStepInput.maxTokens 覆盖端点值', () => 
     resolveOutputMaxTokens({
       step_max_tokens: 8192,
       endpoint_max_tokens: 262144,
-      role_max_tokens: 4096,
     }),
     8192,
   )
+  // 端点没设时 step 也是唯一来源
+  assert.equal(resolveOutputMaxTokens({ step_max_tokens: 4096 }), 4096)
 })
 
-test('resolveOutputMaxTokens：端点未设置 → 落到角色 front-matter 值', () => {
-  assert.equal(resolveOutputMaxTokens({ endpoint_max_tokens: null, role_max_tokens: 2048 }), 2048)
-  assert.equal(resolveOutputMaxTokens({ role_max_tokens: 2048 }), 2048)
-})
-
-test('resolveOutputMaxTokens：都没有 → 兜底 4096', () => {
-  assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 4096)
-  assert.equal(resolveOutputMaxTokens({}), 4096)
+test('resolveOutputMaxTokens：端点未设置 → null（不再 4096 兜底）', () => {
+  assert.equal(resolveOutputMaxTokens({ endpoint_max_tokens: null }), null)
+  assert.equal(resolveOutputMaxTokens({}), null)
   assert.equal(
-    resolveOutputMaxTokens({ step_max_tokens: null, endpoint_max_tokens: null, role_max_tokens: null }),
-    4096,
+    resolveOutputMaxTokens({ step_max_tokens: null, endpoint_max_tokens: null }),
+    null,
   )
+})
+
+test('resolveOutputMaxTokens：角色级 max_tokens 即便传进来也不影响结果（已摘出链路）', () => {
+  // 类型上已经没有 `role_max_tokens`；这里显式用 `as never` 模拟「老调用点还塞着」的情形
+  const legacy = { endpoint_max_tokens: null, role_max_tokens: 4096 } as never
+  assert.equal(resolveOutputMaxTokens(legacy), null)
+  const legacyOverEndpoint = {
+    endpoint_max_tokens: 262144,
+    role_max_tokens: 512,
+  } as never
+  assert.equal(resolveOutputMaxTokens(legacyOverEndpoint), 262144)
+})
+
+test('resolveOutputMaxTokensWithSource：来源用于日志口径', () => {
+  assert.deepEqual(resolveOutputMaxTokensWithSource({ endpoint_max_tokens: 262144 }), {
+    value: 262144,
+    source: 'endpoint',
+  })
+  assert.deepEqual(
+    resolveOutputMaxTokensWithSource({ step_max_tokens: 8192, endpoint_max_tokens: 262144 }),
+    { value: 8192, source: 'step' },
+  )
+  assert.deepEqual(resolveOutputMaxTokensWithSource({}), { value: null, source: 'auto' })
+})
+
+test('describeOutputMaxTokens：auto(窗口余量) / 端点 / 流水线覆盖', () => {
+  assert.equal(describeOutputMaxTokens({ value: null, source: 'auto' }), 'auto(窗口余量)')
+  assert.equal(describeOutputMaxTokens({ value: 262144, source: 'endpoint' }), '262144(端点)')
+  assert.equal(describeOutputMaxTokens({ value: 8192, source: 'step' }), '8192(流水线覆盖)')
 })
 
 test('asOutputTokenLimit：非法值一律当「未设置」（0 / 负数 / 非数字 / NaN）', () => {
@@ -73,7 +100,30 @@ test('asOutputTokenLimit：非法值一律当「未设置」（0 / 负数 / 非�
 })
 
 // ---------------------------------------------------------------------------
-// agentLoop 集成：端点值真的进到 `llm(...)` 的 maxTokens
+// 收敛：窗口余量才是实际上限
+// ---------------------------------------------------------------------------
+
+test('clampOutputTokens：窗口 262144、端点无 max_tokens（null）→ 262144 − prompt − 256', () => {
+  const prompt = 2000
+  const expected = 262144 - prompt - 256
+  // null = 不额外限制 → 直接吃窗口余量
+  assert.equal(clampOutputMaxTokens(null, 262144, prompt), expected)
+  // 同一口径：占位值交给 clampOutputTokens 也是同一个数
+  assert.equal(clampOutputTokens(WINDOW_ROOM_OUTPUT_TOKENS, 262144, prompt), expected)
+  // undefined 与非法值同样按「不额外限制」处理
+  assert.equal(clampOutputMaxTokens(undefined, 262144, prompt), expected)
+  assert.equal(clampOutputMaxTokens(0, 262144, prompt), expected)
+})
+
+test('clampOutputMaxTokens：有显式值时按窗口余量封顶，够用时原样放行', () => {
+  assert.equal(clampOutputMaxTokens(262144, 128000, 2000), 128000 - 2000 - 256)
+  assert.equal(clampOutputMaxTokens(5000, 128000, 2000), 5000)
+  // 余量不足 → 退到下限，不产生 0 / 负数
+  assert.equal(clampOutputMaxTokens(null, 128000, 127900), 512)
+})
+
+// ---------------------------------------------------------------------------
+// agentLoop 集成：真正进到 `llm(...)` 的 maxTokens
 // ---------------------------------------------------------------------------
 
 /** 复算 agentLoop 首轮请求时的 prompt 估算（同一把尺：estimateHistoryTokens） */
@@ -103,7 +153,7 @@ test('agentLoop：端点 max_tokens=262144 + context_window=128000 → 收敛成
   }
 })
 
-test('agentLoop：端点值覆盖角色 front-matter 的 max_tokens（4096 → 5000 原样放行）', async () => {
+test('agentLoop：端点值 5000 原样放行（不再受角色 front-matter 影响）', async () => {
   resetCalibration()
   const temp = makeTempWorkspace({})
   try {
@@ -137,7 +187,7 @@ test('agentLoop：AgentStepInput.maxTokens 覆盖端点值', async () => {
   }
 })
 
-test('agentLoop：端点未设置 → 沿用角色 front-matter 值', async () => {
+test('agentLoop：端点未设置 → 窗口余量（角色 front-matter 的 2048 不参与）', async () => {
   resetCalibration()
   const temp = makeTempWorkspace({})
   try {
@@ -145,9 +195,13 @@ test('agentLoop：端点未设置 → 沿用角色 front-matter 值', async () =
     const input = makeStepInput(temp, llm, {
       role: makeRole({ max_tokens: 2048 }),
       cfg: { ...FAKE_CFG },
+      tokenBudget: createTokenBudget({ window: 262144 }),
     })
+    const prompt = promptTokensOf(input)
     await runAgentStep(input)
-    assert.equal(llm.options[0]?.maxTokens, 2048)
+    const sent = llm.options[0]?.maxTokens
+    assert.notEqual(sent, 2048, '角色 front-matter 的 max_tokens 不能再生效')
+    assert.equal(sent, 262144 - prompt - 256)
   } finally {
     temp.cleanup()
   }

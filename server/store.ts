@@ -96,6 +96,7 @@ import { DiskFileWorkspace, WorkspaceFileError } from './fileStore'
 import { GpuMonitor } from './gpuMonitor'
 import { type LlmCallConfig } from './llmClient'
 import { asOutputTokenLimit, MAX_OUTPUT_TOKENS_LIMIT, resolveOutputMaxTokens } from './llm/maxTokens'
+import { detectContextWindowForModel, probeEndpointModels } from './llm/probe'
 import {
   ensureStorageLayout,
   getDataDir,
@@ -221,7 +222,7 @@ export class HttpError extends Error {
  * 端点 `max_tokens` 的保存校验（`PUT /api/v1/config/llm-profiles/:name` 的入参门）。
  *
  * - `undefined`：本次没提交 → 沿用旧值（不动库里的列）
- * - `null` / `''`：显式清除 → `null`（= 未设置，运行时回退角色值 / 4096）
+ * - `null` / `''`：显式清除 → `null`（= 未设置，运行时按「窗口余量」封顶）
  * - 其余必须是 **≥1 的整数**，且不超过 `MAX_OUTPUT_TOKENS_LIMIT`（4_000_000，防手滑）；
  *   `0` / 负数 / `'abc'` / 超上限 → `HttpError(400)`
  *
@@ -248,6 +249,22 @@ export function normalizeProfileMaxTokens(raw: unknown): number | null | undefin
     )
   }
   return value
+}
+
+/**
+ * `context_window` 的宽松读数：只认「有效正整数」，其余（undefined / null / 0 /
+ * 负数 / 非数字字符串）一律当「没填」。保存路径用它判断「要不要自动探测」。
+ */
+export function asPositiveWindow(raw: unknown): number | null {
+  const n =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw.trim())
+        : Number.NaN
+  if (!Number.isFinite(n)) return null
+  const floored = Math.floor(n)
+  return floored >= 1 ? floored : null
 }
 
 export class ScientistStore {
@@ -2629,7 +2646,8 @@ export class ScientistStore {
       historySeed: ctx.historySeed,
       sessionId: session.id,
       temperature: resolved.binding.temperature,
-      maxTokens: resolved.binding.max_tokens,
+      // 只有流水线级覆盖才进这里；端点值随 `cfg` 走（见 llm/maxTokens.ts 的两级链）
+      maxTokens: resolved.step_max_tokens ?? undefined,
     }
   }
 
@@ -2785,7 +2803,7 @@ export class ScientistStore {
       ...(typeof p.context_window === 'number' && p.context_window > 0
         ? { context_window: p.context_window }
         : {}),
-      // 端点级输出上限（`null` = 未设置 → 运行时回退角色 front-matter / 4096）
+      // 端点级输出上限（`null` = 未设置 → 运行时按「窗口余量」封顶）
       max_tokens: asOutputTokenLimit(p.max_tokens),
     }
   }
@@ -2794,7 +2812,17 @@ export class ScientistStore {
     return this.profiles.get(name)
   }
 
-  saveProfile(name: string, payload: LLMProfilePayload): LLMProfileView {
+  /**
+   * 保存端点，并在「用户没填 `context_window` 且旧记录也没有」时**自动探测**
+   * `{base_url}/models` 回填（vLLM `max_model_len` / LM Studio `max_context_length` /
+   * 部分网关 `context_length`，见 `llm/probe.ts`）。
+   *
+   * 三条硬口径：
+   * 1. 用户显式给了 `context_window` → **绝不覆盖**（也不探测）；
+   * 2. 旧记录已有有效值 → 沿用，不探测（避免每次保存都打端点）；
+   * 3. 探测失败 → 保存照常成功，`context_window` 保持未设置（运行期由 128000 / 环境变量兜底）。
+   */
+  async saveProfile(name: string, payload: LLMProfilePayload): Promise<LLMProfileView> {
     const cleanName = name.trim()
     if (!cleanName) throw new HttpError(422, 'Profile 名称不能为空')
     const existing = this.profiles.get(cleanName)
@@ -2804,23 +2832,29 @@ export class ScientistStore {
     if (payload.api_key !== undefined && payload.api_key !== REDACTED_MARKER) {
       nextKey = payload.api_key.trim()
     }
+    const nextBaseUrl = payload.base_url ?? existing?.base_url ?? ''
+    const nextModel = payload.model ?? existing?.model ?? ''
+    /**
+     * R5（§3.2）：上下文窗口。优先级：用户显式值 > 已有值 > **自动探测**。
+     * 无效口径（0 / 负数 / 非数字）一律当「没填」。
+     */
+    let contextWindow =
+      asPositiveWindow(payload.context_window) ?? asPositiveWindow(existing?.context_window)
+    if (contextWindow === null) {
+      contextWindow = await this.detectProfileContextWindow(nextBaseUrl, nextKey, nextModel)
+    }
     const updated: StoredProfile = {
       name: cleanName,
       provider: payload.provider ?? existing?.provider ?? 'openai',
-      base_url: payload.base_url ?? existing?.base_url ?? '',
+      base_url: nextBaseUrl,
       api_key: nextKey ? REDACTED_MARKER : '',
       has_api_key: Boolean(nextKey),
       raw_api_key: nextKey,
-      model: payload.model ?? existing?.model ?? '',
+      model: nextModel,
       http_proxy: payload.http_proxy ?? existing?.http_proxy ?? '',
       timeout_sec: payload.timeout_sec ?? existing?.timeout_sec ?? 120,
       extra_params: payload.extra_params ?? existing?.extra_params ?? {},
-      // R5（§3.2）：上下文窗口（配置中心可改；缺省沿用旧值 / 128000 由 engine 兜底）
-      ...(typeof payload.context_window === 'number' && payload.context_window > 0
-        ? { context_window: payload.context_window }
-        : existing?.context_window
-          ? { context_window: existing.context_window }
-          : {}),
+      ...(contextWindow !== null ? { context_window: contextWindow } : {}),
       // 端点级输出上限：`undefined` = 沿用旧值；`null` = 显式清除（未设置）
       max_tokens:
         requestedMaxTokens !== undefined
@@ -2831,6 +2865,33 @@ export class ScientistStore {
     this.profiles.set(cleanName, updated)
     this.db.upsertProfile(updated)
     return this.maskProfile(updated)
+  }
+
+  /**
+   * 保存路径的窗口自动探测：命中该模型**自己的**窗口 → 返回数字并打一行日志；
+   * 其它情况（端点没起来 / 没这个模型 / 没有窗口字段）→ `null`，**不抛也不阻塞保存**。
+   */
+  private async detectProfileContextWindow(
+    base_url: string,
+    api_key: string,
+    model: string,
+  ): Promise<number | null> {
+    const url = String(base_url ?? '').trim()
+    if (!url) return null
+    try {
+      const probe = await probeEndpointModels({ base_url: url, api_key, model })
+      const detected = probe.ok ? detectContextWindowForModel(probe, model) : null
+      if (!detected) return null
+      console.log(
+        '[llm] 自动识别 context_window=%d（%s）',
+        detected.context_window,
+        `${detected.model_id ?? model} · ${detected.source_field}`,
+      )
+      return detected.context_window
+    } catch {
+      // 探测器本身约定不抛；这里只做最后一道保险：任何意外都不影响保存
+      return null
+    }
   }
 
   setProfileEnabled(name: string, enabled: boolean): LLMProfileView {
@@ -3070,16 +3131,17 @@ export class ScientistStore {
     const temperature =
       sessionParam?.temperature ?? globalParam?.temperature ?? defaultTemp
     /**
-     * 输出上限优先级（高 → 低，单点真相在 `llm/maxTokens.ts::resolveOutputMaxTokens`）：
-     * 1. `sessionParam`（per-step / per-session 覆盖，流水线 `prompt_overrides`）→ `AgentStepInput.maxTokens`
+     * 输出上限链（高 → 低，单点真相在 `llm/maxTokens.ts::resolveOutputMaxTokens`）：
+     * 1. `sessionParam`（流水线级覆盖，`prompt_overrides`）→ `AgentStepInput.maxTokens`（高级逃生口）
      * 2. 端点 profile 的 `max_tokens`（配置中心「添加 / 编辑端点」填）
-     * 3. 配置中心 `role_params.max_tokens` / 角色 front-matter 的 `max_tokens`（历史回退值）
-     * 4. 兜底 4096
+     * 3. 都没有 → `null` = 不额外限制（实际请求由 `clampOutputTokens` 用窗口余量封顶）
+     *
+     * 配置中心 `role_params.max_tokens` / 角色 front-matter `max_tokens` **不再参与解析**
+     * （字段仍在文件与类型里，但这里不读 —— 输出上限是模型能力属性）。
      */
     const maxTokens = resolveOutputMaxTokens({
       step_max_tokens: sessionParam?.max_tokens,
       endpoint_max_tokens: profile?.max_tokens,
-      role_max_tokens: globalParam?.max_tokens ?? role?.default_max_tokens,
     })
 
     const promptOverridden = Boolean(
@@ -3087,8 +3149,7 @@ export class ScientistStore {
         (globalParam?.system_prompt && globalParam.system_prompt !== defaultPrompt) ||
         sessionParam?.temperature !== undefined ||
         globalParam?.temperature !== undefined ||
-        sessionParam?.max_tokens !== undefined ||
-        globalParam?.max_tokens !== undefined,
+        sessionParam?.max_tokens !== undefined,
     )
 
     const binding: AgentRoleBindingView = {
@@ -3106,7 +3167,9 @@ export class ScientistStore {
       fallback_reason: fallbackReason,
       system_prompt: systemPrompt,
       temperature,
-      max_tokens: maxTokens,
+      // `0` = 不额外限制（窗口余量）。（`AgentRoleBindingView.max_tokens` 是前端共享类型
+      // 的 `number`，暂不能改；解析侧的 `null` 在视图层用 0 编码，下游都按「0 → 不限制」处理。）
+      max_tokens: maxTokens ?? 0,
       prompt_overridden: promptOverridden,
     }
 
@@ -3121,8 +3184,10 @@ export class ScientistStore {
         typeof profile?.context_window === 'number' && profile.context_window > 0
           ? profile.context_window
           : null,
-      // 端点级输出上限（未收敛；`null` = 未设置 → `binding.max_tokens` 已按优先级链回落）
+      // 端点级输出上限（未收敛；`null` = 未设置 → 运行时按「窗口余量」封顶）
       max_tokens: asOutputTokenLimit(profile?.max_tokens),
+      // 流水线级覆盖（`prompt_overrides` 的 max_tokens；`null` = 没覆盖 → 走端点值）
+      step_max_tokens: asOutputTokenLimit(sessionParam?.max_tokens),
     }
   }
 

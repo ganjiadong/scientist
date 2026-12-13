@@ -1,12 +1,16 @@
 /**
- * 端点级输出上限（`llm_profiles.max_tokens`）· 落库 / 往返 / 校验 / 优先级链
+ * 端点级输出上限（`llm_profiles.max_tokens`）· 落库 / 往返 / 校验 / 解析链
  *
  * 覆盖四件事：
  * 1. profile 保存/读取往返（带 `max_tokens` 与不带两种）；重开 store（模拟重启）后仍在；
  * 2. 老库行（没有 `max_tokens` 列值）读出来是 `null`，行为等同今天；
  * 3. 保存校验：`0` / `-1` / `'abc'` / `5_000_000` → `HttpError(400)`；
- * 4. 解析优先级：端点值覆盖角色值；`prompt_overrides`（`AgentStepInput.maxTokens`）
- *    覆盖端点值；端点没设落到角色 front-matter；都没有 4096。
+ * 4. 解析链只剩两级：端点值 → `prompt_overrides`（`AgentStepInput.maxTokens`）；
+ *    都没有 → `binding.max_tokens = 0`（0 = 不额外限制 = 窗口余量，不再 4096 兜底），
+ *    且角色 front-matter / `role_params` 的 `max_tokens` **不再影响**结果。
+ *
+ * 注：`saveProfile` 现在是 async（保存时可能自动探测 `/models` 回填 `context_window`，
+ * 见 `profileContextWindowProbe.test.ts`），所以这里统一 `await`。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -50,10 +54,10 @@ function basePayload(extra: Record<string, unknown> = {}): Record<string, unknow
 // 1. 保存 / 读取往返
 // ---------------------------------------------------------------------------
 
-test('端点 max_tokens：保存后读取往返（带值）', () => {
+test('端点 max_tokens：保存后读取往返（带值）', async () => {
   const dir = makeDataDir()
   const store = new ScientistStore(dir)
-  const saved = store.saveProfile(
+  const saved = await store.saveProfile(
     'ep-256k',
     basePayload({ model: 'qwen-256k', max_tokens: 262144 }) as never,
   )
@@ -72,10 +76,10 @@ test('端点 max_tokens：保存后读取往返（带值）', () => {
   assert.equal(row?.context_window, 128000)
 })
 
-test('端点 max_tokens：保存后读取往返（不带值 = 未设置 null）', () => {
+test('端点 max_tokens：保存后读取往返（不带值 = 未设置 null）', async () => {
   const dir = makeDataDir()
   const store = new ScientistStore(dir)
-  const saved = store.saveProfile('ep-plain', basePayload() as never)
+  const saved = await store.saveProfile('ep-plain', basePayload() as never)
   assert.equal(saved.max_tokens, null)
   assert.equal(store.listProfiles().find((p) => p.name === 'ep-plain')?.max_tokens, null)
 
@@ -83,14 +87,14 @@ test('端点 max_tokens：保存后读取往返（不带值 = 未设置 null）'
   assert.equal(db.loadProfiles().find((r) => r.name === 'ep-plain')?.max_tokens, null)
 })
 
-test('端点 max_tokens：编辑时不清空已有值，显式 null 才清除', () => {
+test('端点 max_tokens：编辑时不清空已有值，显式 null 才清除', async () => {
   const store = new ScientistStore(makeDataDir())
-  store.saveProfile('ep-edit', basePayload({ max_tokens: 8192 }) as never)
+  await store.saveProfile('ep-edit', basePayload({ max_tokens: 8192 }) as never)
   // 不提交 max_tokens（老前端 / 局部更新）→ 沿用旧值
-  store.saveProfile('ep-edit', { model: 'fake-model-2' } as never)
+  await store.saveProfile('ep-edit', { model: 'fake-model-2' } as never)
   assert.equal(store.listProfiles().find((p) => p.name === 'ep-edit')?.max_tokens, 8192)
   // 显式 null → 清除（回到「未设置」）
-  const cleared = store.saveProfile('ep-edit', { max_tokens: null } as never)
+  const cleared = await store.saveProfile('ep-edit', { max_tokens: null } as never)
   assert.equal(cleared.max_tokens, null)
   assert.equal(store.listProfiles().find((p) => p.name === 'ep-edit')?.max_tokens, null)
 })
@@ -99,7 +103,7 @@ test('端点 max_tokens：编辑时不清空已有值，显式 null 才清除', 
 // 2. 向后兼容：老行没有 max_tokens 列值
 // ---------------------------------------------------------------------------
 
-test('端点 max_tokens：老 profile 行（无该列值）读出 null，不炸也不改默认行为', () => {
+test('端点 max_tokens：老 profile 行（无该列值）读出 null，不炸也不改默认行为', async () => {
   const dir = makeDataDir()
   const db = new PaperFactoryDb(path.join(dir, 'paper_factory.db'))
   // 模拟旧库直接写行（不含 max_tokens）——ensureColumn 补出来的列是 NULL
@@ -115,7 +119,7 @@ test('端点 max_tokens：老 profile 行（无该列值）读出 null，不炸�
   assert.ok(row, '老行必须能读出来')
   assert.equal(row.max_tokens, null)
 
-  // store 读路径同样给 null，且端点未设时 binding 回落到角色 front-matter（与今天一致）
+  // store 读路径同样给 null，且端点未设时 binding 给 `0`（= 不额外限制 = 窗口余量）
   const store = new ScientistStore(dir)
   assert.equal(store.listProfiles().find((p) => p.name === 'legacy')?.max_tokens, null)
   for (const p of store.listProfiles()) store.setProfileEnabled(p.name, false)
@@ -123,17 +127,22 @@ test('端点 max_tokens：老 profile 行（无该列值）读出 null，不炸�
   store.updateGlobalBindings({ bindings: { idea_generator: 'legacy' } })
   const bound = store.resolveRoleExecution('idea_generator')
   assert.equal(bound.max_tokens, null)
-  assert.equal(bound.binding.max_tokens, ROLE_MAP.get('idea_generator')?.default_max_tokens)
+  assert.equal(bound.binding.max_tokens, 0, '端点没设 → 0（不额外限制），不再回退角色值')
+  assert.notEqual(
+    ROLE_MAP.get('idea_generator')?.default_max_tokens,
+    0,
+    '前置条件：角色 front-matter 有自己的 max_tokens（但已不参与解析）',
+  )
 })
 
 // ---------------------------------------------------------------------------
 // 3. 保存校验：非法值 → 400
 // ---------------------------------------------------------------------------
 
-test('端点 max_tokens：0 / -1 / "abc" / 5_000_000 → HttpError(400)', () => {
+test('端点 max_tokens：0 / -1 / "abc" / 5_000_000 → HttpError(400)', async () => {
   const store = new ScientistStore(makeDataDir())
   for (const bad of [0, -1, 'abc', 5_000_000]) {
-    assert.throws(
+    await assert.rejects(
       () => store.saveProfile('bad-endpoint', basePayload({ max_tokens: bad }) as never),
       (err: unknown) => {
         assert.ok(err instanceof HttpError, `应为 HttpError（收到 ${String(err)}）`)
@@ -149,27 +158,27 @@ test('端点 max_tokens：0 / -1 / "abc" / 5_000_000 → HttpError(400)', () => 
 
   // 合法边界：1 / 4_000_000 可以；非整数四舍五入
   assert.equal(
-    (store.saveProfile('edge-min', basePayload({ max_tokens: 1 }) as never)).max_tokens,
+    (await store.saveProfile('edge-min', basePayload({ max_tokens: 1 }) as never)).max_tokens,
     1,
   )
   assert.equal(
-    (store.saveProfile('edge-max', basePayload({ max_tokens: 4_000_000 }) as never)).max_tokens,
+    (await store.saveProfile('edge-max', basePayload({ max_tokens: 4_000_000 }) as never)).max_tokens,
     4_000_000,
   )
   assert.equal(
-    (store.saveProfile('edge-round', basePayload({ max_tokens: 2048.4 }) as never)).max_tokens,
+    (await store.saveProfile('edge-round', basePayload({ max_tokens: 2048.4 }) as never)).max_tokens,
     2048,
   )
 })
 
 // ---------------------------------------------------------------------------
-// 4. 优先级链（store 解析路径）
+// 4. 解析链（store 解析路径）
 // ---------------------------------------------------------------------------
 
-test('优先级：端点 max_tokens 覆盖角色 front-matter', () => {
+test('解析链：端点 max_tokens 生效（角色值不参与）', async () => {
   const store = new ScientistStore(makeDataDir())
   for (const p of store.listProfiles()) store.setProfileEnabled(p.name, false)
-  store.saveProfile('ep-256k', basePayload({ max_tokens: 262144 }) as never)
+  await store.saveProfile('ep-256k', basePayload({ max_tokens: 262144 }) as never)
   store.updateGlobalBindings({ bindings: { idea_generator: 'ep-256k' } })
 
   const role = ROLE_MAP.get('idea_generator')
@@ -179,13 +188,13 @@ test('优先级：端点 max_tokens 覆盖角色 front-matter', () => {
   const resolved = store.resolveRoleExecution('idea_generator')
   assert.equal(resolved.binding.max_tokens, 262144)
   assert.equal(resolved.max_tokens, 262144, 'ResolvedRoleExecution 要透出端点原值')
-  assert.equal(resolved.llmConfig?.max_tokens, 262144, '端点值随 cfg 走（agentLoop 的兜底来源）')
+  assert.equal(resolved.llmConfig?.max_tokens, 262144, '端点值随 cfg 走（agentLoop 的第二级）')
 })
 
-test('优先级：AgentStepInput.maxTokens（prompt_overrides）覆盖端点值', () => {
+test('解析链：AgentStepInput.maxTokens（prompt_overrides）覆盖端点值', async () => {
   const store = new ScientistStore(makeDataDir())
   for (const p of store.listProfiles()) store.setProfileEnabled(p.name, false)
-  store.saveProfile('ep-256k', basePayload({ max_tokens: 262144 }) as never)
+  await store.saveProfile('ep-256k', basePayload({ max_tokens: 262144 }) as never)
   store.updateGlobalBindings({ bindings: { idea_generator: 'ep-256k' } })
 
   const stepped = store.resolveRoleExecution(
@@ -194,24 +203,39 @@ test('优先级：AgentStepInput.maxTokens（prompt_overrides）覆盖端点值'
     { idea_generator: { max_tokens: 8192 } },
   )
   assert.equal(stepped.binding.max_tokens, 8192)
+  assert.equal(stepped.step_max_tokens, 8192, '流水线级覆盖要单独透出给 AgentStepInput.maxTokens')
   assert.equal(stepped.binding.prompt_overridden, true)
 })
 
-test('优先级：端点未设 → 落到角色 front-matter；都没有 → 4096', () => {
+test('解析链：端点未设 → 0（不额外限制），guard 住角色值；都没有也不再有 4096', async () => {
   const store = new ScientistStore(makeDataDir())
   for (const p of store.listProfiles()) store.setProfileEnabled(p.name, false)
-  store.saveProfile('ep-plain', basePayload() as never)
+  await store.saveProfile('ep-plain', basePayload() as never)
   store.updateGlobalBindings({ bindings: { idea_generator: 'ep-plain' } })
 
   const role = ROLE_MAP.get('idea_generator')
   assert.ok(role)
   const unresolved = store.resolveRoleExecution('idea_generator')
   assert.equal(unresolved.max_tokens, null)
-  assert.equal(unresolved.binding.max_tokens, role.default_max_tokens)
+  assert.equal(unresolved.binding.max_tokens, 0, '端点未设 → 0（窗口余量），角色值不参与')
+  assert.notEqual(unresolved.binding.max_tokens, role.default_max_tokens)
+  assert.notEqual(unresolved.binding.max_tokens, 4096, '不能被 4096 兜底')
 
-  // 未注册角色 + 无可用端点 → 兜底 4096
+  // 未注册角色 + 无可用端点 → 也是 0（不再 4096）
   for (const p of store.listProfiles()) store.setProfileEnabled(p.name, false)
   const fallback = store.resolveRoleExecution('no_such_role')
-  assert.equal(fallback.binding.max_tokens, 4096)
+  assert.equal(fallback.binding.max_tokens, 0)
   assert.equal(fallback.max_tokens, null)
+})
+
+test('解析链：role_params 里的 max_tokens 即便配了也不影响 binding', async () => {
+  const store = new ScientistStore(makeDataDir())
+  for (const p of store.listProfiles()) store.setProfileEnabled(p.name, false)
+  await store.saveProfile('ep-plain', basePayload() as never)
+  store.updateGlobalBindings({
+    bindings: { idea_generator: 'ep-plain' },
+    role_params: { idea_generator: { max_tokens: 8192 } },
+  })
+  const resolved = store.resolveRoleExecution('idea_generator')
+  assert.equal(resolved.binding.max_tokens, 0, 'role_params.max_tokens 已摘出解析链')
 })

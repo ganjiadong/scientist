@@ -143,7 +143,7 @@ export interface LLMProfileView {
   enabled: boolean
   /** R5（§3.2）：该端点的上下文窗口（token）；缺省 128000，配置中心可改 */
   context_window?: number
-  /** 该端点的最大输出 tokens；`null` / 缺省表示未设置（由角色配置决定） */
+  /** 该端点的最大输出 tokens；`null` / 缺省 = 自动（窗口余量，模型能出多少出多少） */
   max_tokens?: number | null
 }
 
@@ -157,9 +157,9 @@ export interface LLMProfilePayload {
   timeout_sec?: number
   extra_params?: Record<string, unknown>
   enabled?: boolean
-  /** R5（§3.2）：上下文窗口（token），缺省 128000 */
+  /** R5（§3.2）：上下文窗口（token）；留空 = 自动探测，探测不到则 128000 */
   context_window?: number
-  /** 最大输出 tokens；`null` / 留空表示未设置（由角色配置决定），整数 ≥1 且 ≤ 4_000_000 */
+  /** 最大输出 tokens；`null` / 留空 = 自动（窗口余量），整数 ≥1 且 ≤ 4_000_000 */
   max_tokens?: number | null
 }
 
@@ -179,6 +179,23 @@ export interface LlmTestResponse {
   latency_ms: number
   model_echo: string | null
   message: string
+}
+
+/** 端点上下文窗口探测请求：POST /api/v1/config/llm-profiles/probe */
+export interface LlmProbeRequest {
+  base_url: string
+  model?: string
+  api_key?: string
+}
+
+/** 探测结果：`models` 为该端点返回的模型列表，`detected` 为自动识别的上下文窗口 */
+export interface LlmProbeResponse {
+  ok: true
+  models: string[]
+  detected: {
+    context_window?: number
+    source_field?: string
+  }
 }
 
 export type MountMode = 'ro' | 'rw'

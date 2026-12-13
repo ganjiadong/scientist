@@ -17,6 +17,8 @@ import type {
   ListResponse,
   LLMProfilePayload,
   LLMProfileView,
+  LlmProbeRequest,
+  LlmProbeResponse,
   LlmTestRequest,
   LlmTestResponse,
   MeResponse,
@@ -322,6 +324,13 @@ export const duplicateLlmProfile = (name: string, newName?: string) =>
 
 export const testLlmProfile = (payload: LlmTestRequest) =>
   request<LlmTestResponse>('/api/v1/config/llm-profiles/test', {
+    method: 'POST',
+    json: payload,
+  })
+
+/** 探测端点可用模型列表与自动识别的上下文窗口（POST /api/v1/config/llm-profiles/probe） */
+export const probeLlmProfile = (payload: LlmProbeRequest) =>
+  request<LlmProbeResponse>('/api/v1/config/llm-profiles/probe', {
     method: 'POST',
     json: payload,
   })

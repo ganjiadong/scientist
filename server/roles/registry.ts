@@ -152,6 +152,12 @@ export interface RolePromptFrontMatter {
   max_turns: number
   max_wall_clock_ms: number
   temperature: number
+  /**
+   * @deprecated 输出上限改由 LLM 端点决定（`llm_profiles.max_tokens` → 窗口余量）。
+   * 字段仍从 front-matter 解析并保留在 26 个角色 md 里（兼容旧文件），
+   * 但**不再参与 max_tokens 解析链**：见 `server/llm/maxTokens.ts` 与
+   * `server/agent/agentLoop.ts`。改输出上限请去配置中心改该 LLM 端点。
+   */
   max_tokens: number
   output_schema: string
   /** 角色级补充指令（§3.5 第 4 层） */

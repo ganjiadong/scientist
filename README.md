@@ -23,10 +23,10 @@
 
 ### 4. 配置中心（Config Center）
 - **LLM 端点管理**：支持 OpenAI / Anthropic 兼容接口配置、代理设置、一键连通性测试、端点克隆复制、启用/停用切换；停用端点时已绑定角色自动回退至默认或首个可用端点。
-  - 每个端点在**添加/编辑时**手动配置 `max_tokens`（最大输出 tokens，留空=交给角色配置决定）；实际请求的 `max_tokens` 取「流水线覆盖 → 端点配置 → 角色 front-matter → 4096」，并按「上下文窗口 − 当前 prompt」自动收敛，避免超出窗口被服务端拒绝。
-  - 上下文窗口优先取端点 profile 的 `context_window`（缺省 128000，可用环境变量 `PAPER_FACTORY_DEFAULT_CONTEXT_WINDOW` 兜底）。想放开到 256k 输出：把 `max_tokens` 填 262144，并让窗口也达到 262144（端点 `context_window` 或该环境变量），此时收敛结果就是配置值本身。
+  - **输出上限只由端点决定**：每个端点可在添加/编辑时设置 `max_tokens`；**留空 = 自动**（按「上下文窗口 − 当前 prompt − 256」用满余量，模型能出多少出多少）。角色（26 个 Agent）不再各自配置 `max_tokens`，流水线级覆盖仍保留为可选高级项。
+  - **上下文窗口自动探测**：保存端点时若 `context_window` 留空，会请求 `{base_url}/models` 自动识别（vLLM 的 `max_model_len`、LM Studio 的 `max_context_length`、网关的 `context_length`）；探测不到则用默认 128000（可用环境变量 `PAPER_FACTORY_DEFAULT_CONTEXT_WINDOW` 兜底）。表单里也有「探测」按钮可手动触发，识别到的值可覆盖。
 - **容器模板与安全基线**：统一维护镜像、GPU 分配、共享内存（`shm_size`）、内存限制、默认启动命令前缀与全局容器安全基线。
-- **26 角色全局绑定与参数调优**：按全局默认、角色分组或单角色配置模型绑定与生成参数。
+- **26 角色全局绑定与参数调优**：按全局默认、角色分组或单角色配置模型绑定与生成参数（`temperature`、System Prompt）；**`max_tokens` 不在角色侧配置**，统一由 LLM 端点决定。
 - **动态热生效 IP 访问白名单**：默认关闭，支持 CIDR 白名单配置、防误锁校验、可信反向代理头（`X-Forwarded-For`）及近期拦截记录；规则保存在 `.meta/security.json`，修改后秒级热生效无需重启服务。
 
 ### 5. 统一持久化与目录隔离
