@@ -297,7 +297,7 @@ function extractAnswers(response: Buffer): string[] {
  * DNS 过滤**默认关闭**，必须显式置 `1|true|on|yes` 才启用。
  *
  * 为什么默认关而不是默认开：开启后容器会拿到 `--dns <bridge 网关>`（`dockerRuntime.ts`），
- * 而宿主侧的解析器目前**还没在服务启动时拉起**（见 `docs/agent-optimization/known-limits.md`）。
+ * 而宿主侧的解析器目前**还没在服务启动时拉起**（`PAPER_FACTORY_DNS_FILTER` 默认 0 即为此）。
  * 指向一个没人监听 53 端口的地址会让容器内 DNS 整体失效（pip / HF / git 全挂）。
  * 因此这里取"失败安全"的默认值：没显式开启就保留 Docker 默认 DNS。
  */

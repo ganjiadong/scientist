@@ -1,5 +1,5 @@
 /**
- * R3 · 证据链共享类型（docs/agent-optimization/round-03-evidence-grounding.md §3.1 / §3.2）
+ * R3 · 证据链共享类型
  *
  * 铁律：**Claim（LLM 在 submit_result 里说的数字）永远不能写进 Metric。**
  * 本文件只定义「宿主解析器」的唯一写者契约，任何试图从 LLM 输出构造 MetricRecord 的
