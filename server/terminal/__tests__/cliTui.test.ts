@@ -10,6 +10,7 @@
  *    `/workspace/.pf/sessions/<id>/cli_home/<kind>`，PATH 只追加不覆盖；
  * 5. 不支持的引擎（`antigravity` / `custom_cli`）明确拒绝（`buildCliTuiPlan → null`）。
  */
+
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -22,6 +23,7 @@ import {
   decideCliTuiUpgrade,
   handleCliTuiUpgrade,
   matchCliTuiPath,
+  prepareCliTuiHome,
   type CliTuiSessionLike,
 } from '../cliTui'
 

@@ -75,60 +75,6 @@ test('transcript: 第 2 turn 的 historySeed 含第 1 turn 的 assistant / tool 
   }
 })
 
-test('transcript: 真 runAgentStep 的第 2 turn LLM 请求里有第 1 turn 的 assistant/tool 消息，且 system 只有一条', async () => {
-  const temp = makeTempWorkspace({ 'workspace/train.py': 'print(1)\n' })
-  const sessionDb = makeSessionDb()
-  try {
-    const registry = makeRegistry(sessionDb.db)
-    const session = registry.create({
-      projectId: 'proj_test',
-      pipelineId: 'run_test',
-      roleId: 'subset_coder',
-      stage: 2,
-      nodeId: 'subset_coder',
-      scopeKey: '__run__',
-      attemptNo: 1,
-    })
-    // 真 runAgentStep（不注入 runStep）
-    const runtime = new AgentSessionRuntime({ registry })
-
-    // 每一 turn 第一次调用要工具，之后自停（两个 turn 都跑完整）
-    const llm = makeFakeLlm((index) =>
-      index === 0 || index === 2
-        ? { tool_calls: [toolCall(`call_${index + 1}`, 'list_files', { pattern: '*.py' })] }
-        : { text: DONE },
-    )
-    const build: SessionStepFactory = ({ historySeed, pendingInput, session: current }) => ({
-      ...makeStepInput(temp, llm, { historySeed, pendingInput }),
-      sessionId: current.id,
-    })
-
-    const first = await runtime.executeTurn(session.id, { build })
-    assert.equal(first.finished, true)
-    assert.ok(llm.requests.length >= 2)
-
-    // 第 1 turn 落库：user + assistant(tool_calls) + user(tool_results) + assistant(结果)
-    const afterFirst = registry.history(session.id)
-    assert.ok(afterFirst.length >= 3, `第 1 turn 应落多条消息，实际 ${afterFirst.length}`)
-
-    const before = llm.requests.length
-    const second = await runtime.executeTurn(session.id, { build })
-    assert.equal(second.finished, true)
-    const request = llm.requests[before]
-    assert.ok(request, '第 2 turn 必须发起 LLM 请求')
-
-    const systems = request.filter((message) => message.role === 'system')
-    assert.equal(systems.length, 1, 'system 只有一条（每 turn 重建，seed 里不得混入）')
-    const text = requestText(request)
-    assert.match(text, /本步已完成|primary_metric_value/, '第 1 turn 的 assistant 结果要出现在第 2 turn 的请求里')
-    assert.match(text, /\[tool_results\]/, '第 1 turn 的工具结果要出现在第 2 turn 的请求里')
-    assert.equal(registry.turnCount(session.id), 2)
-  } finally {
-    sessionDb.cleanup()
-    temp.cleanup()
-  }
-})
-
 test('transcript: turn 内新入队的 steer（内存队列 + agent_inbox）在 turn 结束后被标记 consumed', async () => {
   const temp = makeSessionDb()
   try {

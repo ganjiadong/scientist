@@ -352,6 +352,14 @@ export function leaseRunnerGateway(args: {
   stepId?: string | null
   maxTokensBudget?: number | null
   gateway?: LlmGateway | null
+  /** Phase 4：MCP 身份上下文（`pf_submit_result` 用；缺省则 MCP 只能做协议层的事） */
+  roleId?: string | null
+  roleDisplayName?: string | null
+  stage?: number | null
+  workspacePath?: string | null
+  resultPath?: string | null
+  outputSchema?: Record<string, unknown> | null
+  readOnly?: boolean
 }): RunnerGatewayLease | null {
   const gateway = args.gateway ?? getActiveGateway()
   if (!gateway) return null
@@ -365,6 +373,14 @@ export function leaseRunnerGateway(args: {
       stepId: args.stepId ?? null,
       profile: { ...args.cfg, base_url: baseUrl },
       maxTokensBudget: args.maxTokensBudget ?? null,
+      roleId: args.roleId ?? null,
+      roleDisplayName: args.roleDisplayName ?? null,
+      stage: args.stage ?? null,
+      workspacePath: args.workspacePath ?? null,
+      resultPath: args.resultPath ?? null,
+      outputSchema: args.outputSchema ?? null,
+      readOnly: args.readOnly === true,
+      model: args.cfg.model ?? null,
     })
   } catch {
     return null

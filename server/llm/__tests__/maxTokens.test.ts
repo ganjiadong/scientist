@@ -12,10 +12,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildInstructionMessage, buildSystemPrompt, estimateHistoryTokens, runAgentStep } from '../../agent/agentLoop'
-import { resolveStepTools } from '../../agent/tools/registry'
-import { clampOutputTokens, createTokenBudget, resetCalibration } from '../../context/tokens'
-import { FAKE_CFG, makeFakeLlm, makeRole, makeStepInput, makeTempWorkspace } from '../../agent/__tests__/helpers'
+import { clampOutputTokens } from '../../context/tokens'
 import {
   asOutputTokenLimit,
   clampOutputMaxTokens,
@@ -122,87 +119,3 @@ test('clampOutputMaxTokens：有显式值时按窗口余量封顶，够用时原
   assert.equal(clampOutputMaxTokens(null, 128000, 127900), 512)
 })
 
-// ---------------------------------------------------------------------------
-// agentLoop 集成：真正进到 `llm(...)` 的 maxTokens
-// ---------------------------------------------------------------------------
-
-/** 复算 agentLoop 首轮请求时的 prompt 估算（同一把尺：estimateHistoryTokens） */
-function promptTokensOf(input: Parameters<typeof runAgentStep>[0]): number {
-  const specs = resolveStepTools(input.role, input.tools).map((tool) => tool.spec)
-  return estimateHistoryTokens([
-    { role: 'system', content: buildSystemPrompt(input.role, specs) },
-    { role: 'user', content: buildInstructionMessage(input) },
-  ])
-}
-
-test('agentLoop：端点 max_tokens=262144 + context_window=128000 → 收敛成 128000 - prompt - 256', async () => {
-  resetCalibration()
-  const temp = makeTempWorkspace({})
-  try {
-    const llm = makeFakeLlm([{ text: '完成' }])
-    const input = makeStepInput(temp, llm, {
-      cfg: { ...FAKE_CFG, max_tokens: 262144 },
-      tokenBudget: createTokenBudget({ window: 128000, reserve_output: 262144 }),
-    })
-    const prompt = promptTokensOf(input)
-    await runAgentStep(input)
-    assert.ok(llm.options.length >= 1)
-    assert.equal(llm.options[0]?.maxTokens, 128000 - prompt - 256)
-  } finally {
-    temp.cleanup()
-  }
-})
-
-test('agentLoop：端点值 5000 原样放行（不再受角色 front-matter 影响）', async () => {
-  resetCalibration()
-  const temp = makeTempWorkspace({})
-  try {
-    const llm = makeFakeLlm([{ text: '完成' }])
-    const input = makeStepInput(temp, llm, {
-      role: makeRole({ max_tokens: 4096 }),
-      cfg: { ...FAKE_CFG, max_tokens: 5000 },
-      tokenBudget: createTokenBudget({ window: 128000, reserve_output: 5000 }),
-    })
-    await runAgentStep(input)
-    assert.equal(llm.options[0]?.maxTokens, 5000)
-  } finally {
-    temp.cleanup()
-  }
-})
-
-test('agentLoop：AgentStepInput.maxTokens 覆盖端点值', async () => {
-  resetCalibration()
-  const temp = makeTempWorkspace({})
-  try {
-    const llm = makeFakeLlm([{ text: '完成' }])
-    const input = makeStepInput(temp, llm, {
-      cfg: { ...FAKE_CFG, max_tokens: 262144 },
-      maxTokens: 1024,
-      tokenBudget: createTokenBudget({ window: 128000, reserve_output: 1024 }),
-    })
-    await runAgentStep(input)
-    assert.equal(llm.options[0]?.maxTokens, 1024)
-  } finally {
-    temp.cleanup()
-  }
-})
-
-test('agentLoop：端点未设置 → 窗口余量（角色 front-matter 的 2048 不参与）', async () => {
-  resetCalibration()
-  const temp = makeTempWorkspace({})
-  try {
-    const llm = makeFakeLlm([{ text: '完成' }])
-    const input = makeStepInput(temp, llm, {
-      role: makeRole({ max_tokens: 2048 }),
-      cfg: { ...FAKE_CFG },
-      tokenBudget: createTokenBudget({ window: 262144 }),
-    })
-    const prompt = promptTokensOf(input)
-    await runAgentStep(input)
-    const sent = llm.options[0]?.maxTokens
-    assert.notEqual(sent, 2048, '角色 front-matter 的 max_tokens 不能再生效')
-    assert.equal(sent, 262144 - prompt - 256)
-  } finally {
-    temp.cleanup()
-  }
-})

@@ -17,8 +17,6 @@ import {
 import { isPricingStale, loadPricingTable, resolvePrice, stepCost, usageCostUsd } from '../pricing'
 import { GATE_BUDGET_DEFAULTS } from '../../pipeline/gates'
 import { DEFAULT_BUDGET } from '../../pipelineEngine'
-import { makeFakeLlm, makeStepInput, makeTempWorkspace, toolCall } from '../../agent/__tests__/helpers'
-import { runAgentStep } from '../../agent/agentLoop'
 
 const PRICE = { input_per_1m: 3, output_per_1m: 15, cached_input_per_1m: 0.3 }
 
@@ -84,41 +82,4 @@ test('cost: goal 预算 ← max_tokens_total / max_wall_clock_sec（R2B 遗留�
     goalBudgetsFromConfig({ ...DEFAULT_BUDGET, max_tokens_total: 500000, max_wall_clock_sec: 3600 }),
     { token_budget: 500000, time_budget_sec: 3600 },
   )
-})
-
-test('cost: 超预算时当前步骤优雅结束（工具批次跑完，不抛异常）', async () => {
-  const temp = makeTempWorkspace({ 'workspace/train.py': 'print("train")\n' })
-  try {
-    const llm = makeFakeLlm([
-      { tool_calls: [toolCall('call_1', 'read_file', { path: 'workspace/train.py' })] },
-      { text: '{"summary":"应该不会走到这里","verdict":"Good"}' },
-    ])
-    let checkedTurns = 0
-    const input = makeStepInput(temp, llm, {
-      // 第一轮之后（工具批次已跑完）命中成本预算
-      onBudgetCheck: () => {
-        checkedTurns += 1
-        if (checkedTurns < 2) return null
-        return {
-          key: 'max_cost_usd',
-          current: 0.06,
-          limit: 0.05,
-          message: '达到 max_cost_usd=0.05（当前 $0.06）',
-        }
-      },
-    })
-    const result = await runAgentStep(input)
-    assert.equal(result.finished, false)
-    assert.ok(result.error)
-    assert.equal(result.error!.kind, 'budget')
-    assert.equal(result.error!.budget_stop?.key, 'max_cost_usd')
-    // 工具批次已经跑完并留下记录（优雅停止 ≠ 半路 kill）
-    assert.equal(result.toolCalls.length, 1)
-    assert.equal(result.toolCalls[0].name, 'read_file')
-    assert.ok(result.toolCalls[0].ok)
-    // 预算检查只到第 2 轮（额外一次 LLM 调用都不该发生）
-    assert.equal(llm.requests.length, 1)
-  } finally {
-    temp.cleanup()
-  }
 })

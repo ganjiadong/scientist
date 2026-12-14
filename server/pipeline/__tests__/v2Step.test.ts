@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { AgentRoleBindingView } from '../../../frontend/src/api/types'
 import { FAKE_CFG, makeFakeLlm, makeTempWorkspace, toolCall } from '../../agent/__tests__/helpers'
-import { runAgentStep } from '../../agent/agentLoop'
+import { makeStubRunner } from '../../agent/__tests__/stubRunner'
 import { PipelineEngine, type PipelineRecord } from '../../pipelineEngine'
 import { computeReady, flowFromRun, nodeKey } from '../interpreter'
 import { RUN_SCOPE_KEY } from '../workflow'
@@ -54,8 +54,8 @@ test('v2 解释器：单节点直通 → step/attempt/状态/事件 全部落位
       ensureProjectContainerReady: async () => 'sess_test',
       getAgentWorkspace: () => temp.workspace,
       agentLlmCall: llm.call,
-      // CLI-Only：生产路径是外部 CLI；本用例用 runAgentStep + 假 LLM 代替
-      runStepWithRunner: (input) => runAgentStep(input),
+      // CLI-Only：生产路径是外部 CLI；本用例用脚本化 Stub Runner + 假 LLM 代替
+      runStepWithRunner: makeStubRunner(llm),
     })
     const run = engine.create({
       project_id: 'proj_v2',

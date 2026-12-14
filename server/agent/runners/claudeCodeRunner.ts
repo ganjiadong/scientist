@@ -35,6 +35,7 @@ import {
   scrubSecrets,
   type RunnerGatewayLease,
 } from './localModelEnv'
+import { describeMcpRegistration, isMcpAvailable, registerMcpForRunner } from './mcpRegister'
 import { prepareCliRun } from './cliRun'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
 import {
@@ -56,12 +57,17 @@ export interface ClaudeArgsInput {
   extraArgs?: string[]
   /** Phase 2：续接既有会话（`--resume <session_id>`） */
   resumeSessionId?: string | null
+  /** Phase 4：MCP 配置路径（`--mcp-config <path>`；claude code 用它加载平台工具） */
+  mcpConfigPath?: string | null
 }
 
 /** `claude -p --output-format stream-json --verbose ...`（导出供测试断言） */
 export function buildClaudeArgs(args: ClaudeArgsInput): string[] {
   const argv = ['-p', '--output-format', 'stream-json', '--verbose']
   const resume = String(args.resumeSessionId ?? '').trim()
+  // Phase 4：MCP（平台工具）配置；只有注册成功时才带这个参数
+  const mcpConfigPath = String(args.mcpConfigPath ?? '').trim()
+  if (mcpConfigPath) argv.push('--mcp-config', mcpConfigPath)
   if (resume) argv.push('--resume', resume)
   if (args.model) argv.push('--model', args.model)
   if (args.readOnly) {
@@ -380,6 +386,8 @@ export const claudeCodeRunner: AgentRunner = {
         // 注意：这里给的是「上游端点」，网关 / 桥接地址在下面按需覆盖
         baseUrl: ctx.effectiveBaseUrl,
         readOnly,
+        // Phase 4：MCP 可用时 Prompt 首选 `pf_submit_result`（末尾 JSON 代码块仍作兜底）
+        mcpEnabled: isMcpAvailable(),
       },
     })
     try {
@@ -401,6 +409,14 @@ export const claudeCodeRunner: AgentRunner = {
       maxTokensBudget: input.goal?.token_budget
         ? Math.max(0, input.goal.token_budget - (input.goal.tokens_used ?? 0))
         : null,
+      // Phase 4：MCP 身份上下文（`pf_submit_result` 的落盘位置 / schema / 只读标记）
+      roleId: input.role.role_id,
+      roleDisplayName: input.role.display_name ?? null,
+      stage: input.run.stage ?? null,
+      workspacePath: ctx.workspaceRoot,
+      resultPath: readOnly ? null : ctx.paths.resultPath,
+      outputSchema: input.role.output_schema ?? null,
+      readOnly,
     })
 
     let bridge: AnthropicBridgeHandle | null = null
@@ -444,6 +460,16 @@ export const claudeCodeRunner: AgentRunner = {
         },
         { cliHome: sessionHome?.cliDir ?? null },
       )
+      // Phase 4：把平台 MCP 工具挂进本次的 `cli_home/claude_code/mcp-config.json`
+      // （claude 通过 `--mcp-config <path>` 加载；配置里是本次的 pf_gw_ 令牌，非真实密钥）
+      const mcp = registerMcpForRunner({
+        kind: 'claude_code',
+        cliHomeHostDir: sessionHome?.hostDir ?? null,
+        cliHomeCliPath: sessionHome?.cliDir ?? null,
+        gatewayBaseUrl: lease?.base_url ?? null,
+        token: lease?.api_key ?? null,
+      })
+      notes.push(describeMcpRegistration(mcp))
       const secrets = [input.cfg.api_key, authToken]
 
       const runOnce = async (sessionId: string | null) => {
@@ -453,13 +479,14 @@ export const claudeCodeRunner: AgentRunner = {
           readOnly,
           ...(runnerConfig.extra_args ? { extraArgs: runnerConfig.extra_args } : {}),
           ...(sessionId ? { resumeSessionId: sessionId } : {}),
+          ...(mcp.extraArgs[1] ? { mcpConfigPath: mcp.extraArgs[1] } : {}),
         })
         const hostArgv = [...splitBinaryArgs(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...args]
         const containerArgv = [containerBinaryName(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...args]
         const child = await ctx.run({
           hostArgv,
           containerArgv,
-          injectedEnv: { ...localEnv.env, ...(runnerConfig.env_overrides ?? {}) },
+          injectedEnv: { ...localEnv.env, ...mcp.env, ...(runnerConfig.env_overrides ?? {}) },
           stdin: prompt,
           onStdoutLine: (line) => consumeClaudeJsonLine(line, acc, hooks),
           onStderrLine: (line) => {

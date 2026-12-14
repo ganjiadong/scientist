@@ -15,7 +15,7 @@ import path from 'node:path'
 
 import { callLlm } from '../../llm'
 import type { ChatMessageInput, LlmUsage } from '../../llm/types'
-import { validateRolePayload } from '../tools/submitResult'
+import { validateRolePayload } from '../schemaValidate'
 import type { AgentStepInput } from '../types'
 import type { ChildRunResult } from './childProcess'
 import { extractLastJsonObject, type CliResultExtraction } from './promptContract'

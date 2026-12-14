@@ -14,6 +14,7 @@ import type { CliResultExtraction, StepArtifactPaths } from './promptContract'
 import { isStandaloneRun } from './promptContract'
 import { scrubSecrets } from './localModelEnv'
 import type { AgentStepInput, AgentStepResult, ToolCallRecord } from '../types'
+import { reviewCheckpointOf } from '../reviewCheckpoint'
 
 export function emptyUsage(): LlmUsage {
   return { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 }
@@ -220,12 +221,16 @@ export function buildCliStepResult(args: BuildCliStepResultArgs): AgentStepResul
     }
   }
   if (args.extraction.ok && args.extraction.payload) {
+    // Phase 4：内置循环删除后，跨 turn 的人工放行 checkpoint 由这里承接 ——
+    // 宿主（pipelineEngine）在 manual 模式给 `agentInput` 打了 `reviewCheckpoint`，
+    // 本步产出完整但**不结算**：会话进 `awaiting_input`，等人工「通过并继续 / 退回重做」。
+    const awaitingReview = reviewCheckpointOf(args.input)
     return {
       ...base,
       finished: true,
       finalPayload: args.extraction.payload,
-      finish_reason: 'submit_result',
-      nextState: 'idle',
+      finish_reason: awaitingReview ? 'awaiting_review' : 'submit_result',
+      nextState: awaitingReview ? 'awaiting_input' : 'idle',
     }
   }
 

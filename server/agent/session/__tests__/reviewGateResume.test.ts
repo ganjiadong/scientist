@@ -1,91 +1,86 @@
 /**
- * R5（§2）· 审阅闸门从「函数内挂起」改为「跨 turn checkpoint」
+ * R5（§2）· 审阅闸门 = 跨 turn checkpoint（Phase 4 由 CLI 结果承接）
  *
  * 两组断言：
- * 1. `runAgentStep` 在 `reviewCheckpoint` 模式下**不就地等 `reviewGate`**，而是返回
- *    `finish_reason='awaiting_review'` / `nextState='awaiting_input'` + 完整 transcript；
- * 2. 会话层把这份 transcript 完整落库（`agent_messages`），`resume` 后下一个 turn 的
- *    `historySeed` 里**仍有之前的工具结果**（中断后续跑不丢上下文）。
+ * 1. `buildCliStepResult` 在 `reviewCheckpoint` 模式下返回
+ *    `finish_reason='awaiting_review'` / `nextState='awaiting_input'`，产出仍交回宿主；
+ *    没打 checkpoint 时照常 `submit_result` / `idle`（老语义不变）。
+ * 2. 会话层把这份 transcript 完整落库，`resume` 后下一个 turn 的 `historySeed` 仍在（见文件末用例）。
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { enableReviewCheckpoint, isAwaitingReview, runAgentStep } from '../../agentLoop'
-import { makeFakeLlm, makeStepInput, makeTempWorkspace, toolCall } from '../../__tests__/helpers'
+import { buildCliStepResult } from '../../runners/cliOutcome'
+import type { ChildRunResult } from '../../runners/childProcess'
+import type { StepArtifactPaths } from '../../runners/promptContract'
+import { enableReviewCheckpoint, isAwaitingReview } from '../../reviewCheckpoint'
+import { makeFakeLlm, makeStepInput, makeTempWorkspace } from '../../__tests__/helpers'
 import { AgentSessionEventBus } from '../events'
 import { AgentSessionManager } from '../manager'
 import { AgentSessionRegistry } from '../registry'
 import { AgentSessionRuntime } from '../runtime'
 import { makeBuildStep, makeFakeRunStep, makeSessionDb } from './harness'
 
-const SELF_STOP_JSON = '{"summary":"基线复现完成","primary_metric":"val_acc","primary_metric_value":0.88}'
+const PAYLOAD = { summary: '基线复现完成', primary_metric: 'val_acc', primary_metric_value: 0.88 }
 
-test('reviewGateResume: checkpoint 模式下自停返回 awaiting_review / awaiting_input，且 transcript 完整', async () => {
+const PATHS: StepArtifactPaths = {
+  dir: '/tmp/step',
+  promptPath: '/tmp/step/prompt.md',
+  resultPath: '/tmp/step/result.json',
+  relativeDir: '.pf/runs/run_test/steps/subset_coder__s2__a1__run',
+  relativePromptPath: '.pf/runs/run_test/steps/k/prompt.md',
+  relativeResultPath: '.pf/runs/run_test/steps/k/result.json',
+}
+
+const CHILD: ChildRunResult = {
+  ok: true,
+  exit_code: 0,
+  signal: null,
+  stdout: '{"summary":"done"}',
+  stderr: '',
+  timed_out: false,
+  aborted: false,
+  duration_ms: 12,
+}
+
+function stepResultWith(reviewCheckpoint: boolean) {
   const temp = makeTempWorkspace()
   try {
-    const llm = makeFakeLlm([
-      { tool_calls: [toolCall('call_1', 'list_files', { pattern: '*.py' })] },
-      { text: SELF_STOP_JSON },
-    ])
-    let gateCalled = 0
-    const input = makeStepInput(temp, llm, {
-      // checkpoint 模式**不该**进这个回调：进了就说明还在函数内挂起
-      reviewGate: async () => {
-        gateCalled += 1
-        return 'finish'
-      },
+    const llm = makeFakeLlm([{ text: 'ok' }])
+    const input = makeStepInput(temp, llm, {})
+    if (reviewCheckpoint) enableReviewCheckpoint(input)
+    return buildCliStepResult({
+      input,
+      runnerKind: 'codex',
+      paths: PATHS,
+      prompt: 'task',
+      child: CHILD,
+      extraction: { ok: true, payload: PAYLOAD, source: 'result_file', file_present: true },
+      finalText: '基线复现完成',
+      toolCalls: [],
+      usage: { input_tokens: 10, output_tokens: 5, cached_input_tokens: 0 },
+      turns: 1,
     })
-    enableReviewCheckpoint(input)
-
-    const result = await runAgentStep(input)
-
-    assert.equal(gateCalled, 0, '跨 turn 闸门不得就地等待 reviewGate')
-    assert.equal(isAwaitingReview(result), true)
-    assert.equal(result.finish_reason, 'awaiting_review')
-    assert.equal(result.nextState, 'awaiting_input')
-    assert.equal(result.finished, false, '本 step 尚未定稿（等人工放行）')
-    assert.equal(result.error, undefined)
-    assert.ok(result.finalPayload, '结构化产出仍要交回（宿主照常落 step）')
-
-    // transcript 完整：system + 工具调用 + 工具结果
-    assert.equal(result.transcript[0]?.role, 'system')
-    assert.ok(
-      result.transcript.some(
-        (message) => message.role === 'assistant' && message.content.startsWith('[tool_calls]'),
-      ),
-      'transcript 里必须有工具调用',
-    )
-    assert.ok(
-      result.transcript.some(
-        (message) => message.role === 'user' && message.content.startsWith('[tool_results]'),
-      ),
-      'transcript 里必须有工具结果',
-    )
   } finally {
     temp.cleanup()
   }
+}
+
+test('reviewGateResume: checkpoint 模式下 CLI 结果返回 awaiting_review / awaiting_input，产出仍交回', () => {
+  const result = stepResultWith(true)
+  assert.equal(isAwaitingReview(result), true)
+  assert.equal(result.finish_reason, 'awaiting_review')
+  assert.equal(result.nextState, 'awaiting_input')
+  assert.equal(result.finished, true, '本 step 产出已完整，只是等人工放行')
+  assert.equal(result.error, undefined)
+  assert.deepEqual(result.finalPayload, PAYLOAD, '结构化产出仍要交回（宿主照常落 step）')
 })
 
-test('reviewGateResume: 关闭 checkpoint（回滚路径）时 reviewGate 仍就地等待，语义不变', async () => {
-  const temp = makeTempWorkspace()
-  try {
-    const llm = makeFakeLlm([{ text: SELF_STOP_JSON }])
-    let gateCalled = 0
-    const result = await runAgentStep(
-      makeStepInput(temp, llm, {
-        reviewGate: async () => {
-          gateCalled += 1
-          return 'finish'
-        },
-      }),
-    )
-    assert.equal(gateCalled, 1, '没有 checkpoint 时仍走 R2B 的就地等待')
-    assert.equal(result.finish_reason, 'self_stop')
-    assert.equal(result.finished, true)
-    assert.equal(result.nextState, 'idle')
-  } finally {
-    temp.cleanup()
-  }
+test('reviewGateResume: 没有 checkpoint 时照常 submit_result / idle（老语义不变）', () => {
+  const result = stepResultWith(false)
+  assert.equal(isAwaitingReview(result), false)
+  assert.equal(result.finish_reason, 'submit_result')
+  assert.equal(result.nextState, 'idle')
 })
 
 test('reviewGateResume: checkpoint 落库后 resume，下一个 turn 的 historySeed 保留之前的工具结果', async () => {

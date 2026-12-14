@@ -17,7 +17,7 @@ import { DockerSocketClient } from './server/terminal/dockerSocket'
 import type { OpenTerminalResult, TerminalError } from './server/terminal/session'
 import { clampDim, TerminalRegistry } from './server/terminal/session'
 import { handleTerminalUpgrade, isTerminalEnabled, TERMINAL_ENABLED_ENV } from './server/terminal/upgrade'
-import { buildCliTuiPlan, handleCliTuiUpgrade } from './server/terminal/cliTui'
+import { buildCliTuiPlan, handleCliTuiUpgrade, prepareCliTuiHome } from './server/terminal/cliTui'
 import { containerRefFromMountSession } from './server/pipeline/runnerIntegration'
 import { resolveSandboxModeForRole } from './server/agent/runners/types'
 import { AGENT_SESSIONS_MOUNT_PATH, createAgentSessionsRouter } from './server/routes/agentSessions'
@@ -1671,10 +1671,17 @@ function handleAgentSessionTuiSocket(
               runId: record.pipeline_id ?? null,
               stepId: 'tui',
               profile: llmConfig,
+              // Phase 4：TUI 里 CLI 也可以调 MCP 工具；这里是它的身份上下文
+              roleId: record.role_id ?? null,
+              stage: record.stage ?? null,
+              workspacePath: record.workspace_path ?? null,
+              resultPath: null,
+              outputSchema: null,
+              readOnly: false,
+              model: llmConfig.model ?? null,
             })
           : null
       token = lease ? { revoke: lease.revoke, usage: lease.usage } : null
-
       const plan = buildCliTuiPlan({
         session: {
           agentSessionId,
@@ -1692,6 +1699,22 @@ function handleAgentSessionTuiSocket(
         fail('该会话的执行引擎不支持原生 TUI 接管（仅 codex / claude_code / dsh）')
         teardown('runner_unsupported')
         return
+      }
+      // Phase 4（补 Phase 3 审查缺口）：进 TUI 之前把 `cli_home` 备好 ——
+      // 目录先建出来（全新会话第一次接管时还不存在），并把 codex 的 config.toml
+      // 按**当前**网关重写一遍（服务重启后端口会变，旧文件会让 CLI 一连就报错）。
+      // 失败只告警不阻断：最差是没有预置配置，TUI 仍要能开。
+      const preparedHome = prepareCliTuiHome({
+        workspacePath: record.workspace_path ?? '',
+        agentSessionId,
+        kind: plan.kind,
+        gatewayBaseUrl: gateway ? gateway.baseUrl(true) : null,
+        model: llmConfig?.model ?? null,
+        provider: llmConfig?.provider ?? null,
+        token: lease?.token ?? null,
+      })
+      if (preparedHome.error) {
+        console.warn(`[cli-tui] cli_home 准备告警（继续接管）：${preparedHome.error}`)
       }
 
       let opened: OpenTerminalResult

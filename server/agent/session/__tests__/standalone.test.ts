@@ -12,7 +12,7 @@ import test from 'node:test'
 import type { AgentRoleBindingView } from '../../../../frontend/src/api/types'
 import { makeFakeLlm, makeTempWorkspace, FAKE_CFG } from '../../__tests__/helpers'
 import type { AgentExecCapability, AgentStepInput, AgentStepResult } from '../../types'
-import { runAgentStep } from '../../agentLoop'
+import { makeStubRunner } from '../../__tests__/stubRunner'
 import { PipelineEngine, type PipelineEngineHooks, type PipelineRecord } from '../../../pipelineEngine'
 import { ROLE_MAP } from '../../../roles'
 import { makeSessionDb, makeSessionManager } from './harness'
@@ -89,8 +89,8 @@ function makeHostedEngine(options: {
     getAgentExec: () => exec,
     killBackgroundTask: async () => ({ status: 'killed', exit_code: -15, terminated: true }),
     agentLlmCall: llm.call,
-    // CLI-Only：生产路径是外部 CLI；本用例验证会话接线，用 runAgentStep + 假 LLM 代替
-    runStepWithRunner: options.runStepWithRunner ?? ((input) => runAgentStep(input)),
+    // CLI-Only：生产路径是外部 CLI；本用例验证会话接线，用脚本化 Stub Runner + 假 LLM 代替
+    runStepWithRunner: options.runStepWithRunner ?? makeStubRunner(llm),
     getAgentSessions: options.getAgentSessions,
   }
   const engine = new PipelineEngine(hooks)

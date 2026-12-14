@@ -15,8 +15,19 @@
  * 与 `server/terminal/upgrade.ts` 的分工完全一致：纯函数 + 假 socket 可测，
  * 不 import express / ws。
  */
+import fs from 'node:fs'
+import path from 'node:path'
+
 import { withContainerToolingPath } from '../agent/runners/containerExec'
-import { LOCAL_PLACEHOLDER_API_KEY } from '../agent/runners/localModelEnv'
+import { LOCAL_PLACEHOLDER_API_KEY, codexConfigToml } from '../agent/runners/localModelEnv'
+import {
+  MCP_TOKEN_ENV_VAR,
+  MCP_URL_ENV_VAR,
+  isMcpEnabled,
+  mcpEndpointUrl,
+  writeClaudeMcpConfig,
+  writeCodexMcpConfig,
+} from '../agent/runners/mcpConfig'
 import { DEFAULT_AGENT_RUNNER_CONFIG, normalizeRunnerKind, type RunnerSandboxMode } from '../agent/runners/types'
 import { rejectUpgrade, type UpgradeSocketLike } from './upgrade'
 
@@ -137,12 +148,20 @@ export function cliTuiEnv(input: {
   const model = String(input.model ?? '').trim()
   const provider = String(input.provider ?? '').trim()
   const cliHome = cliHomeContainerPath(input.agentSessionId, input.kind)
+  // MCP：网关在跑且没显式关闭时，把平台工具端点与本次连接的令牌交给 CLI
+  // （`token` 已经是 `pf_gw_*`，不是真实上游 key；网关未启动就不挂 MCP）
+  const mcpUrl = isMcpEnabled() ? mcpEndpointUrl(baseUrl) : null
+  const mcpEnv: Record<string, string> =
+    mcpUrl && String(input.token ?? '').trim()
+      ? { [MCP_URL_ENV_VAR]: mcpUrl, [MCP_TOKEN_ENV_VAR]: String(input.token).trim() }
+      : {}
   const common: Record<string, string> = {
     PF_LLM_BASE_URL: baseUrl,
     PF_LLM_API_KEY: apiKey,
     PF_LLM_MODEL: model,
     PF_LLM_PROVIDER: provider,
     PF_AGENT_SESSION_ID: input.agentSessionId,
+    ...mcpEnv,
   }
   if (input.kind === 'codex') {
     return {
@@ -196,6 +215,135 @@ export function buildCliTuiPlan(args: CliTuiPlanArgs): CliTuiPlan | null {
     env: { ...env, ...(args.extraEnv ?? {}) },
     resume: Boolean(String(args.session.cliSessionId ?? '').trim()),
   }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 · TUI 启动前的 `cli_home` 准备（补 Phase 3 审查缺口）
+// ---------------------------------------------------------------------------
+
+export interface PrepareCliTuiHomeArgs {
+  /** 工作区**宿主**绝对路径（容器内等于 `/workspace`，是同一个 bind mount） */
+  workspacePath: string
+  agentSessionId: string
+  /** `codex` / `claude_code` / `dsh`（其它引擎不准备目录） */
+  kind: string | null | undefined
+  /** 网关在容器内的地址；`null` = 网关未启动（不写 config.toml，免得把空 base_url 写死） */
+  gatewayBaseUrl: string | null
+  model?: string | null
+  provider?: string | null
+  /** 本次 TUI 连接的一次性 `pf_gw_*` 令牌（写进 claude 的 mcp-config.json） */
+  token?: string | null
+  /** 测试注入（控制 MCP 开关），缺省 `process.env` */
+  env?: NodeJS.ProcessEnv
+}
+
+export interface PrepareCliTuiHomeResult {
+  kind: CliTuiKind | null
+  /** 宿主侧 `<workspace>/.pf/sessions/<safe>/cli_home/<kind>`；不支持 / 建不出来时 null */
+  hostDir: string | null
+  /** 容器视角同一目录（`/workspace/.pf/...`，与 env 里的 CLI Home 一致） */
+  containerDir: string | null
+  /** codex 的 `config.toml` 是否被（重新）写入 */
+  wroteConfig: boolean
+  /** MCP 配置是否被写入（codex 的 toml 段 / claude 与 dsh 的 mcp-config.json） */
+  wroteMcp: boolean
+  /** 失败原因（**不抛出**：TUI 必须还能开，最差只是没有预置配置） */
+  error?: string
+}
+
+/**
+ * 进 TUI 之前把 CLI Home 准备好（Phase 3 审查发现的两个隐患）：
+ *
+ * 1. **目录可能不存在**：全新会话第一次点「原生终端 TUI」时，
+ *    `<workspace>/.pf/sessions/<id>/cli_home/<kind>` 还没被任何 step 创建过，
+ *    `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `DSH_HOME` 指向空目录 → CLI 冷启动行为不定；
+ * 2. **config.toml 可能指向旧网关**：`codex` 的 `base_url` 是**上次**网关端口写死的，
+ *    服务重启后端口变了 → 一进 TUI 就是连不上的错误。
+ *
+ * 所以每次接管前都重写一遍：`config.toml` 指向**当前**网关（`wire_api = "chat"`，
+ * 只引用 `env_key = "OPENAI_API_KEY"`，**不含任何真实密钥**），并按需挂上 MCP 段。
+ */
+export function prepareCliTuiHome(args: PrepareCliTuiHomeArgs): PrepareCliTuiHomeResult {
+  const kind = normalizeRunnerKind(args.kind) ?? null
+  if (!kind || !isCliTuiKind(kind)) {
+    return { kind: null, hostDir: null, containerDir: null, wroteConfig: false, wroteMcp: false }
+  }
+  const workspacePath = String(args.workspacePath ?? '').trim()
+  if (!workspacePath) {
+    return {
+      kind,
+      hostDir: null,
+      containerDir: cliHomeContainerPath(args.agentSessionId, kind),
+      wroteConfig: false,
+      wroteMcp: false,
+      error: 'workspacePath 为空：无法准备 cli_home',
+    }
+  }
+  const env = args.env ?? process.env
+  const hostDir = path.join(
+    workspacePath,
+    ...cliHomeContainerPath(args.agentSessionId, kind)
+      .replace(CLI_TUI_CONTAINER_WORKSPACE, '')
+      .split('/')
+      .filter(Boolean),
+  )
+  const containerDir = cliHomeContainerPath(args.agentSessionId, kind)
+  const gatewayBaseUrl = String(args.gatewayBaseUrl ?? '').trim()
+  const mcpUrl = isMcpEnabled(env) ? mcpEndpointUrl(gatewayBaseUrl) : null
+  const mcpConfig = mcpUrl ? { url: mcpUrl, token: String(args.token ?? '').trim() || null } : null
+
+  let wroteConfig = false
+  let wroteMcp = false
+  try {
+    fs.mkdirSync(hostDir, { recursive: true })
+  } catch (err) {
+    return {
+      kind,
+      hostDir: null,
+      containerDir,
+      wroteConfig: false,
+      wroteMcp: false,
+      error: `创建 cli_home 失败：${(err as Error)?.message ?? String(err)}`,
+    }
+  }
+
+  try {
+    if (kind === 'codex' && gatewayBaseUrl) {
+      const toml = codexConfigToml({
+        cfg: {
+          provider: String(args.provider ?? '').trim() || 'openai',
+          base_url: gatewayBaseUrl,
+          model: String(args.model ?? '').trim(),
+        },
+      })
+      // 每次都重写：刷新网关地址（服务重启后端口会变）
+      fs.writeFileSync(path.join(hostDir, 'config.toml'), toml, 'utf8')
+      wroteConfig = true
+      if (mcpConfig) {
+        // 在刚写好的 base 上追加 `[mcp_servers.paper_factory]`（只写变量名，不写令牌本体）
+        writeCodexMcpConfig(hostDir, mcpConfig)
+        wroteMcp = true
+      }
+    } else if (kind === 'claude_code' && mcpConfig) {
+      writeClaudeMcpConfig(hostDir, mcpConfig)
+      wroteMcp = true
+    } else if (kind === 'dsh' && mcpConfig) {
+      // dsh 读环境变量；同时写一份标准 mcp-config.json 供兼容版本读取
+      writeClaudeMcpConfig(hostDir, mcpConfig)
+      wroteMcp = true
+    }
+  } catch (err) {
+    return {
+      kind,
+      hostDir,
+      containerDir,
+      wroteConfig,
+      wroteMcp,
+      error: `写入 CLI 配置失败：${(err as Error)?.message ?? String(err)}`,
+    }
+  }
+
+  return { kind, hostDir, containerDir, wroteConfig, wroteMcp }
 }
 
 // ---------------------------------------------------------------------------

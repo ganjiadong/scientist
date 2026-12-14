@@ -31,6 +31,8 @@ import {
   type AnthropicSseEvent,
   type OpenAiChatResponse,
 } from '../agent/runners/anthropicBridge'
+import { handleMcpHttpBody, MCP_PROTOCOL_VERSION, type McpContext, type McpHostHooks } from '../mcp/server'
+import { isMcpEnabled } from '../agent/runners/mcpConfig'
 
 // ---------------------------------------------------------------------------
 // 类型
@@ -66,6 +68,25 @@ export interface GatewayLease {
   profile: LlmCallConfig
   /** 该令牌允许消耗的 token 上限（input+output）；缺省不限 */
   maxTokensBudget?: number | null
+  // -------------------------------------------------------------------------
+  // Phase 4 · MCP（`POST /mcp`）用的步骤上下文
+  //
+  // CLI 调 MCP 工具时**不传**任何内部 ID：`pf_submit_result` 该写哪个 result.json、
+  // 用哪个角色的 schema 校验、是不是只读角色，全部从这里取 —— 令牌即身份，
+  // 模型既伪造不了别人的上下文，也看不到宿主的其它路径。
+  // -------------------------------------------------------------------------
+  roleId?: string | null
+  roleDisplayName?: string | null
+  stage?: number | null
+  /** 工作区根目录（**宿主**绝对路径） */
+  workspacePath?: string | null
+  /** 该步骤的 `result.json` 宿主绝对路径；只读角色为 null（不落盘） */
+  resultPath?: string | null
+  /** 该角色输出 JSON Schema（`pf_submit_result` 校验用） */
+  outputSchema?: Record<string, unknown> | null
+  /** 只读角色：结果只在内存确认，不写工作区 */
+  readOnly?: boolean
+  model?: string | null
 }
 
 export interface GatewayUsageEvent {
@@ -95,6 +116,12 @@ export interface LlmGatewayOptions {
   host?: string
   /** 每次上游调用结束后的计量回调（宿主把这些数字写进 usage / 预算） */
   onUsage?: (event: GatewayUsageEvent) => void
+  /**
+   * Phase 4 · MCP 宿主钩子（`POST /mcp` 的 `pf_get_stage_context` / `pf_share_pull` /
+   * `pf_report_blocked` 落到平台侧的动作；不接线时这三个工具返回「不可用」而
+   * `pf_submit_result` 照常工作）。
+   */
+  mcp?: Partial<McpHostHooks>
   log?: (message: string) => void
 }
 
@@ -129,6 +156,28 @@ function bearerOf(req: http.IncomingMessage): string {
   if (header.toLowerCase().startsWith('bearer ')) return header.slice(7).trim()
   const apiKey = req.headers['x-api-key']
   return String(apiKey ?? '').trim()
+}
+
+/**
+ * 租约 → MCP 上下文。
+ *
+ * CLI 侧**没有**也不该有内部 ID：`pf_submit_result` 写哪个 `result.json`、
+ * 用哪个 schema 校验、能不能落盘，全看签令牌时登记的这份上下文。
+ */
+export function mcpContextOf(lease: GatewayLease): McpContext {
+  return {
+    sessionId: lease.sessionId ?? null,
+    runId: lease.runId ?? null,
+    stepId: lease.stepId ?? null,
+    roleId: lease.roleId ?? null,
+    roleDisplayName: lease.roleDisplayName ?? null,
+    stage: lease.stage ?? null,
+    workspacePath: lease.workspacePath ?? null,
+    resultPath: lease.resultPath ?? null,
+    outputSchema: lease.outputSchema ?? null,
+    readOnly: lease.readOnly === true,
+    model: lease.model ?? lease.profile?.model ?? null,
+  }
 }
 
 function readBody(req: http.IncomingMessage): Promise<string> {
@@ -387,6 +436,36 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
           return
         }
 
+
+        // -------------------------------------------------------------------
+        // Phase 4 · MCP（Streamable HTTP）：`POST /mcp`
+        //
+        // 同一个 `pf_gw_` 令牌既是 LLM 凭证也是 MCP 凭证 —— 令牌即身份，
+        // 上下文（role / 交付物路径 / schema / 只读标记）全部从租约解析。
+        // -------------------------------------------------------------------
+        if (path === '/mcp') {
+          if (!isMcpEnabled()) {
+            sendError(res, 404, 'not_found_error', '网关：MCP 已被 PAPER_FACTORY_MCP_ENABLED 关闭')
+            return
+          }
+          if (req.method !== 'POST') {
+            sendError(res, 405, 'invalid_request_error', '网关：MCP 端点只接受 POST')
+            return
+          }
+          const rawMcp = await readBody(req)
+          const mcpResult = await handleMcpHttpBody(rawMcp, {
+            context: mcpContextOf(entry.lease),
+            hooks: { ...(options.mcp ?? {}), log },
+          })
+          res.setHeader('mcp-protocol-version', MCP_PROTOCOL_VERSION)
+          if (mcpResult.body === null) {
+            res.writeHead(202, { 'content-length': 0 })
+            res.end()
+            return
+          }
+          sendJson(res, mcpResult.status, mcpResult.body)
+          return
+        }
         if (req.method === 'GET' && path === '/v1/models') {
           const profile = entry.lease.profile
           const upstream = upstreamUrlFor(profile.base_url, '/v1/models')

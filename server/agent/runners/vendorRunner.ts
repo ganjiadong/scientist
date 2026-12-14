@@ -19,6 +19,7 @@ import { buildCliStepResult, looksLikeResumeFailure, requestedCliSessionId } fro
 import { finalizeCliStep } from './cliFinalize'
 import { prepareCliRun } from './cliRun'
 import { createRunnerLocalModelEnv, leaseRunnerGateway, scrubSecrets, type RunnerGatewayLease } from './localModelEnv'
+import { describeMcpRegistration, isMcpAvailable, registerMcpForRunner } from './mcpRegister'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
 import { UcipChannel } from './ucip'
 import type { AgentRunner, AgentRunnerConfig, AgentRunnerKind, RunnerProbeResult } from './types'
@@ -131,6 +132,8 @@ export function createVendorRunner(spec: VendorRunnerSpec): AgentRunner {
           model: input.cfg.model,
           baseUrl: ctx.effectiveBaseUrl,
           readOnly,
+          // Phase 4：MCP 可用时 Prompt 首选 `pf_submit_result`（写 result.json 仍作兜底）
+          mcpEnabled: isMcpAvailable(),
         },
       })
       try {
@@ -154,6 +157,14 @@ export function createVendorRunner(spec: VendorRunnerSpec): AgentRunner {
         maxTokensBudget: input.goal?.token_budget
           ? Math.max(0, input.goal.token_budget - (input.goal.tokens_used ?? 0))
           : null,
+        // Phase 4：MCP 身份上下文（`pf_submit_result` 的落盘位置 / schema / 只读标记）
+        roleId: input.role.role_id,
+        roleDisplayName: input.role.display_name ?? null,
+        stage: input.run.stage ?? null,
+        workspacePath: ctx.workspaceRoot,
+        resultPath: readOnly ? null : ctx.paths.resultPath,
+        outputSchema: input.role.output_schema ?? null,
+        readOnly,
       })
       if (lease) notes.push(`gateway=${lease.base_url}`)
 
@@ -164,6 +175,16 @@ export function createVendorRunner(spec: VendorRunnerSpec): AgentRunner {
         ...(lease ? { apiKeyOverride: lease.api_key } : {}),
         ...(sessionHome ? { cliHomeForCli: sessionHome.cliDir } : {}),
       })
+      // Phase 4：MCP —— dsh 走 `PF_MCP_URL` / `PF_MCP_TOKEN` 环境变量（+ 兼容 mcp-config.json），
+      // 其它厂商引擎只给通用环境变量
+      const mcp = registerMcpForRunner({
+        kind: spec.kind,
+        cliHomeHostDir: sessionHome?.hostDir ?? null,
+        cliHomeCliPath: sessionHome?.cliDir ?? null,
+        gatewayBaseUrl: lease?.base_url ?? null,
+        token: lease?.api_key ?? null,
+      })
+      notes.push(describeMcpRegistration(mcp))
       const hooks: VendorConsumeHooks = {
         ...(input.onEvent ? { onEvent: input.onEvent } : {}),
         ...(input.onToken ? { onToken: input.onToken } : {}),
@@ -185,7 +206,7 @@ export function createVendorRunner(spec: VendorRunnerSpec): AgentRunner {
           const child = await ctx.run({
             hostArgv,
             containerArgv,
-            injectedEnv: { ...localEnv.env, ...(runnerConfig.env_overrides ?? {}) },
+            injectedEnv: { ...localEnv.env, ...mcp.env, ...(runnerConfig.env_overrides ?? {}) },
             stdin: prompt,
             onStdoutLine: (line) => consumeVendorLine(line, acc, hooks),
             onStderrLine: (line) => {

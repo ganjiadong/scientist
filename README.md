@@ -297,6 +297,67 @@ ws://<host>/api/v1/agent-sessions/<id>/tui/ws?cols=120&rows=32
 
 > 注：在 Node.js v22 / v24 下启动时日志中出现 `ExperimentalWarning: SQLite is an experimental feature` 属于 Node 内置 `node:sqlite` 的正常提示，不影响运行。
 
+
+### Phase 4：Paper Factory MCP Server（平台工具正式进 CLI）
+
+平台能力不再靠 Prompt 里写「请把 JSON 写进 result.json」，而是通过标准 **MCP**
+（JSON-RPC 2.0 over Streamable HTTP）暴露给所有 CLI —— 挂载在常驻网关的 `POST /mcp`
+（`server/mcp/server.ts`，零新增依赖），**复用同一枚 `pf_gw_*` 令牌鉴权**。
+
+四个工具（`tools/list` 可枚举，`inputSchema` 是标准 JSON Schema）：
+
+| 工具 | 作用 |
+| --- | --- |
+| `pf_submit_result` | 提交结构化结果：宿主用 `role.output_schema` 当场校验，**失败回字段级错误列表**（`isError: true` + `issues[{path,message}]`），模型在同一回合内改完重试；通过则原子写入该步骤的 `result.json`（只读角色只在内存确认，不污染工作区） |
+| `pf_get_stage_context` | 按需拉取 Goal / 上游摘要 / CoE 证据要求 / 约束（`section` 可选），减少首轮 Prompt 膨胀 |
+| `pf_share_pull` | 受控从只读 `/share` 拉取权重 / 数据集到工作区并记事件（宿主钩子实现） |
+| `pf_report_blocked` | 显式登记阻塞原因（`category` / `suggested_action`），触发前端人工介入提示 |
+
+**令牌即身份**：CLI 不传、也不能传任何内部 ID —— `sessionId` / `runId` / `stepId` /
+`roleId` / 工作区与交付物路径全部由网关从令牌租约（`GatewayLease`）解析，模型既伪造不了别人的
+上下文，也看不到宿主的其它路径；令牌吊销后 `401`。
+
+### Phase 4：MCP 自动注册到 `codex` / `claude_code` / `dsh`
+
+网关在跑且没被 `PAPER_FACTORY_MCP_ENABLED=0` 关掉时，每个步骤自动把 MCP 挂进该 CLI 的会话配置：
+
+- **codex**：`CODEX_HOME/config.toml` 追加 `[mcp_servers.paper_factory]`
+  （`url` + `bearer_token_env_var = "PF_MCP_TOKEN"`，**配置文件里没有令牌本体**）；
+- **claude_code**：`cli_home/claude_code/mcp-config.json` + `--mcp-config <path>`；
+- **dsh**：`PF_MCP_URL` / `PF_MCP_TOKEN` 环境变量（另写一份 `mcp-config.json` 供兼容版本读）。
+
+Prompt（`promptContract.ts`）在 MCP 可用时把交付契约的第一条改成「调用 `pf_submit_result`」，
+写 `result.json` / 末尾 JSON 代码块退化为**兜底** —— 老 CLI、`custom_cli` 与离线路径行为不变。
+
+### Phase 4：内置 Agent 循环彻底退场（代码库瘦身）
+
+Phase 1–3 已经把执行路径全量切到外部 CLI，遗留的 `agent/agentLoop.ts`（1152 行）与
+`agent/tools/`（17 个自研工具）在生产路径上只剩几个纯辅助函数被引用。本轮按「先迁后删」清理：
+
+- 抽离成独立轻模块：`agent/schemaValidate.ts`（角色 payload 校验，`promptContract` /
+  `payloadRepair` / MCP 三处共用）、`agent/reviewCheckpoint.ts`（跨 turn 人工放行 checkpoint）、
+  `agent/inputQueue.ts`（执行中插话的 drain）；
+- 生产代码不再 import `agentLoop.ts` / `agent/tools/**`：评审团每个变体、子 Agent 步骤都改为
+  经 `stepRunnerFor()` 走外部 CLI；`AgentSessionRuntime` 的缺省内核变成 `runStepWithRunner`；
+- 跨 turn 人工放行语义保留：manual 模式下 `buildCliStepResult` 收到 `reviewCheckpoint` 就返回
+  `finish_reason='awaiting_review'` / `nextState='awaiting_input'`（产出照常落库，等人工放行）；
+- 删除 `agentLoop.ts` + `agent/tools/` 全部文件，以及只覆盖内置循环的历史单测（agentLoop /
+  applyPatch / writeFile / execCommand / yoloNoPrompt / selfStop / selfStopConvergence /
+  policySeam / guards / concurrencyWiring / steer / branchWorkspace / subagent 共 13 个）；
+- 需要假 CLI 的编排用例改用**测试专用**脚本化替身（`agent/__tests__/stubRunner.ts`，认识
+  `submit_result` / `finish` / `report_blocked`），核心业务断言（闸门、台账、面板聚合、成本、
+  输出上限、claim 校验）全部保留。
+
+### Phase 4：TUI 启动前准备 `cli_home`（补 Phase 3 审查缺口）
+
+`GET /api/v1/agent-sessions/:id/tui/ws` 接管前会先跑 `prepareCliTuiHome()`：
+
+1. 建出 `<workspace>/.pf/sessions/<id>/cli_home/<runner>/`（全新会话第一次接管时它还不存在，
+   `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `DSH_HOME` 直接指空目录会让 CLI 行为不定）；
+2. `codex` 的 `config.toml` **每次重写**：`base_url` 指向**当前**网关（服务重启后端口会变，
+   旧文件会让 CLI 一连就报错）、`wire_api = "chat"`、只引用 `env_key = "OPENAI_API_KEY"`，
+   并在 MCP 开启时带上 `[mcp_servers.paper_factory]`；
+3. 写入失败只告警**不阻断**：最差是没有预置配置，TUI 仍然能开。
 ---
 
 ## 快速开始：一键部署

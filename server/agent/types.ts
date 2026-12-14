@@ -580,7 +580,13 @@ export interface TurnUsageInfo {
   compactions: number
 }
 
-export type AgentFinishReason = 'self_stop' | 'submit_result' | 'finish' | 'report_blocked'
+export type AgentFinishReason =
+  | 'self_stop'
+  | 'submit_result'
+  | 'finish'
+  | 'report_blocked'
+  /** Phase 4：产出完整但停在「等人工放行」的跨 turn checkpoint（原内置循环的落点） */
+  | 'awaiting_review'
 
 export interface AgentStepError {
   kind: 'budget' | 'no_progress' | 'aborted' | 'llm' | 'invalid_payload' | 'blocked'

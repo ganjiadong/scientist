@@ -30,6 +30,7 @@ import {
 } from './cliOutcome'
 import { finalizeCliStep } from './cliFinalize'
 import { createRunnerLocalModelEnv, leaseRunnerGateway, scrubSecrets, type RunnerGatewayLease } from './localModelEnv'
+import { describeMcpRegistration, isMcpAvailable, registerMcpForRunner } from './mcpRegister'
 import { prepareCliRun } from './cliRun'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
 import { fileDiffFromCodexItem, planFromCodexItem, thinkingFromCodexItem, UcipChannel } from './ucip'
@@ -408,6 +409,8 @@ export const codexRunner: AgentRunner = {
         model: input.cfg.model,
         baseUrl: ctx.effectiveBaseUrl,
         readOnly,
+        // Phase 4：MCP 可用时 Prompt 首选 `pf_submit_result`（写 result.json 仍作兜底）
+        mcpEnabled: isMcpAvailable(),
       },
     })
     // 上一次尝试可能留下 result.json：必须先删，否则会把旧结果当成新结果
@@ -430,6 +433,14 @@ export const codexRunner: AgentRunner = {
       maxTokensBudget: input.goal?.token_budget
         ? Math.max(0, input.goal.token_budget - (input.goal.tokens_used ?? 0))
         : null,
+      // Phase 4：MCP 身份上下文（`pf_submit_result` 该写哪个 result.json / 用哪份 schema）
+      roleId: input.role.role_id,
+      roleDisplayName: input.role.display_name ?? null,
+      stage: input.run.stage ?? null,
+      workspacePath: ctx.workspaceRoot,
+      resultPath: readOnly ? null : ctx.paths.resultPath,
+      outputSchema: input.role.output_schema ?? null,
+      readOnly,
     })
     if (lease) notes.push(`gateway=${lease.base_url}`)
     const codexHomeHost = sessionHome?.hostDir ?? containerHome?.hostDir
@@ -444,6 +455,17 @@ export const codexRunner: AgentRunner = {
       ...(codexHomeCli ? { codexHomeForCli: codexHomeCli } : {}),
       ...(sessionHome ? { keepTempDir: true } : {}),
     })
+
+    // Phase 4：把平台 MCP 工具挂进本次的 `CODEX_HOME/config.toml`
+    // （只写 `bearer_token_env_var` 变量名，令牌本体走 PF_MCP_TOKEN 环境变量）
+    const mcp = registerMcpForRunner({
+      kind: 'codex',
+      cliHomeHostDir: codexHomeHost ?? null,
+      cliHomeCliPath: codexHomeCli ?? null,
+      gatewayBaseUrl: lease?.base_url ?? null,
+      token: lease?.api_key ?? null,
+    })
+    notes.push(describeMcpRegistration(mcp))
 
     const hooks: CodexConsumeHooks = {
       ...(input.onEvent ? { onEvent: input.onEvent } : {}),
@@ -465,7 +487,7 @@ export const codexRunner: AgentRunner = {
       const child = await ctx.run({
         hostArgv,
         containerArgv,
-        injectedEnv: { ...localEnv.env, ...(runnerConfig.env_overrides ?? {}) },
+        injectedEnv: { ...localEnv.env, ...mcp.env, ...(runnerConfig.env_overrides ?? {}) },
         stdin: prompt,
         onStdoutLine: (line) => consumeCodexJsonLine(line, acc, hooks),
         onStderrLine: (line) => {

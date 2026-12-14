@@ -27,7 +27,7 @@ import {
   isStructuredOutputError,
 } from './llm'
 import { AGENT_ROLES, ALL_STAGES, ROLE_MAP, STAGE_LABELS } from './roles'
-import { enableReviewCheckpoint, isAwaitingReview, runAgentStep } from './agent/agentLoop'
+import { enableReviewCheckpoint, isAwaitingReview } from './agent/reviewCheckpoint'
 import { AgentSessionRegistry } from './agent/session/registry'
 import { AgentSessionRuntime } from './agent/session/runtime'
 import type { AgentSessionRecord } from './agent/session/types'
@@ -3783,6 +3783,15 @@ export class PipelineEngine {
     let usage = emptyUsage()
     let turns = 0
     let lastText = ''
+    // CLI-Only：评审团每个变体都是一次**独立的 CLI 步骤**（内置循环已删除）。
+    // 路由与其它步骤一致：role/group → 引擎，`stepRunnerFor` 负责 Phase 3 的会话续接与 UCIP 桥接。
+    const panelRunner = this.stepRunnerFor(
+      this.runnerRouteFor(opts.run, opts.roleId, input.role.group),
+      opts.run,
+      opts.stage,
+      opts.roleId,
+      input.cfg?.model,
+    )
     for (const [index, variant] of opts.variants.entries()) {
       const focus = `\n\n## 评审团分工（${index + 1}/${opts.variants.length}）：${variant.label}\n${variant.rubric}`
       const layers = (input.context.layers ?? []).map((layer) =>
@@ -3796,7 +3805,7 @@ export class PipelineEngine {
         focus: variant.focus,
         scope_key: RUN_SCOPE_KEY,
       })
-      const result = await runAgentStep({
+      const result = await panelRunner({
         ...input,
         instruction: `${input.instruction}${focus}`,
         context: { ...input.context, layers },
@@ -4061,7 +4070,15 @@ export class PipelineEngine {
           },
         })
     const startedAt = Date.now()
-    const result = await runAgentStep({
+    // CLI-Only：子 Agent 也是一次独立的 CLI 步骤（内置循环已删除），路由与父步骤同一套
+    const childRunner = this.stepRunnerFor(
+      this.runnerRouteFor(run, childRoleId, role.group),
+      run,
+      input.stage,
+      childRoleId,
+      resolved.llmConfig?.model,
+    )
+    const result = await childRunner({
       run: {
         run_id: run.id,
         project_id: run.project_id,

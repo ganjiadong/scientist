@@ -13,7 +13,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { AgentStepInput, ChatMessageInput, RoleManifest } from '../types'
-import { validateRolePayload } from '../tools/submitResult'
+import { validateRolePayload } from '../schemaValidate'
 
 export const PF_RUNS_DIR = '.pf/runs'
 
@@ -168,6 +168,12 @@ export interface RenderCliPromptOptions {
    * 改为自由协作指引。`writeCliPrompt` 会依据 `isStandaloneRun()` 自动打开。
    */
   standalone?: boolean
+  /**
+   * Phase 4：平台 MCP 工具是否可用（网关在跑且没被 `PAPER_FACTORY_MCP_ENABLED=0` 关掉）。
+   * 可用时交付契约**优先**引导调 `pf_submit_result`（宿主直接收对象、当场回字段级错误），
+   * 写 `result.json` / 末尾 JSON 代码块退化为兜底 —— 老 CLI 与离线路径行为不变。
+   */
+  mcpEnabled?: boolean
 }
 
 /**
@@ -268,6 +274,20 @@ export function renderCliPrompt(
     readOnly ? '## 交付契约（只读角色 · 必须严格遵守）' : '## 交付契约（必须严格遵守）',
   )
   lines.push('')
+  // Phase 4：MCP 可用时把 `pf_submit_result` 放在交付契约第一条（写文件 / 末尾 JSON 仍是兜底）
+  if (options.mcpEnabled === true) {
+    lines.push(
+      '0. **首选交付方式：调用平台工具 `pf_submit_result`**（已通过 MCP 挂到本次 CLI 会话）。' +
+        '把满足下面 JSON Schema 的对象作为 `payload` 参数提交即可；校验不通过会当场返回逐字段的错误列表，' +
+        '按提示改正后**重新调用**（不要因此放弃，也不要编造字段）。',
+    )
+    lines.push(
+      readOnly
+        ? '   （本角色只读：`pf_submit_result` 只做校验与内存确认，不会写工作区文件。）'
+        : `   （等价兜底仍然有效：把同一份 JSON 写进 \`${paths.relativeResultPath}\`；两条路宿主验收标准相同。）`,
+    )
+    lines.push('')
+  }
   if (readOnly) {
     lines.push(
       '1. **当前为只读角色**：禁止创建或修改任何文件（包括 `' +

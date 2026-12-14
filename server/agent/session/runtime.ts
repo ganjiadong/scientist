@@ -11,7 +11,7 @@
  * - 收件箱 `agent_inbox` + 调用方内存队列合并注入，turn 结束把被消费的条目落 `consumed_at`；
  * - `AgentStepResult.transcript` 的增量落 `agent_messages`，`usageDelta` 累加进 `usage_json`，`nextState → status`。
  */
-import { runAgentStep } from '../agentLoop'
+import { runStepWithRunner } from '../runners/registry'
 import type { UcipEvent } from '../runners/ucip'
 import type { AgentStepInput, AgentStepResult, ChatMessageInput, TurnInput } from '../types'
 import { withSessionLock } from './lock'
@@ -30,7 +30,7 @@ import {
 
 export interface AgentSessionRuntimeOptions {
   registry: AgentSessionRegistry
-  /** 注入内核（测试用假 runStep；缺省 `runAgentStep`） */
+  /** 注入内核（测试用假 runStep；缺省直接走 `runStepWithRunner` = 外部 CLI） */
   runStep?: (input: AgentStepInput) => Promise<AgentStepResult>
   now?: () => string
   log?: (message: string, detail?: unknown) => void
@@ -117,7 +117,8 @@ export class AgentSessionRuntime {
 
   constructor(options: AgentSessionRuntimeOptions) {
     this.registry = options.registry
-    this.runStep = options.runStep ?? runAgentStep
+    // CLI-Only：缺省直接进外部 CLI 执行器（内置循环已删除；生产路径由 manager 注入带路由的 runStep）
+    this.runStep = options.runStep ?? ((input) => runStepWithRunner(input))
     this.now = options.now ?? (() => new Date().toISOString())
     this.log = options.log ?? (() => undefined)
     this.onUcipEvent = options.onUcipEvent ?? null
