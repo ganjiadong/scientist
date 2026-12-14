@@ -151,10 +151,13 @@ test('localModelEnv: Custom CLI 注入 PF_LLM_* 与 OpenAI/Anthropic 兼容变�
   assert.equal(describeRunnerEnv(direct.env).every((item) => !item.value.includes(SECRET)), true)
 })
 
-test('localModelEnv: builtin 不注入任何环境变量；composeRunnerEnv 优先级 = overrides 最高', async () => {
-  const env = await createRunnerLocalModelEnv({ kind: 'builtin', cfg: LOCAL_CFG })
-  assert.deepEqual(env.env, {})
-  assert.equal(env.summary.key_source, 'none')
+test('localModelEnv: dsh 注入 DEEPSEEK_* + OPENAI_* + PF_LLM_*；composeRunnerEnv 优先级 = overrides 最高', async () => {
+  const env = await createRunnerLocalModelEnv({ kind: 'dsh', cfg: LOCAL_CFG })
+  assert.equal(env.env.DEEPSEEK_BASE_URL, LOCAL_CFG.base_url)
+  assert.equal(env.env.OPENAI_API_KEY, env.env.DEEPSEEK_API_KEY)
+  assert.equal(env.env.PF_LLM_MODEL, LOCAL_CFG.model)
+  assert.deepEqual(env.summary.injected, Object.keys(env.env).sort())
+  assert.equal(env.tempDir, null, 'dsh 不需要临时 CODEX_HOME')
   await env.cleanup()
 
   const composed = composeRunnerEnv(

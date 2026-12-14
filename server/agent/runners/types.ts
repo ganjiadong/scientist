@@ -1,31 +1,44 @@
 /**
  * AgentRunner（可插拔执行引擎层）· 类型契约
  *
- * 目标：把「一个 Agent 节点怎么跑」从 `agentLoop` 单一路径解耦成可插拔 Runner。
- * - `builtin`：现有自研工具循环（`runAgentStep`），**默认值，行为逐字节不变**；
- * - `codex` / `claude_code` / `deepseek_harness` / `antigravity` / `custom_cli`：
- *   通过 Prompt 驱动外部 CLI，本地模型经 `localModelEnv.ts` 注入隔离环境
- *   （不动宿主机 `~/.codex` / `~/.claude` / `~/.deepseek` / `~/.antigravity`）。
+ * **CLI-Only**：所有 Agent（流水线 26 角色 + 独立 Agent Console 会话）都通过**外部 CLI**执行，
+ * 平台不再内置进程内 Agent 循环。默认引擎 = `codex`。
+ * - `codex`：`codex exec --json`（默认引擎）；
+ * - `claude_code` / `dsh`（DeepSeek Harness CLI）/ `antigravity` / `custom_cli`：Prompt 驱动外部 CLI，
+ *   本地模型经 `localModelEnv.ts` 注入隔离环境（不动宿主机 `~/.codex` / `~/.claude` / `~/.dsh`）。
+ *
+ * 向后兼容：数据库 / 旧请求里残留的 `builtin`（已移除的进程内循环）与 `deepseek_harness`（旧名）
+ * 会在 `normalizeRunnerConfig` 里自动迁移到 `codex` / `dsh`，老库平滑升级不报错。
  *
  * 本文件只定义契约，不引入任何运行时依赖。
  */
 import type { AgentStepInput, AgentStepResult } from '../types'
 import { ROLE_PERMISSION_PROFILES } from '../../policy/profiles'
 
-/** 已实现（可路由）的 Runner 种类 */
+/** 已实现（可路由）的 Runner 种类；`codex` 是默认引擎 */
 export const AGENT_RUNNER_KINDS = [
-  'builtin',
   'codex',
   'claude_code',
-  'deepseek_harness',
+  'dsh',
   'antigravity',
   'custom_cli',
 ] as const
 export type AgentRunnerKind = (typeof AGENT_RUNNER_KINDS)[number]
 
 /**
+ * 旧 Runner 名 → 当前 Runner 名（只读迁移表，不参与新写入）。
+ * - `builtin`：进程内 Agent 循环已在 Phase 1 移除，自动迁移到默认引擎 `codex`；
+ * - `deepseek_harness`：DeepSeek Harness CLI 的旧名称，规范化为 `dsh`。
+ */
+export const LEGACY_RUNNER_KIND_ALIASES: Record<string, AgentRunnerKind> = {
+  builtin: 'codex',
+  deepseek_harness: 'dsh',
+}
+export type LegacyRunnerKind = keyof typeof LEGACY_RUNNER_KIND_ALIASES
+
+/**
  * 预留扩展位（当前为空）：类型/逻辑上保留这条通道，
- * 后续加新 Runner 时先登记在这里，运行时按「未实现 → 回落 builtin」处理。
+ * 后续加新 Runner 时先登记在这里，运行时按「未实现 → 回落默认引擎 codex」处理。
  */
 export const PLANNED_RUNNER_KINDS: readonly string[] = []
 export type PlannedRunnerKind = string
@@ -35,8 +48,9 @@ export type AgentRunnerKindInput = AgentRunnerKind
 
 /**
  * 执行位置：
- * - `host_workspace`：在**工作区根目录**（宿主侧 `run.workspace_path` / 分支工作区）直接跑 CLI（本轮完整实现）；
- * - `in_container`：预留给「在项目容器内跑 CLI」，本轮只占位，不会静默降级。
+ * - `host_workspace`：在**工作区根目录**（宿主侧 `run.workspace_path` / 分支工作区）直接跑 CLI；
+ * - `in_container`：在项目 1:1 容器里跑 CLI（见 `containerExec.ts`；CLI 工具链由宿主机
+ *   `.tooling` 只读挂载到 `/opt/pf-tools:ro` 共享，容器镜像无需预装 Node/npm）。
  */
 export const AGENT_RUNNER_EXECUTION_TARGETS = ['host_workspace', 'in_container'] as const
 export type AgentRunnerExecutionTarget = (typeof AGENT_RUNNER_EXECUTION_TARGETS)[number]
@@ -86,7 +100,7 @@ export interface RunnerProbeResult {
   kind: AgentRunnerKind
   display_name: string
   available: boolean
-  /** 解析到的可执行文件（绝对路径或 PATH 上的名字）；`builtin` 为 null */
+  /** 解析到的可执行文件（绝对路径或 PATH 上的名字） */
   binary: string | null
   version: string | null
   /** 面向用户的诊断信息（**绝不含 api_key**） */
@@ -110,10 +124,9 @@ const FULL_FEATURES: RunnerProbeFeatures = {
  * 的容器内探测复用）。取值必须与各 Runner `probe()` 里声明的 `features` 一致。
  */
 export const RUNNER_FEATURE_MATRIX: Record<AgentRunnerKind, RunnerProbeFeatures> = {
-  builtin: { ...FULL_FEATURES },
   codex: { ...FULL_FEATURES },
   claude_code: { ...FULL_FEATURES },
-  deepseek_harness: { ...FULL_FEATURES },
+  dsh: { ...FULL_FEATURES },
   antigravity: { ...FULL_FEATURES },
   custom_cli: { ...FULL_FEATURES, sandbox_control: false },
 }
@@ -123,33 +136,46 @@ export interface AgentRunner {
   readonly kind: AgentRunnerKind
   /** 检测二进制是否存在 / 版本 / 可用性；永远 resolve，不 reject */
   probe(config?: Partial<AgentRunnerConfig>): Promise<RunnerProbeResult>
-  /** 执行一步：入参与 `runAgentStep` 完全一致，出参也是标准 `AgentStepResult` */
+  /** 执行一步：入参即标准 `AgentStepInput`，出参是标准 `AgentStepResult` */
   run(input: AgentStepInput, runnerConfig: AgentRunnerConfig): Promise<AgentStepResult>
 }
 
 export const RUNNER_DISPLAY_NAMES: Record<AgentRunnerKind, string> = {
-  builtin: '内置 Agent 循环（builtin）',
   codex: 'Codex CLI（codex exec）',
   claude_code: 'Claude Code CLI（claude -p）',
-  deepseek_harness: 'DeepSeek Harness CLI（deepseek）',
+  dsh: 'DSH CLI（dsh）',
   antigravity: 'Antigravity CLI（antigravity）',
   custom_cli: '自定义 CLI（command_template）',
 }
 
-export const DEFAULT_AGENT_RUNNER_CONFIG: AgentRunnerConfig = { kind: 'builtin' }
+/** 默认引擎：Codex + 项目容器内执行（CLI 工具链由宿主机 `.tooling` 只读挂载共享） */
+export const DEFAULT_AGENT_RUNNER_CONFIG: AgentRunnerConfig = {
+  kind: 'codex',
+  execution_target: 'in_container',
+}
 
-/** 零破环默认值：任何缺省/非法配置都收敛到 builtin */
+/** 是否是**当前**可路由的 Runner 名（旧名不算，需先走 `normalizeRunnerKind`） */
 export function isAgentRunnerKind(value: unknown): value is AgentRunnerKind {
   return typeof value === 'string' && (AGENT_RUNNER_KINDS as readonly string[]).includes(value)
 }
 
-export function isPlannedRunnerKind(value: unknown): boolean {
-  return typeof value === 'string' && (PLANNED_RUNNER_KINDS as readonly string[]).includes(value)
+/** 是否是旧 Runner 名（`builtin` / `deepseek_harness`） */
+export function isLegacyRunnerKind(value: unknown): value is LegacyRunnerKind {
+  return typeof value === 'string' && Object.hasOwn(LEGACY_RUNNER_KIND_ALIASES, value)
 }
 
-/** 外部 CLI（非 builtin）才需要二进制 / 临时环境 / 结构化结果文件 */
-export function isExternalRunnerKind(kind: AgentRunnerKind): boolean {
-  return kind !== 'builtin'
+/**
+ * 宽松解析 Runner 名：当前名原样返回，旧名按 `LEGACY_RUNNER_KIND_ALIASES` 迁移，
+ * 其它一律 `null`（调用方决定是回落默认还是 422）。
+ */
+export function normalizeRunnerKind(value: unknown): AgentRunnerKind | null {
+  if (isAgentRunnerKind(value)) return value
+  if (!isLegacyRunnerKind(value)) return null
+  return LEGACY_RUNNER_KIND_ALIASES[value] ?? null
+}
+
+export function isPlannedRunnerKind(value: unknown): boolean {
+  return typeof value === 'string' && (PLANNED_RUNNER_KINDS as readonly string[]).includes(value)
 }
 
 function asStringArray(value: unknown): string[] | undefined {
@@ -170,8 +196,9 @@ function asStringRecord(value: unknown): Record<string, string> | undefined {
 }
 
 /**
- * 宽松归一：接受任意来源（DB JSON / HTTP body / 环境变量），
- * 非法 `kind` 一律回落 `builtin`（宁可保持旧行为，也不在运行期炸掉流水线）。
+ * 宽松归一：接受任意来源（DB JSON / HTTP body / 环境变量）。
+ * `kind` 先按 `normalizeRunnerKind` 兼容迁移旧名；仍非法则回落 `fallback.kind`（默认 `codex`）
+ * —— 宁可回落到默认引擎，也不在运行期炸掉流水线。
  */
 export function normalizeRunnerConfig(
   raw: Partial<AgentRunnerConfig> | Record<string, unknown> | null | undefined,
@@ -179,7 +206,8 @@ export function normalizeRunnerConfig(
 ): AgentRunnerConfig {
   if (!raw || typeof raw !== 'object') return { ...fallback }
   const source = raw as Record<string, unknown>
-  const kind = isAgentRunnerKind(source.kind) ? source.kind : fallback.kind
+  const fallbackKind = normalizeRunnerKind(fallback.kind) ?? DEFAULT_AGENT_RUNNER_CONFIG.kind
+  const kind = normalizeRunnerKind(source.kind) ?? fallbackKind
   const target = source.execution_target
   const sandbox = source.sandbox
   const config: AgentRunnerConfig = { kind }
@@ -206,11 +234,6 @@ export function normalizeRunnerConfig(
     config.sandbox = sandbox as RunnerSandboxMode
   }
   return config
-}
-
-/** 配置是否「等价于 builtin」（用于跳过外部 Runner 的日志/探测噪音） */
-export function isBuiltinConfig(config: AgentRunnerConfig | null | undefined): boolean {
-  return !config || config.kind === 'builtin'
 }
 
 export type { AgentStepInput, AgentStepResult }

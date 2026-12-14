@@ -31,8 +31,8 @@ import { enableReviewCheckpoint, isAwaitingReview, runAgentStep } from './agent/
 import { AgentSessionRegistry } from './agent/session/registry'
 import { AgentSessionRuntime } from './agent/session/runtime'
 import type { AgentSessionRecord } from './agent/session/types'
-// Runner 层（可插拔执行引擎）：路由解析 + 统一执行入口（默认 builtin，零破坏）
-import { runStepWithRunner } from './agent/runners/registry'
+// Runner 层（CLI-Only 执行引擎）：路由解析 + 统一执行入口（默认 codex；无进程内循环可退）
+import { runStepWithRunner, type RunnerStepExecutor } from './agent/runners/registry'
 import type { RunnerRoute, RunnerScopeConfig } from './agent/runners/routing'
 import { resolveExecTarget } from './agent/runners/containerExec'
 import { buildRunnerStepMeta } from './pipeline/cliArtifacts'
@@ -41,7 +41,7 @@ import { resolveSandboxModeForRole, type AgentRunnerConfig } from './agent/runne
 // 本文件只保留「取 hooks → 调这里 → 写日志与事件」的胶水。
 import {
   containerRefFromSessionDetail,
-  disabledRunnerRoute,
+  fallbackRunnerRoute,
   formatRunnerSelectedEvent,
   resolveEngineRunnerRoute,
   runnerOverridesView,
@@ -401,19 +401,24 @@ export interface PipelineEngineHooks {
     ctx: { attempt_id: string | null; node_id: string | null; scope_key: string | null },
   ) => void
   /**
-   * R3（§8）：会话运行时接缝（store 在 R4 接线；缺省 → `PAPER_FACTORY_AGENT_SESSIONS_DB` 自举，
-   * 两者都没有时保持「节点直接调 `runAgentStep`」的旧路径，行为逐字节等价）。
+   * R3（§8）：会话运行时接缝（store 在 R4 接线；缺省 → `PAPER_FACTORY_AGENT_SESSIONS_DB` 自举）。
+   * 缺席时节点**仍然**经 `runStepWithRunner` 跑外部 CLI（CLI-Only，没有进程内循环可退）。
    */
   getAgentSessions?: () => AgentSessionRuntime | null
   /**
-   * Runner 层（可插拔执行引擎）：解析该角色这一步该用哪个 Runner。
-   * 缺省 → 引擎内部按 `PAPER_FACTORY_DEFAULT_RUNNER` / builtin 兜底（不改旧行为）。
+   * Runner 层：解析该角色这一步该用哪个 Runner。
+   * 缺省 → 引擎内部按 `PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `codex` 兜底。
    */
   resolveRunnerRoute?: (args: {
     roleId: string
     group: string
     pipeline?: RunnerScopeConfig | null
   }) => RunnerRoute
+  /**
+   * Runner 层：真正执行一步的外部 CLI 执行器。
+   * 缺省 = `runStepWithRunner`（真实子进程）；测试可注入替身（不需要装 codex / claude）。
+   */
+  runStepWithRunner?: RunnerStepExecutor
   /**
    * R5（§1）· 会话闸门放行（`store` 注入 → `AgentSessionManager.releaseSession`）。
    *
@@ -464,7 +469,7 @@ export interface PipelineRecord {
   prompt_overrides: Record<string, Partial<AgentRoleParamConfig>>
   /**
    * Runner 层（可插拔执行引擎）：单条流水线的 Runner 覆盖。
-   * 形状 `{ default?, groups?, roles? }`；空/缺省 = 不覆盖（走配置中心或 builtin）。
+   * 形状 `{ default?, groups?, roles? }`；空/缺省 = 不覆盖（走配置中心 / 默认引擎 codex）。
    */
   runner_overrides?: RunnerScopeConfig
   state: PipelineStateSnapshot
@@ -659,7 +664,7 @@ export class PipelineEngine {
     attemptNo: number
     agentInput: AgentStepInput
   }): Promise<AgentStepResult> {
-    // Runner 层：先解析这一步该用哪个执行引擎（缺省 builtin = 旧路径，行为不变）
+    // Runner 层：先解析这一步该用哪个执行引擎（CLI-Only：默认 codex，缺省也不再回退内置循环）
     const route = this.runnerRouteFor(args.run, args.roleId, args.agentInput.role.group)
     const stepRunner = this.stepRunnerFor(
       route,
@@ -668,7 +673,7 @@ export class PipelineEngine {
       args.roleId,
       args.agentInput.cfg?.model,
     )
-    const runInput = stepRunner ?? runAgentStep
+    const runInput = stepRunner
     const sessions = this.agentSessions()
     if (!sessions) return runInput(args.agentInput)
     const previousActive = args.run.activeSessionId
@@ -693,8 +698,8 @@ export class PipelineEngine {
           args.run.activeSessionId = session.id
         },
         memoryQueueFor: (session) => sessionQueueOf(args.run, session.id),
-        // Runner 层：外部 CLI 由 `runStepWithRunner` 执行；builtin 时缺省（runtime 用 runAgentStep）
-        ...(stepRunner ? { runStep: stepRunner } : {}),
+        // Runner 层：全部经外部 CLI 执行（`runStepWithRunner`，容器/宿主机由 route 决定）
+        runStep: stepRunner,
         // prompt / 工具表 / policy / 模型绑定全部来自 `pipelineEngine` 已装配好的 agentInput
         build: ({ historySeed, pendingInput, session }) => ({
           ...args.agentInput,
@@ -708,7 +713,7 @@ export class PipelineEngine {
       // 会话已开但 turn 内部失败：维持 run 级错误语义（原样抛出，由 runOneStep / runStepV2 处理）
       if (opened) throw err
       // 会话没开出来（建表/落库失败等）→ 回退旧路径，绝不让会话层拖垮跑批
-      this.warnSession('会话开启失败，回退直接调用 runAgentStep', err)
+      this.warnSession('会话开启失败，回退直接调用外部 CLI 执行器', err)
       return runInput(args.agentInput)
     } finally {
       args.run.activeSessionId = previousActive
@@ -718,7 +723,7 @@ export class PipelineEngine {
   /**
    * Runner 层：解析这一步的执行路由。
    * `hooks.resolveRunnerRoute`（store 注入，带配置中心 + 环境变量）优先；未接线时按纯函数兜底
-   * （`PAPER_FACTORY_DEFAULT_RUNNER` / builtin），保证没有 store 的测试与旧部署行为不变。
+   * （`PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `codex`），保证没有 store 的测试与旧部署行为一致。
    */
   private runnerRouteFor(run: PipelineRecord, roleId: string, group: string): RunnerRoute {
     try {
@@ -729,14 +734,14 @@ export class PipelineEngine {
         resolver: this.hooks.resolveRunnerRoute,
       })
     } catch (err) {
-      this.warnSession('Runner 路由解析失败，回落 builtin', err)
-      return disabledRunnerRoute({ roleId, group })
+      this.warnSession('Runner 路由解析失败，回落默认引擎 codex', err)
+      return fallbackRunnerRoute({ roleId, group })
     }
   }
 
   /**
-   * Runner 层：外部 Runner 的执行函数（builtin 返回 null = 保持旧路径，零开销零行为变化）。
-   * 选中外部 Runner 时写一条日志 + `runner_selected` 事件（记录 runner_kind / source / model）。
+   * Runner 层：这一步的外部 CLI 执行函数（**总是**返回，CLI-Only 没有「不走 Runner」的分支）。
+   * 写一条日志 + `runner_selected` 事件（记录 runner_kind / source / model / target）。
    */
   private stepRunnerFor(
     route: RunnerRoute,
@@ -744,16 +749,16 @@ export class PipelineEngine {
     stage: number,
     roleId: string,
     model: string | null | undefined,
-  ): ((input: AgentStepInput) => Promise<AgentStepResult>) | null {
+  ): (input: AgentStepInput) => Promise<AgentStepResult> {
     const config: AgentRunnerConfig = route.config
-    if (config.kind === 'builtin') return null
     this.pushLog(run, stage, roleId, 'info', runnerSelectedLogLine(route, model))
     this.pushEvent(
       run,
       'runner_selected',
       formatRunnerSelectedEvent({ stage, roleId, route, model }),
     )
-    return (input: AgentStepInput) => runStepWithRunner(input, config)
+    const executor: RunnerStepExecutor = this.hooks.runStepWithRunner ?? runStepWithRunner
+    return (input: AgentStepInput) => executor(input, config)
   }
 
   /**
@@ -773,7 +778,7 @@ export class PipelineEngine {
 
   /**
    * Runner 层：本步外部 CLI 的诊断元数据（任务包路径 + **脱敏**复现命令）。
-   * builtin 步骤 / 没落盘任务包的步骤返回 `undefined`（不写 `runner_meta`）。
+   * 没落盘任务包的步骤返回 `undefined`（不写 `runner_meta`）。
    */
   private runnerMetaFor(args: {
     run: PipelineRecord
@@ -786,7 +791,6 @@ export class PipelineEngine {
     if (!args.artifacts) return undefined
     try {
       const route = this.runnerRouteFor(args.run, args.roleId, args.group)
-      if (route.config.kind === 'builtin') return undefined
       const containerRef =
         resolveExecTarget(route.config) === 'in_container'
           ? this.runnerContainerRefFor(args.run)
@@ -1252,7 +1256,7 @@ export class PipelineEngine {
       execution_mode?: PipelineExecutionMode
       step_mode?: boolean
       budget_config?: Partial<PipelineBudgetConfig> | null
-      /** Runner 层：单条流水线的覆盖（`null` = 清空覆盖，回到配置中心/builtin） */
+      /** Runner 层：单条流水线的覆盖（`null` = 清空覆盖，回到配置中心 / 默认引擎） */
       runner_overrides?: RunnerScopeConfig | null
     },
   ): PipelineRecord {
@@ -2701,7 +2705,7 @@ export class PipelineEngine {
     contextEstimatedTokens: number
     /** R5（§3.3）：本步压缩次数 */
     compactions: number
-    /** Runner 层：外部 CLI 步骤的诊断元数据（任务包路径 + 脱敏复现命令）；builtin 不设置 */
+    /** Runner 层：外部 CLI 步骤的诊断元数据（任务包路径 + 脱敏复现命令） */
     runnerMeta?: PipelineRunnerMetaView
     /** R5（§3.8）：命中预算 → 调用方负责把 run 收尾成 budget_exhausted */
     budgetStop?: BudgetStop

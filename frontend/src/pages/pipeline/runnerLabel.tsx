@@ -3,7 +3,7 @@
  *
  * 生效 Runner 的计算顺序（与后端路由一致）：
  * 1. 该角色实际执行过的 `runner_selected` 事件（最能代表「这一步真的用了谁」）；
- * 2. 否则按 `流水线覆盖[角色/分组/默认] > 全局[角色/分组/默认] > builtin` 解析。
+ * 2. 否则按 `流水线覆盖[角色/分组/默认] > 全局[角色/分组/默认] > 默认引擎 codex` 解析。
  */
 import type {
   AgentRunnerConfigStateView,
@@ -17,17 +17,16 @@ import { RUNNER_SOURCE_LABELS, effectiveRunnerFor, executionTargetLabel } from '
 
 /** Runner 的短名（节点徽标里用，避免撑破步骤条） */
 export const RUNNER_SHORT_LABELS: Record<string, string> = {
-  builtin: 'Builtin',
   codex: 'Codex',
   claude_code: 'Claude Code',
-  deepseek_harness: 'DeepSeek',
+  dsh: 'DSH',
   antigravity: 'Antigravity',
   custom_cli: 'Custom CLI',
 }
 
 export function runnerShortLabel(kind: string | null | undefined): string {
   const key = String(kind ?? '').trim()
-  if (!key) return 'Builtin'
+  if (!key) return RUNNER_SHORT_LABELS.codex
   return RUNNER_SHORT_LABELS[key] ?? key
 }
 
@@ -37,7 +36,7 @@ function runnerTone(kind: string): string {
       return 'border-sky-500/35 bg-sky-500/15 text-sky-300'
     case 'claude_code':
       return 'border-violet-500/35 bg-violet-500/15 text-violet-300'
-    case 'deepseek_harness':
+    case 'dsh':
       return 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300'
     case 'antigravity':
       return 'border-teal-500/35 bg-teal-500/15 text-teal-300'
@@ -57,7 +56,7 @@ export function mergeRunnerState(
 ): AgentRunnerConfigStateView | null {
   if (!global && !overrides) return null
   const base: AgentRunnerConfigStateView = {
-    default: global?.default ?? { kind: 'builtin' },
+    default: global?.default ?? { kind: 'codex', execution_target: 'in_container' },
     groups: { ...(global?.groups ?? {}) },
     roles: { ...(global?.roles ?? {}) },
   }
@@ -109,7 +108,7 @@ export function resolveRunnerForRole(args: {
 }): StepRunnerInfo {
   const payload = lastRunnerEventFor(args.events, args.roleId)
   if (payload) {
-    const kind = String(payload.runner_kind ?? 'builtin')
+    const kind = String(payload.runner_kind ?? 'codex')
     const sourceRaw = String(payload.runner_source ?? '')
     const source =
       sourceRaw.includes('role') ? 'role' : sourceRaw.includes('group') ? 'group' : 'default'
@@ -118,7 +117,7 @@ export function resolveRunnerForRole(args: {
     return {
       kind,
       source,
-      target: sourceConfig?.config.execution_target ?? 'host_workspace',
+      target: sourceConfig?.config.execution_target ?? 'in_container',
       model: eventModel || args.fallbackModel || null,
       warning: payload.runner_warning ? String(payload.runner_warning) : null,
       fromEvent: true,
@@ -127,9 +126,9 @@ export function resolveRunnerForRole(args: {
   const config: AgentRunnerConfigView = effectiveRunnerFor(args.state, args.roleId, args.group).config
   const source = effectiveRunnerFor(args.state, args.roleId, args.group).source
   return {
-    kind: config.kind ?? 'builtin',
+    kind: config.kind ?? 'codex',
     source,
-    target: config.execution_target ?? 'host_workspace',
+    target: config.execution_target ?? 'in_container',
     model: args.fallbackModel ?? null,
     warning: null,
     fromEvent: false,

@@ -3,7 +3,7 @@
  *
  * 只读角色（`readOnly === true`，例如 reviewer / planner / 评审类角色）在外部 CLI 里
  * 只应该读文件、把结构化结果写到 stdout 或 `.pf/runs/.../result.json`。但 `custom_cli` /
- * `deepseek_harness` / `antigravity` 这类 Runner 无法从机制上限制子进程写文件——
+ * `dsh` / `antigravity` 这类 Runner 无法从机制上限制子进程写文件——
  * 所以运行前后各取一次 `git status --porcelain`，把**新出现的**工作区改动记成警告，
  * 方便排查「只读角色偷偷改了源码」。
  *

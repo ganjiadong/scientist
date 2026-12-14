@@ -124,7 +124,7 @@ export default function ContainerStatusBar({
       toast.push(
         ready.length > 0
           ? `容器内已就绪 ${ready.length} 个 CLI：${ready.join(' · ')}`
-          : '容器内没有发现可用的外部 CLI（可在容器镜像里安装，或改用宿主工作区执行）',
+          : '容器内没有发现可用的外部 CLI：先在宿主机运行 ./scripts/setup-tooling.sh，再重建/重启项目容器', 
         ready.length > 0 ? 'success' : 'info',
       )
     } catch (error) {
@@ -147,18 +147,19 @@ export default function ContainerStatusBar({
   const workspacePath = project?.task_dir_path ?? project?.root_path ?? ''
   const warnContainerRequired = containerRequired && tone !== 'running'
 
-  /** 容器内缺失的外部 CLI（有缺失 → 给出「一键复制安装命令」） */
+  /** 容器内缺失的外部 CLI（有缺失 → 给出宿主机一键准备命令） */
   const missingCli = (cliProbe?.items ?? [])
     .filter((item) => !item.available)
     .map((item) => item.kind)
-  const installHint = `./scripts/install-cli-in-container.sh ${
-    cliProbe?.container_name ?? '<container>'
-  } all`
+  // 宿主机统一工具链：所有项目容器只读共享 /opt/pf-tools，不再逐容器 npm install
+  const installHint = './scripts/setup-tooling.sh'
 
   const copyInstallHint = async () => {
     const ok = await copyToClipboard(installHint)
     toast.push(
-      ok ? '安装命令已复制（在宿主仓库根目录执行）' : '复制失败：请手动选中复制',
+      ok
+        ? '宿主机工具链准备命令已复制（在仓库根目录执行，然后重建/重启项目容器）'
+        : '复制失败：请手动选中复制',
       ok ? 'success' : 'error',
     )
     if (!ok) return
@@ -218,11 +219,12 @@ export default function ContainerStatusBar({
                 type="button"
                 className="btn btn-ghost !px-1 !py-0 !text-[10px]"
                 onClick={() => void copyInstallHint()}
-                title="复制安装命令（在宿主仓库根目录执行）"
+                title="复制宿主机一键准备命令（在所有项目间共享同一份 CLI 工具链）"
               >
                 {copiedHint ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                 {copiedHint ? '已复制' : '复制'}
               </button>
+              <span className="text-amber-300/80">（跑完重建/重启容器即可全项目共享）</span>
             </span>
           )}
         </>
@@ -253,7 +255,7 @@ export default function ContainerStatusBar({
           className="btn btn-ghost !py-0.5 text-[10px]"
           disabled={probing || tone !== 'running'}
           onClick={() => void runCliProbe()}
-          title="探测容器内已安装的 CLI（codex / claude / deepseek / antigravity / 自定义），切换 in_container 前先确认环境"
+          title="探测容器内可用的 CLI（codex / claude / dsh / antigravity / 自定义）；工具链来自宿主机 .tooling 只读挂载 /opt/pf-tools"
         >
           {probing ? (
             <Loader2 className="h-3 w-3 animate-spin" />

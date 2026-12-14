@@ -11,7 +11,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { AgentRoleBindingView } from '../../../../frontend/src/api/types'
 import { makeFakeLlm, makeTempWorkspace, FAKE_CFG } from '../../__tests__/helpers'
-import type { AgentExecCapability } from '../../types'
+import type { AgentExecCapability, AgentStepInput, AgentStepResult } from '../../types'
+import { runAgentStep } from '../../agentLoop'
 import { PipelineEngine, type PipelineEngineHooks, type PipelineRecord } from '../../../pipelineEngine'
 import { ROLE_MAP } from '../../../roles'
 import { makeSessionDb, makeSessionManager } from './harness'
@@ -36,8 +37,16 @@ function bindingFor(roleId: string): AgentRoleBindingView {
 }
 
 /** 最小宿主：真引擎 + 假 LLM + 临时工作区 + **注入会话运行时**（R4 接线后的形态） */
+/**
+ * 最小宿主：真引擎 + 假 LLM + 临时工作区 + **注入会话运行时**（R4 接线后的形态）。
+ *
+ * `runStepWithRunner`：attached turn 的执行器。生产上是外部 CLI（`runStepWithRunner`），
+ * 本文件验证的是「会话接线 / 台账 / 状态」而不是 CLI 本身，所以默认仍用
+ * `runAgentStep` + 假 LLM；需要与 harness 假内核一致的用例显式传 `fake.runStep`。
+ */
 function makeHostedEngine(options: {
   getAgentSessions: () => ReturnType<typeof makeSessionManager>['runtime']
+  runStepWithRunner?: (input: AgentStepInput) => Promise<AgentStepResult>
 }) {
   const temp = makeTempWorkspace({})
   // 脚本用函数形态：旧路径（无会话）会多打一轮 continuation，数组形态会缺脚本
@@ -80,6 +89,8 @@ function makeHostedEngine(options: {
     getAgentExec: () => exec,
     killBackgroundTask: async () => ({ status: 'killed', exit_code: -15, terminated: true }),
     agentLlmCall: llm.call,
+    // CLI-Only：生产路径是外部 CLI；本用例验证会话接线，用 runAgentStep + 假 LLM 代替
+    runStepWithRunner: options.runStepWithRunner ?? ((input) => runAgentStep(input)),
     getAgentSessions: options.getAgentSessions,
   }
   const engine = new PipelineEngine(hooks)
@@ -100,12 +111,16 @@ function makeHostedEngine(options: {
 
 test('standalone：真实 runOneStep 冒烟 —— `agent_sessions` 有行落库（R4 接线生效）', async () => {
   const tempDb = makeSessionDb('pf-standalone-wiring-')
-  const { manager } = makeSessionManager(tempDb.db)
-  const host = makeHostedEngine({ getAgentSessions: () => manager.runtime })
+  const { manager, fake } = makeSessionManager(tempDb.db)
+  // 会话接线的核心断言是「attached 会话 + transcript 落库」，执行器用 harness 假内核
+  const host = makeHostedEngine({
+    getAgentSessions: () => manager.runtime,
+    runStepWithRunner: fake.runStep,
+  })
   try {
     await host.step()
     // 一步就把流水线跑完（verdict=Completed + goal 达成），所以断言「跑过」而不是返回值
-    assert.equal(host.run.steps.length, 1)
+    assert.equal(host.run.steps.length, 1, `run.error=${String(host.run.error_message)}`)
 
     const rows = tempDb.db.listAgentSessions({ pipelineId: host.run.id })
     assert.equal(rows.length, 1, '会话运行时应当为该节点建一条 attached 会话')

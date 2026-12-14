@@ -17,7 +17,7 @@ import { splitBinaryArgs } from './childProcess'
 import { buildClaudeArgs, DEFAULT_CLAUDE_BINARY } from './claudeCodeRunner'
 import { buildCodexExecArgs, DEFAULT_CODEX_BINARY } from './codexRunner'
 import { renderCommandTemplate } from './customCliRunner'
-import { buildDeepseekArgs, DEFAULT_DEEPSEEK_BINARY } from './deepseekHarnessRunner'
+import { buildDshArgs, DEFAULT_DSH_BINARY } from './dshRunner'
 import { scrubSecrets } from './localModelEnv'
 import type { AgentRunnerExecutionTarget, AgentRunnerKind, RunnerSandboxMode } from './types'
 
@@ -47,7 +47,7 @@ export interface CliReproCommandArgs {
 const DEFAULT_BINARIES: Partial<Record<AgentRunnerKind, string>> = {
   codex: DEFAULT_CODEX_BINARY,
   claude_code: DEFAULT_CLAUDE_BINARY,
-  deepseek_harness: DEFAULT_DEEPSEEK_BINARY,
+  dsh: DEFAULT_DSH_BINARY,
   antigravity: DEFAULT_ANTIGRAVITY_BINARY,
 }
 
@@ -108,8 +108,8 @@ function buildReproArgv(args: CliReproCommandArgs, view: ReproView): string[] {
       ...(view.extraArgs.length > 0 ? { extraArgs: view.extraArgs } : {}),
     })
   }
-  if (args.kind === 'deepseek_harness') {
-    return buildDeepseekArgs({
+  if (args.kind === 'dsh') {
+    return buildDshArgs({
       promptPath: view.promptViewPath,
       resultPath: view.resultViewPath,
       ...(view.model ? { model: view.model } : {}),
@@ -124,7 +124,7 @@ function buildReproArgv(args: CliReproCommandArgs, view: ReproView): string[] {
       ...(view.extraArgs.length > 0 ? { extraArgs: view.extraArgs } : {}),
     })
   }
-  // builtin 没有等价 CLI 命令：返回空 argv（调用方不会给 builtin 生成复现命令）
+  // 兜底：`custom_cli` 已在上面用命令模板分支处理，其余未知 kind 没有等价 CLI 命令 → 空 argv
   return []
 }
 

@@ -4,7 +4,7 @@
  * 锁死：
  * - 路径穿越 / 绝对路径 / 不存在 → `null`（路由返回 null 而不是 500）；
  * - 200KB 上限截断；
- * - `runner_meta` 里的复现命令严格脱敏；builtin 步骤没有 `runner_meta`；
+ * - `runner_meta` 里的复现命令严格脱敏；没落盘任务包的步骤没有 `runner_meta`；
  * - `store.getStepCliArtifacts()` 的 404 与"文件缺失返回 null"语义。
  */
 import assert from 'node:assert/strict'
@@ -193,12 +193,12 @@ test('store.getStepCliArtifacts：读到 prompt.md；result.json 缺失返回 nu
     assert.equal(payload.prompt?.content, 'PROMPT BODY')
     assert.equal(payload.result, null, 'result.json 不存在 → null（不 500）')
 
-    // builtin 步骤（没有 runner_meta）→ 两个文件都为 null
-    run.steps.push({ step_id: 'step_builtin' } as unknown as PipelineStepArtifact)
-    const builtin = store.getStepCliArtifacts(run.id, 'step_builtin')
-    assert.equal(builtin.runner_meta, null)
-    assert.equal(builtin.prompt, null)
-    assert.equal(builtin.result, null)
+    // 没有 runner_meta 的步骤（例如没落盘任务包）→ 两个文件都为 null
+    run.steps.push({ step_id: 'step_no_meta' } as unknown as PipelineStepArtifact)
+    const noMeta = store.getStepCliArtifacts(run.id, 'step_no_meta')
+    assert.equal(noMeta.runner_meta, null)
+    assert.equal(noMeta.prompt, null)
+    assert.equal(noMeta.result, null)
 
     // 未知 step / run → 404
     assert.throws(

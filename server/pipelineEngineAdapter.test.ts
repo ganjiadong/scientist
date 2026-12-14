@@ -18,6 +18,7 @@ import {
   type PipelineEngineHooks,
   type PipelineRecord,
 } from './pipelineEngine'
+import { runAgentStep } from './agent/agentLoop'
 
 const BINDING: AgentRoleBindingView = {
   role_id: 'subset_coder',
@@ -139,6 +140,8 @@ test('pipelineEngine 适配层：工具循环 → step.tool_calls / container_ex
         savedSteps.push(step)
       },
       agentLlmCall: llm.call,
+      // CLI-Only：生产路径是外部 CLI；本用例用 runAgentStep + 假 LLM 代替
+      runStepWithRunner: (input) => runAgentStep(input),
     }
 
     const engine = new PipelineEngine(hooks)
@@ -303,6 +306,7 @@ test('pipelineEngine 适配层：coding 组 submit_result 声明 keep_running_ta
         return { status: 'killed', exit_code: -15, terminated: true }
       },
       agentLlmCall: llm.call,
+      runStepWithRunner: (input) => runAgentStep(input),
     })
     const run = engine.create({
       project_id: 'proj_test',

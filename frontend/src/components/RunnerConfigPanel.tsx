@@ -6,7 +6,7 @@
  * 2. 全局默认 Runner：kind / 执行位置 / 沙箱 + 高级 CLI 参数（binary / extra_args / command_template / env_overrides）；
  * 3. 按 4 个角色分组批量覆盖（继承全局默认，或单独设定 kind + execution_target + sandbox）。
  *
- * 保存走 `PUT /api/v1/config/runners`（`null` 槽位 = 清空该覆盖，`replace` 只用于「一键恢复 builtin」）。
+ * 保存走 `PUT /api/v1/config/runners`（`null` 槽位 = 清空该覆盖，`replace` 只用于「恢复默认（Codex）」）。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
@@ -51,7 +51,7 @@ export interface RunnerConfigPanelProps {
   onConfigChanged: () => void
 }
 
-const EMPTY_DEFAULT: AgentRunnerConfigView = { kind: 'builtin', execution_target: 'host_workspace' }
+const EMPTY_DEFAULT: AgentRunnerConfigView = { kind: 'codex', execution_target: 'in_container' }
 
 /** `extra_args` 文本 → 数组（支持用引号包住含空格的参数） */
 export function splitArgsText(text: string): string[] {
@@ -243,13 +243,13 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
     }
   }
 
-  const resetToBuiltin = async () => {
+  const resetToDefault = async () => {
     setSaving(true)
     try {
-      const saved = await saveRunnerConfig({ replace: true, default: { kind: 'builtin' } })
+      const saved = await saveRunnerConfig({ replace: true, default: { kind: 'codex' } })
       setConfig(saved)
       applyState(saved)
-      toast.push('已恢复 builtin 默认（分组 / 单角色的 Runner 覆盖已清空）', 'success')
+      toast.push('已恢复默认（Codex）：分组 / 单角色的 Runner 覆盖已清空', 'success')
       await reprobe()
       onConfigChanged()
     } catch (error) {
@@ -289,12 +289,6 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
               PAPER_FACTORY_DEFAULT_RUNNER = {config.env_default}
             </span>
           )}
-          {config?.runners_disabled && (
-            <span className="chip border-rose-500/45 bg-rose-500/15 text-[10px] text-rose-200">
-              <AlertTriangle className="h-2.5 w-2.5" />
-              PAPER_FACTORY_AGENT_RUNNERS=0：Runner 层已整层回滚到 builtin
-            </span>
-          )}
           <button
             type="button"
             className="btn ml-auto !py-1 text-[11px]"
@@ -328,12 +322,12 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
           <Cpu className="h-3.5 w-3.5 text-sky-400" />
           <span className="text-xs font-semibold text-ink-900">全局默认 Runner</span>
           <span className="text-[10px] text-ink-500">
-            未单独配置的分组 / 角色都用这一档；默认 builtin 等价于「不启用外部 CLI」
+            未单独配置的分组 / 角色都用这一档；默认 Codex（CLI-Only，所有 Agent 都跑外部 CLI）
           </span>
           {defaultProbe && !defaultProbe.available && (
             <span className="chip border-amber-500/45 bg-amber-500/15 text-[10px] text-amber-200">
               <AlertTriangle className="h-2.5 w-2.5" />
-              该 CLI 未安装，执行时会退回 builtin 并记录告警
+              该 CLI 未安装，执行时会显式失败并给出安装指引（不会静默降级）
             </span>
           )}
         </div>
@@ -572,12 +566,12 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
         <button
           type="button"
           className="btn ml-auto !py-1"
-          onClick={() => void resetToBuiltin()}
+          onClick={() => void resetToDefault()}
           disabled={saving || loading}
-          title="清空全部分组/单角色 Runner 覆盖，并把默认槽位恢复为 builtin"
+          title="清空全部分组/单角色 Runner 覆盖，并把默认槽位恢复为默认引擎 Codex"
         >
           <RotateCcw className="h-3 w-3" />
-          一键恢复 builtin 默认
+          恢复默认（Codex）
         </button>
         <button
           type="button"

@@ -4,6 +4,12 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import type { ContainerProxyConfig } from '../frontend/src/api/types'
 import { dnsFilterEnabled } from './policy/dnsFilter'
+import {
+  buildToolingMountArg,
+  containerToolingEnv,
+  resolveHostToolingDir,
+  TOOLING_BIN_SUBDIR,
+} from './agent/runners/tooling'
 
 const execFileAsync = promisify(execFile)
 
@@ -158,6 +164,118 @@ export function applyProxyEnv(
     targetEnv.NO_PROXY = noProxy
     targetEnv.no_proxy = noProxy
   }
+}
+// ---------------------------------------------------------------------------
+// 项目 1:1 容器启动参数（纯函数，导出供单测断言 —— 尤其是 /opt/pf-tools:ro 挂载）
+// ---------------------------------------------------------------------------
+
+export interface ToolingMountResolution {
+  /** 宿主机工具链目录（`PAPER_FACTORY_TOOLING_DIR` 或 `<APP_ROOT>/.tooling`） */
+  toolingDir: string
+  /** `-v <toolingDir>:/opt/pf-tools:ro` 的第二个参数；目录不存在 = `null`（不挂载） */
+  mountArg: string | null
+  /** 工具链目录是否存在（存在就会被挂载） */
+  exists: boolean
+  /** `<toolingDir>/bin` 是否存在（false = 挂上去也是空的，启动时打 warn） */
+  binReady: boolean
+}
+
+/** 解析宿主机工具链的只读挂载参数（只读探测，永不抛） */
+export function resolveToolingMountArg(
+  env: Record<string, string | undefined> = process.env,
+): ToolingMountResolution {
+  const toolingDir = resolveHostToolingDir(env)
+  let exists = false
+  let binReady = false
+  try {
+    exists = fs.statSync(toolingDir).isDirectory()
+    binReady = exists && fs.statSync(path.join(toolingDir, TOOLING_BIN_SUBDIR)).isDirectory()
+  } catch {
+    exists = false
+    binReady = false
+  }
+  return {
+    toolingDir,
+    mountArg: exists ? buildToolingMountArg(toolingDir) : null,
+    exists,
+    binReady,
+  }
+}
+
+export interface ContainerRunArgsInput {
+  containerName: string
+  image: string
+  defaultCwd: string
+  workspaceHostPath: string
+  sharedHostPath: string
+  shareMode: ShareMountMode
+  securityFlags?: string[]
+  dnsArgs?: string[]
+  shmSize?: string | null
+  memLimit?: string | null
+  gpuIds?: string[]
+  /** 已经合并好的容器环境变量（`-e K=V`） */
+  env: Record<string, string>
+  /** `-v <toolingDir>:/opt/pf-tools:ro` 的第二个参数（null = 不挂载） */
+  toolingMountArg?: string | null
+  sessionId: string
+  projectId: string
+}
+
+/**
+ * `docker run -d ...` 的完整参数（纯函数）。
+ *
+ * 顺序约定（与改动前逐项一致，只多一个工具链挂载）：
+ * `run -d --name <name> [security] [labels] -w <cwd> -v <ws>:/workspace:rw -v <share>:<mode>
+ *  [-v <tooling>:/opt/pf-tools:ro] [dns] [shm/mem/gpus] [-e K=V ...] <image> /bin/sh -c ...`
+ */
+export function buildContainerRunArgs(input: ContainerRunArgsInput): string[] {
+  const absWorkspace = path.resolve(input.workspaceHostPath)
+  const absShared = path.resolve(input.sharedHostPath)
+  const args: string[] = [
+    'run',
+    '-d',
+    '--name',
+    input.containerName,
+    ...(input.securityFlags ?? []),
+    '--label',
+    'paperfactory.managed=true',
+    '--label',
+    `paperfactory.session_id=${input.sessionId}`,
+    '--label',
+    `paperfactory.project_id=${input.projectId}`,
+    '-w',
+    input.defaultCwd?.trim() || '/workspace',
+    '-v',
+    `${absWorkspace}:/workspace:rw`,
+    '-v',
+    buildShareMountArg(absShared, input.shareMode),
+  ]
+  if (input.toolingMountArg) {
+    args.push('-v', input.toolingMountArg)
+  }
+  args.push(...(input.dnsArgs ?? []))
+  if (input.shmSize && input.shmSize.trim()) {
+    args.push('--shm-size', input.shmSize.trim())
+  }
+  if (input.memLimit && input.memLimit.trim()) {
+    args.push('--memory', input.memLimit.trim())
+  }
+  const gpuIds = input.gpuIds ?? []
+  if (gpuIds.length > 0) {
+    args.push('--gpus', `device=${gpuIds.join(',')}`)
+  }
+  for (const [key, value] of Object.entries(input.env)) {
+    if (!key || value === undefined) continue
+    args.push('-e', `${key}=${String(value)}`)
+  }
+  args.push(
+    input.image,
+    '/bin/sh',
+    '-c',
+    "trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done",
+  )
+  return args
 }
 
 export class DockerRuntime {
@@ -350,43 +468,13 @@ export class DockerRuntime {
         '[Paper Factory] /share 以 rw 挂载：共享目录可写，存在跨项目污染风险（PAPER_FACTORY_SHARE_MODE=rw）',
       )
     }
-    const args: string[] = [
-      'run',
-      '-d',
-      '--name',
-      containerName,
-      ...securityFlags,
-      '--label',
-      'paperfactory.managed=true',
-      '--label',
-      `paperfactory.session_id=${opts.sessionId}`,
-      '--label',
-      `paperfactory.project_id=${opts.projectId}`,
-      '-w',
-      opts.defaultCwd || '/workspace',
-      '-v',
-      `${absWorkspace}:/workspace:rw`,
-      '-v',
-      buildShareMountArg(absShared, shareMode),
-    ]
-
-    // R6：容器 DNS 指向宿主白名单解析器（网关地址实时读取，不硬编码）
+    const dnsArgs: string[] = []
     if (dnsFilterEnabled()) {
       const gateway = await this.resolveBridgeGateway()
-      args.push(...buildDnsArgs({ enabled: true, gateway }))
+      dnsArgs.push(...buildDnsArgs({ enabled: true, gateway }))
       if (!gateway) {
         console.warn('[Paper Factory] 读取 docker bridge 网关失败，容器 DNS 过滤本轮未生效')
       }
-    }
-
-    if (opts.shmSize && opts.shmSize.trim()) {
-      args.push('--shm-size', opts.shmSize.trim())
-    }
-    if (opts.memLimit && opts.memLimit.trim()) {
-      args.push('--memory', opts.memLimit.trim())
-    }
-    if (opts.gpuIds.length > 0) {
-      args.push('--gpus', `device=${opts.gpuIds.join(',')}`)
     }
 
     const mergedEnv: Record<string, string> = {
@@ -394,6 +482,8 @@ export class DockerRuntime {
       PAPER_FACTORY_SHARED_DIR: '/share',
       PAPER_FACTORY_TASK_DIR: '/workspace',
       PAPER_FACTORY_SHARE_MODE: shareMode,
+      // 宿主机统一 CLI 工具链：容器内固定指向只读挂载点（见 server/agent/runners/tooling.ts）
+      ...containerToolingEnv(),
     }
 
     applyProxyEnv(mergedEnv, opts.proxy)
@@ -409,17 +499,39 @@ export class DockerRuntime {
     mergedEnv.PAPER_FACTORY_PROJECT_ID = opts.projectId
     mergedEnv.PAPER_FACTORY_HOST_GPU_IDS = opts.gpuIds.join(',')
 
-    for (const [k, v] of Object.entries(mergedEnv)) {
-      if (!k || v === undefined) continue
-      args.push('-e', `${k}=${String(v)}`)
+    // 宿主机工具链存在 → 自动只读挂载到 /opt/pf-tools（1:1 容器共享同一份，镜像无需装 Node/npm）
+    const toolingMount = resolveToolingMountArg()
+    if (toolingMount.mountArg) {
+      if (!toolingMount.binReady) {
+        console.warn(
+          `[Paper Factory] 工具链目录 ${toolingMount.toolingDir} 存在但缺少 bin/：` +
+            `容器内 /opt/pf-tools 可能是空的，建议先运行 ./scripts/setup-tooling.sh`,
+        )
+      }
+    } else {
+      console.info(
+        `[Paper Factory] 宿主机工具链未就绪（${toolingMount.toolingDir}）：` +
+          `本轮容器不挂载 /opt/pf-tools，in_container 执行需要镜像自带 CLI 或先运行 ./scripts/setup-tooling.sh`,
+      )
     }
 
-    args.push(
-      opts.image,
-      '/bin/sh',
-      '-c',
-      "trap 'exit 0' TERM INT; while true; do sleep 3600 & wait $!; done",
-    )
+    const args = buildContainerRunArgs({
+      containerName,
+      image: opts.image,
+      defaultCwd: opts.defaultCwd,
+      workspaceHostPath: absWorkspace,
+      sharedHostPath: absShared,
+      shareMode,
+      securityFlags,
+      dnsArgs,
+      shmSize: opts.shmSize,
+      memLimit: opts.memLimit,
+      gpuIds: opts.gpuIds,
+      env: mergedEnv,
+      toolingMountArg: toolingMount.mountArg,
+      sessionId: opts.sessionId,
+      projectId: opts.projectId,
+    })
 
     try {
       const { stdout } = await execFileAsync(DOCKER_BIN, args, { timeout: 180_000 })

@@ -182,7 +182,7 @@ export default function StepCliInspectorModal({
             </span>
           </div>
           <pre className="max-h-32 overflow-auto px-2 py-1.5 font-mono text-[10px] leading-relaxed text-ink-700">
-            {meta?.repro_command || '（本步没有记录复现命令：builtin 步骤或 Runner 未落盘任务包）'}
+            {meta?.repro_command || '（本步没有记录复现命令：Runner 未落盘任务包）'}
           </pre>
         </div>
 

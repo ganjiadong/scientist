@@ -12,6 +12,7 @@
 import type { SessionDetailResponse } from '../../frontend/src/api/types'
 import { redactSecret } from '../agent/runners/localModelEnv'
 import {
+  defaultRunnerRoute,
   describeRunnerRoute,
   resolveRunnerRoute,
   type RunnerRoute,
@@ -71,13 +72,13 @@ export interface ResolveEngineRunnerRouteArgs {
   group: string
   /** 该流水线的 Runner 覆盖（`run.runner_overrides`） */
   pipeline: RunnerScopeConfig | null
-  /** store 注入的解析器；缺省时走纯函数（环境变量 + builtin） */
+  /** store 注入的解析器；缺省时走纯函数（环境变量 + 默认引擎 codex） */
   resolver?: EngineRunnerRouteResolver | null
 }
 
 /**
  * 解析这一步的执行路由：注入的 resolver 优先；未接线时按纯函数兜底
- * （`PAPER_FACTORY_DEFAULT_RUNNER` / builtin），保证没有 store 的测试与旧部署行为不变。
+ * （`PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `codex`），保证没有 store 的测试与旧部署行为一致。
  */
 export function resolveEngineRunnerRoute(args: ResolveEngineRunnerRouteArgs): RunnerRoute {
   if (args.resolver) {
@@ -86,13 +87,12 @@ export function resolveEngineRunnerRoute(args: ResolveEngineRunnerRouteArgs): Ru
   return resolveRunnerRoute({ roleId: args.roleId, group: args.group, pipeline: args.pipeline })
 }
 
-/** 路由解析抛错时的兜底：显式关掉 Runner 层（等价 builtin），不静默改语义 */
-export function disabledRunnerRoute(args: { roleId: string; group: string }): RunnerRoute {
-  return resolveRunnerRoute({
-    roleId: args.roleId,
-    group: args.group,
-    env: { PAPER_FACTORY_AGENT_RUNNERS: '0' },
-  })
+/**
+ * 路由解析抛错时的兜底：回到最低水位（`DEFAULT_AGENT_RUNNER_CONFIG` = 默认引擎 `codex`）。
+ * CLI-Only 下没有「关掉 Runner 层」这条路，兜底也必须落到一个真实 CLI。
+ */
+export function fallbackRunnerRoute(args: { roleId: string; group: string }): RunnerRoute {
+  return defaultRunnerRoute({ roleId: args.roleId, group: args.group })
 }
 
 /** 项目 1:1 容器引用（Runner 的 `in_container` 执行上下文） */

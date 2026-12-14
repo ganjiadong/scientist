@@ -103,8 +103,8 @@ test('custom_cli：命令模板占位符按执行位置渲染（含 output_file�
   assert.match(missing, /command_template/)
 })
 
-test('vendor（deepseek / antigravity）：in_container 仍用容器内 /workspace 路径作为 argv', () => {
-  for (const kind of ['deepseek_harness', 'antigravity'] as const) {
+test('vendor（dsh / antigravity）：in_container 仍用容器内 /workspace 路径作为 argv', () => {
+  for (const kind of ['dsh', 'antigravity'] as const) {
     const command = buildCliReproCommand({
       kind,
       executionTarget: 'in_container',

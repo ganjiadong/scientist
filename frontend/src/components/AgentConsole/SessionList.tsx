@@ -77,7 +77,7 @@ export function SessionList({
   const [roleOptions, setRoleOptions] = useState<Array<{ role_id: string; display_name: string }>>([])
   const [createRole, setCreateRole] = useState('')
   const [runnerMode, setRunnerMode] = useState<AgentRunnerKindView | 'inherit'>('inherit')
-  const [runnerTarget, setRunnerTarget] = useState<AgentRunnerExecutionTargetView>('host_workspace')
+  const [runnerTarget, setRunnerTarget] = useState<AgentRunnerExecutionTargetView>('in_container')
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
 
@@ -139,7 +139,7 @@ export function SessionList({
 
   /**
    * 新建 `standalone` 调试会话：Runner 层允许显式指定执行引擎，
-   * 选「继承全局」就不传 `runner`（后端按角色/分组路由解析，默认 builtin）。
+   * 选「继承全局」就不传 `runner`（后端按角色/分组路由解析，落空即默认引擎 codex）。
    */
   const createStandalone = useCallback(async () => {
     if (!projectId || !createRole.trim()) return
@@ -233,7 +233,7 @@ export function SessionList({
               className="input !py-0.5 font-mono text-[10px]"
               value={runnerMode}
               onChange={(event) => setRunnerMode(event.target.value as AgentRunnerKindView | 'inherit')}
-              title="执行引擎：继承全局 = 按配置中心的角色/分组路由解析（默认 builtin）"
+              title="执行引擎：继承全局 = 按配置中心的角色/分组路由解析（默认 codex）"
             >
               <option value="inherit">继承全局 Runner</option>
               {RUNNER_KIND_OPTIONS.map((option) => (
@@ -242,7 +242,7 @@ export function SessionList({
                 </option>
               ))}
             </select>
-            {runnerMode !== 'inherit' && runnerMode !== 'builtin' && (
+            {runnerMode !== 'inherit' && (
               <select
                 className="input !py-0.5 font-mono text-[10px]"
                 value={runnerTarget}

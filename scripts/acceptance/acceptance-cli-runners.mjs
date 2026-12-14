@@ -152,7 +152,7 @@ async function probe() {
     const roleKeys = Object.keys(state.roles ?? {})
     console.log(`  单角色覆盖      ：${roleKeys.length === 0 ? '（无）' : roleKeys.join(', ')}`)
     console.log(`  PAPER_FACTORY_DEFAULT_RUNNER：${state.env_default ?? '（未设置）'}`)
-    console.log(`  PAPER_FACTORY_AGENT_RUNNERS=0：${state.runners_disabled ? '已回滚 builtin' : '未启用'}`)
+    console.log('  默认引擎        ：codex（CLI-Only；不再有 PAPER_FACTORY_AGENT_RUNNERS=0 回滚开关）')
   }
 
   const profiles = await req('GET', '/config/llm-profiles')
@@ -170,7 +170,7 @@ async function probe() {
   }
 
   const installed = items.filter((item) => item.available).map((item) => item.kind)
-  console.log(`\n可用 Runner：${installed.length > 0 ? installed.join(', ') : '（仅 builtin）'}`)
+  console.log(`\n可用 Runner：${installed.length > 0 ? installed.join(', ') : '（一个都没装：先运行 ./scripts/setup-tooling.sh）'}`)
   return results.every((item) => item.ok)
 }
 
@@ -384,7 +384,9 @@ async function mockRun() {
 async function smokeRun() {
   const runner = args.runner
   if (!runner) {
-    console.error('--smoke 需要 --runner <builtin|codex|claude_code|deepseek_harness|antigravity|custom_cli>')
+    console.error(
+      '--smoke 需要 --runner <codex|claude_code|dsh|antigravity|custom_cli>（默认引擎 codex，已无 builtin）',
+    )
     return false
   }
   if (!['host_workspace', 'in_container'].includes(args.target)) {
@@ -403,8 +405,10 @@ async function smokeRun() {
     Boolean(probeItem?.available),
     probeItem ? `${probeItem.binary ?? '-'} ${probeItem.version ?? ''}` : 'unknown',
   )
-  if (!probeItem?.available && runner !== 'builtin') {
-    console.error('该 Runner 未安装，先装好 CLI 再跑冒烟（或用 --runner builtin 验证链路）')
+  if (!probeItem?.available) {
+    console.error(
+      '该 Runner 未安装：先在宿主机运行 ./scripts/setup-tooling.sh（容器内共享 /opt/pf-tools），或换 --runner <已安装的 CLI>',
+    )
     return false
   }
 

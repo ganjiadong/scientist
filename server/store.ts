@@ -66,7 +66,7 @@ import {
   type RunnerContainerRef,
 } from './pipeline/runnerIntegration'
 import { readCliArtifactFile } from './pipeline/cliArtifacts'
-import type { AgentRunnerConfig } from './agent/runners/types'
+import { DEFAULT_AGENT_RUNNER_CONFIG, type AgentRunnerConfig } from './agent/runners/types'
 import {
   PipelineEventStore,
   syntheticEventsFromRecord,
@@ -416,7 +416,7 @@ export class ScientistStore {
         this.agentSessions.notifyApproval(sessionId, type, payload),
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
         this.resolveRoleExecution(roleId, overrides, promptOverrides),
-      // Runner 层：配置中心 + 环境变量 → 本步执行引擎（缺省 builtin，行为不变）
+      // Runner 层：配置中心 + 环境变量 → 本步执行引擎（CLI-Only，默认 codex）
       resolveRunnerRoute: (args) => this.resolveRunnerRouteFor(args),
       onContainerAction: (sessionId, action) => this.handlePipelineContainerAction(sessionId, action),
       getAgentWorkspace: (run) => this.getAgentWorkspace(run),
@@ -587,7 +587,7 @@ export class ScientistStore {
       killContainerProcs: (session) => this.killSessionContainerProcs(session),
       isContainerRunning: (sessionId) => this.isSessionContainerRunning(sessionId),
       resolveSessionEnv: (input) => this.resolveSessionEnvForProject(input.projectId),
-      // Runner 层：会话没显式绑定引擎时按全局路由（配置中心 + 环境变量）解析；缺省 builtin
+      // Runner 层：会话没显式绑定引擎时按全局路由（配置中心 + 环境变量）解析；默认 codex
       resolveSessionRunner: (session) => this.resolveStandaloneRunner(session),
       // R5（§1）：attached 会话的 `resume` = 放行审阅 checkpoint（下一 turn 由编排器装配）
       routeAttachedResume: (session, options) =>
@@ -1305,7 +1305,7 @@ export class ScientistStore {
     for (const [k, v] of Object.entries(this.db.loadRoleParams())) {
       this.roleParams.set(k, v)
     }
-    // Runner 层：配置中心的 Runner 绑定（旧库无该表/无数据 → 空 = 全部 builtin）
+    // Runner 层：配置中心的 Runner 绑定（旧库无该表/无数据 → 默认 codex）
     this.loadRunnerConfigFromDb()
 
     const dbSessions = this.db.loadSessions()
@@ -2705,15 +2705,15 @@ export class ScientistStore {
 
   /**
    * Runner 层：standalone 会话没显式绑定引擎时的全局路由解析。
-   * 与流水线同一套优先级（配置中心[角色] > [分组] > 默认 > 环境变量），缺省 builtin。
+   * 与流水线同一套优先级（配置中心[角色] > [分组] > 默认 > 环境变量），落空即默认引擎 `codex`。
    */
-  private resolveStandaloneRunner(session: AgentSessionRecord): AgentRunnerConfig | null {
+  private resolveStandaloneRunner(session: AgentSessionRecord): AgentRunnerConfig {
     try {
       const group = this.resolveRoleExecution(session.role_id, {}, {}).binding.group
       return this.resolveRunnerRouteFor({ roleId: session.role_id, group }).config
     } catch (err) {
-      console.warn('[Paper Factory] standalone Runner 路由解析失败（回落 builtin）:', err)
-      return null
+      console.warn('[Paper Factory] standalone Runner 路由解析失败（回落默认引擎 codex）:', err)
+      return { ...DEFAULT_AGENT_RUNNER_CONFIG }
     }
   }
 
@@ -3355,18 +3355,25 @@ export class ScientistStore {
   // Runner 层（可插拔执行引擎）· 配置中心读写
   // -------------------------------------------------------------------------
 
-  /** 从库加载 Runner 绑定（旧库无表/无行 → 全部 builtin，不报错） */
-  /** 从库加载 Runner 绑定（旧库无表/无行 → 全部 builtin，不报错） */
+  /** 从库加载 Runner 绑定（旧库无表/无行 → 默认引擎 codex，不报错） */
   private loadRunnerConfigFromDb(): void {
     let rows: RunnerConfigRow[] = []
     try {
       rows = this.db.loadRunnerConfigRows()
     } catch (err) {
-      // 读取失败按 builtin 处理（与抽取前一致：先清空，再静默降级）
-      console.error('[Paper Factory] 读取 Runner 绑定失败（按 builtin 处理）:', err)
+      // 读取失败按默认配置处理（先清空，再静默降级）
+      console.error('[Paper Factory] 读取 Runner 绑定失败（按默认引擎 codex 处理）:', err)
       rows = []
     }
-    loadRunnerConfigRows(this.runnerState, rows)
+    const migrations = loadRunnerConfigRows(this.runnerState, rows)
+    if (migrations.length > 0) {
+      // 老库平滑升级：`builtin` → `codex`、`deepseek_harness` → `dsh`
+      // （只记录日志，不改写库；下次保存配置中心时落成新词表）
+      console.log(
+        '[Paper Factory] Runner 配置已从旧引擎名迁移到 CLI-Only 词表:',
+        migrations.map((item) => `${item.scope_key}: ${item.from} → ${item.to}`).join(' · '),
+      )
+    }
   }
 
   /** 全局 Runner 作用域（路由入口；每次读当前内存状态） */
@@ -3508,7 +3515,7 @@ export class ScientistStore {
    * Runner 层：步骤级 CLI 任务包（`prompt.md` / `result.json`）+ 脱敏复现命令。
    *
    * - run / step 不存在 → 404（`HttpError`）；
-   * - builtin 步骤（没有 `runner_meta`）→ `runner_meta: null` 且两个文件为 `null`（前端不显示入口）；
+   * - 没有 `runner_meta` 的步骤 → `runner_meta: null` 且两个文件为 `null`（前端不显示入口）；
    * - 文件不存在 / 越界 / 读失败 → 对应字段 `null`（**不** 500）。
    */
   getStepCliArtifacts(runId: string, stepId: string): PipelineStepCliArtifactsResponse {
@@ -4245,7 +4252,7 @@ export class ScientistStore {
    * Runner 层：规范化 + 严格校验「单条流水线的 Runner 覆盖」。
    * - `undefined` → 不动（返回 null，调用方跳过）
    * - `null` → 清空（返回 `{}`）
-   * - 非法 kind / 未知分组 / 未知角色 → 422（不静默收敛成 builtin，避免「以为换 Engine 了其实没换」）
+   * - 非法 kind / 未知分组 / 未知角色 → 422（不静默收敛成默认引擎，避免「以为换 Engine 了其实没换」）
    */
   normalizePipelineRunnerOverrides(raw: unknown): RunnerScopeConfig | null {
     return normalizePipelineRunnerOverridesWith(raw, {

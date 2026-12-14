@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Runner 层 · DeepSeek Harness / Antigravity（离线 mock 脚本端到端）
  */
 import assert from 'node:assert/strict'
@@ -8,7 +8,7 @@ import test from 'node:test'
 import type { AgentEvent } from '../../types'
 import { makeFakeLlm, makeStepInput, makeTempWorkspace, type TempWorkspace } from '../../__tests__/helpers'
 import { antigravityRunner, buildAntigravityArgs } from '../antigravityRunner'
-import { buildDeepseekArgs, deepseekHarnessRunner } from '../deepseekHarnessRunner'
+import { buildDshArgs, dshRunner } from '../dshRunner'
 
 const SCHEMA = {
   type: 'object',
@@ -93,7 +93,7 @@ function readJson(file: string): Record<string, unknown> {
 }
 
 test('vendorRunners: 参数表（--prompt-file / --output-file / --model）', () => {
-  assert.deepEqual(buildDeepseekArgs({ promptPath: '/p/prompt.md', resultPath: '/p/result.json', model: 'm' }), [
+  assert.deepEqual(buildDshArgs({ promptPath: '/p/prompt.md', resultPath: '/p/result.json', model: 'm' }), [
     '--prompt-file',
     '/p/prompt.md',
     '--output-file',
@@ -117,8 +117,8 @@ test('vendorRunners: DeepSeek Harness JSONL 事件流 + DEEPSEEK_* 环境注入 
     const script = writeMockScript(temp.root)
     const events: AgentEvent[] = []
     const input = makeInput(temp, { onEvent: (event) => events.push(event) })
-    const result = await deepseekHarnessRunner.run(input, {
-      kind: 'deepseek_harness',
+    const result = await dshRunner.run(input, {
+      kind: 'dsh',
       binary: mockBinary(script, 'json'),
     })
 
@@ -192,8 +192,8 @@ test('vendorRunners: 有 api_key 时注入真实值（日志/错误消息不外�
         timeout_sec: 60,
       },
     })
-    const result = await deepseekHarnessRunner.run(input, {
-      kind: 'deepseek_harness',
+    const result = await dshRunner.run(input, {
+      kind: 'dsh',
       binary: mockBinary(script, 'json'),
     })
     assert.equal(result.finished, true)

@@ -4,9 +4,10 @@
  * 锁死的语义：
  * 1. `POST /agent-sessions` 可显式绑定 `runner`，落库到 `agent_sessions.runner_config_json`，
  *    并在 `SessionView` 透出 `runner_kind` / `execution_target`；
- * 2. 生效 Runner 非 `builtin` 时，turn 交给 `runStepWithRunner`（这里用 `custom_cli` 冒充外部 CLI：
+ * 2. **CLI-Only**：每个 turn 都交给 `runStepWithRunner`（这里用 `custom_cli` 冒充外部 CLI：
  *    真子进程 + 真 `result.json`），transcript 与 usage 照旧落库；
- * 3. 没绑 Runner（也没有全局路由）时仍是 `builtin`，走注入的旧内核，行为与改造前一致。
+ * 3. 没绑 Runner 时用默认引擎 `codex` + `in_container`；没有容器就**显式失败**，
+ *    绝不偷偷回落到进程内循环（该循环已随 builtin Runner 一起移除）。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -121,6 +122,7 @@ test('standalone 会话显式绑定 custom_cli：turn 走外部 CLI，transcript
     const scriptPath = writeMockCli(temp.root)
     const { manager, fake } = makeSessionManager(tempDb.db, {
       buildStep: makeCliBuildStep(temp.root),
+      runnerExec: 'real',
     })
     const session = await manager.createSession({
       projectId: 'proj_test',
@@ -144,14 +146,14 @@ test('standalone 会话显式绑定 custom_cli：turn 走外部 CLI，transcript
     const reloaded = manager.requireSession(session.id)
     assert.equal(reloaded.status, 'idle')
     assert.equal(reloaded.turn_count, 1)
-    assert.equal(fake.calls.length, 0, '生效 Runner 非 builtin 时不得再调内置内核')
+    assert.equal(fake.calls.length, 0, 'CLI-Only：本 turn 必须走外部 CLI，不得调用注入的内核替身')
 
-    // 3. transcript 落库（含 CLI 的 stdout 尾巴），语义与 builtin 一致
+    // 3. transcript 落库（含 CLI 的 stdout 尾巴），语义与内置循环时期一致
     const messages = tempDb.db.listAgentMessages(session.id, { limit: 100 })
     assert.ok(messages.length > 0, 'agent_messages 应当有本轮增量')
     assert.ok(
       messages.every((message) => message.role !== 'system'),
-      'system 不落库（与 builtin 一致）',
+      'system 不落库',
     )
     const joined = messages.map((message) => message.content).join('\n')
     assert.match(joined, /mock custom cli 完成/)
@@ -171,10 +173,11 @@ test('standalone 会话显式绑定 custom_cli：turn 走外部 CLI，transcript
   }
 })
 
-test('standalone 未绑定 Runner：仍是 builtin（旧内核，与改造前一致）', async () => {
-  const tempDb = makeSessionDb('pf-standalone-builtin-')
+test('standalone 未绑定 Runner：默认引擎 codex + in_container，没有容器时显式失败（不再走内置内核）', async () => {
+  const tempDb = makeSessionDb('pf-standalone-default-')
   try {
-    const { manager, fake } = makeSessionManager(tempDb.db)
+    // `runnerExec: 'real'` = 真的走 runStepWithRunner（默认引擎 codex + in_container，没有容器 → 显式失败）
+    const { manager, fake } = makeSessionManager(tempDb.db, { runnerExec: 'real' })
     const session = await manager.createSession({
       projectId: 'proj_test',
       roleId: 'subset_coder',
@@ -183,17 +186,18 @@ test('standalone 未绑定 Runner：仍是 builtin（旧内核，与改造前一
     })
 
     const view = manager.sessionView(manager.requireSession(session.id))
-    assert.equal(view.runner_kind, 'builtin')
-    assert.equal(view.execution_target, 'host_workspace')
+    assert.equal(view.runner_kind, 'codex', '缺省引擎是 codex（CLI-Only）')
+    assert.equal(view.execution_target, 'in_container', '缺省执行位置是项目容器内')
     assert.equal(tempDb.db.loadAgentSession(session.id)?.runner_config_json ?? null, null)
 
     manager.sendInput(session.id, { text: '先看一遍工作区' })
     await manager.waitForIdle(session.id)
 
-    assert.equal(fake.calls.length, 1, 'builtin 路径必须走注入的内置内核')
+    assert.equal(fake.calls.length, 0, 'CLI-Only：不得回落到进程内循环')
     const reloaded = manager.requireSession(session.id)
-    assert.equal(reloaded.status, 'idle')
     assert.equal(reloaded.turn_count, 1)
+    // 没有关联容器 → Runner 显式失败（绝不静默降级到宿主机 / 内置循环）
+    assert.equal(reloaded.status, 'failed')
   } finally {
     tempDb.cleanup()
   }
@@ -378,6 +382,7 @@ test('standalone 纯文本（无 JSON）：正常收口 + 不触发 payloadRepai
 
     const { manager } = makeSessionManager(tempDb.db, {
       buildStep: makeCliBuildStep(temp.root, { llmCall: countingLlmCall }),
+      runnerExec: 'real',
     })
     const session = await manager.createSession({
       projectId: 'proj_test',

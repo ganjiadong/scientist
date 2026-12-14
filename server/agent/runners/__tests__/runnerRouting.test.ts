@@ -1,12 +1,16 @@
 /**
- * Runner 层 · 路由优先级 + 配置中心持久化 + 探测
+ * Runner 层 · 路由优先级 + 配置中心持久化 + 探测（CLI-Only）
  *
  * 解析优先级（高 → 低）：
- * `pipeline[role] > pipeline[group] > global[role] > global[group] > global[__default__] > builtin`
+ * `pipeline[role] > pipeline[group] > global[role] > global[group]
+ *   > env_default / global[__default__] > default_fallback(codex)`
  *
- * `GET /api/v1/runners` 与 `GET/PUT /api/v1/config/runners` 是薄封装，
- * 真正的实现在这里被逐个断言：`probeAllRunners` / `store.getRunnerConfigView` /
- * `store.updateRunnerConfig` / `store.resolveRunnerRouteFor`。
+ * 锁死的语义：
+ * 1. 最低水位是**默认引擎 `codex`**（`DEFAULT_AGENT_RUNNER_CONFIG` = codex + in_container），
+ *    不存在「关掉 Runner 层退回内置循环」的开关；
+ * 2. 旧引擎名 `builtin` → `codex`、`deepseek_harness` → `dsh`，读取时自动迁移（老库平滑升级）；
+ * 3. `GET /api/v1/runners` 与 `GET/PUT /api/v1/config/runners` 是薄封装，真正的实现在这里断言：
+ *    `probeAllRunners` / `store.getRunnerConfigView` / `store.updateRunnerConfig` / `store.resolveRunnerRouteFor`。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -15,9 +19,29 @@ import path from 'node:path'
 import test, { after } from 'node:test'
 import { PaperFactoryDb } from '../../../db'
 import { ScientistStore } from '../../../store'
-import { makeFakeLlm, makeStepInput, makeTempWorkspace, toolCall } from '../../__tests__/helpers'
-import { getRunner, listRunners, probeAllRunners, runStepWithRunner } from '../registry'
-import { envDefaultRunnerKind, resolveRunnerRoute, runnersDisabled } from '../routing'
+import { createRunnerConfigState, loadRunnerConfigRows } from '../../../stores/runnerConfigStore'
+import { makeFakeLlm, makeStepInput, makeTempWorkspace } from '../../__tests__/helpers'
+import {
+  CONTAINER_PROBE_KINDS,
+  DEFAULT_RUNNER,
+  getRunner,
+  listRunners,
+  probeAllRunners,
+  runStepWithRunner,
+} from '../registry'
+import {
+  RUNNER_ROUTE_CHAIN,
+  defaultRunnerRoute,
+  envDefaultRunnerKind,
+  resolveRunnerRoute,
+} from '../routing'
+import {
+  AGENT_RUNNER_KINDS,
+  DEFAULT_AGENT_RUNNER_CONFIG,
+  LEGACY_RUNNER_KIND_ALIASES,
+  normalizeRunnerConfig,
+  normalizeRunnerKind,
+} from '../types'
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-runner-routing-'))
 process.env.PAPER_FACTORY_ROOT_DIR = ROOT
@@ -41,14 +65,55 @@ function cleanEnv(): void {
   delete process.env.PAPER_FACTORY_AGENT_RUNNERS
 }
 
-test('runnerRouting: 优先级链 pipeline[role] > pipeline[group] > global[role] > global[group] > global[default] > builtin', () => {
+test('runnerRouting: 默认引擎是 codex（CLI-Only，没有内置循环）', () => {
+  assert.deepEqual([...AGENT_RUNNER_KINDS], [
+    'codex',
+    'claude_code',
+    'dsh',
+    'antigravity',
+    'custom_cli',
+  ])
+  assert.equal(DEFAULT_AGENT_RUNNER_CONFIG.kind, 'codex')
+  assert.equal(DEFAULT_AGENT_RUNNER_CONFIG.execution_target, 'in_container')
+  assert.deepEqual([...RUNNER_ROUTE_CHAIN], [
+    'pipeline_role',
+    'pipeline_group',
+    'global_role',
+    'global_group',
+    'env_default',
+    'global_default',
+    'default_fallback',
+  ])
+  // 最低水位：source 诚实显示 default_fallback，配置就是默认引擎
+  const fallback = defaultRunnerRoute({ roleId: 'peer_reviewer', group: 'review' })
+  assert.equal(fallback.source, 'default_fallback')
+  assert.equal(fallback.config.kind, 'codex')
+  assert.equal(fallback.config.execution_target, 'in_container')
+})
+
+test('runnerRouting: 旧引擎名自动迁移（builtin → codex，deepseek_harness → dsh）', () => {
+  assert.deepEqual(LEGACY_RUNNER_KIND_ALIASES, { builtin: 'codex', deepseek_harness: 'dsh' })
+  assert.equal(normalizeRunnerKind('builtin'), 'codex')
+  assert.equal(normalizeRunnerKind('deepseek_harness'), 'dsh')
+  assert.equal(normalizeRunnerKind('dsh'), 'dsh')
+  assert.equal(normalizeRunnerKind('nope'), null)
+  assert.equal(normalizeRunnerConfig({ kind: 'builtin' } as never).kind, 'codex')
+  assert.equal(normalizeRunnerConfig({ kind: 'deepseek_harness' } as never).kind, 'dsh')
+  // 合法的新配置原样保留
+  assert.equal(
+    normalizeRunnerConfig({ kind: 'claude_code', execution_target: 'host_workspace' }).kind,
+    'claude_code',
+  )
+})
+
+test('runnerRouting: 优先级链 pipeline[role] > pipeline[group] > global[role] > global[group] > global[default] > codex', () => {
   const global = {
     default: { kind: 'codex' as const },
     groups: { coding: { kind: 'claude_code' as const } },
     roles: { subset_coder: { kind: 'custom_cli' as const, command_template: 'run {{prompt_file}}' } },
   }
   const pipeline = {
-    groups: { coding: { kind: 'builtin' as const } },
+    groups: { coding: { kind: 'antigravity' as const } },
     roles: { subset_coder: { kind: 'codex' as const, extra_args: ['--profile', 'pipeline'] } },
   }
 
@@ -61,11 +126,11 @@ test('runnerRouting: 优先级链 pipeline[role] > pipeline[group] > global[role
     roleId: 'subset_coder',
     group: 'coding',
     global,
-    pipeline: { groups: { coding: { kind: 'builtin' as const } } },
+    pipeline: { groups: { coding: { kind: 'dsh' } } },
     env: {},
   })
   assert.equal(pipelineGroupOnly.source, 'pipeline_group')
-  assert.equal(pipelineGroupOnly.config.kind, 'builtin')
+  assert.equal(pipelineGroupOnly.config.kind, 'dsh')
 
   const globalRole = resolveRunnerRoute({ roleId: 'subset_coder', group: 'coding', global, pipeline: {}, env: {} })
   assert.equal(globalRole.source, 'global_role')
@@ -92,22 +157,24 @@ test('runnerRouting: 优先级链 pipeline[role] > pipeline[group] > global[role
   assert.equal(globalDefault.config.kind, 'codex')
 
   const fallback = resolveRunnerRoute({ roleId: 'peer_reviewer', group: 'review', global: {}, pipeline: {}, env: {} })
-  assert.equal(fallback.source, 'builtin_fallback')
-  assert.equal(fallback.config.kind, 'builtin')
-  assert.deepEqual(fallback.chain[0], 'pipeline_role')
-  assert.deepEqual(fallback.chain[fallback.chain.length - 1], 'builtin_fallback')
+  assert.equal(fallback.source, 'default_fallback')
+  assert.equal(fallback.config.kind, 'codex')
+  assert.equal(fallback.config.execution_target, 'in_container')
+  assert.equal(fallback.chain[0], 'pipeline_role')
+  assert.equal(fallback.chain[fallback.chain.length - 1], 'default_fallback')
 })
 
 test('runnerRouting: PAPER_FACTORY_DEFAULT_RUNNER 覆盖默认槽位（不影响角色/分组显式绑定）', () => {
   assert.equal(envDefaultRunnerKind({ PAPER_FACTORY_DEFAULT_RUNNER: 'codex' }), 'codex')
   assert.equal(envDefaultRunnerKind({ PAPER_FACTORY_DEFAULT_RUNNER: 'nope' }), null)
-  assert.equal(runnersDisabled({ PAPER_FACTORY_AGENT_RUNNERS: '0' }), true)
-  assert.equal(runnersDisabled({ PAPER_FACTORY_AGENT_RUNNERS: '1' }), false)
+  // 旧名也能用（兼容旧部署的 .env）
+  assert.equal(envDefaultRunnerKind({ PAPER_FACTORY_DEFAULT_RUNNER: 'builtin' }), 'codex')
+  assert.equal(envDefaultRunnerKind({ PAPER_FACTORY_DEFAULT_RUNNER: 'deepseek_harness' }), 'dsh')
 
   const envDefault = resolveRunnerRoute({
     roleId: 'peer_reviewer',
     group: 'review',
-    global: { default: { kind: 'builtin' } },
+    global: { default: { kind: 'dsh' } },
     pipeline: {},
     env: { PAPER_FACTORY_DEFAULT_RUNNER: 'claude_code' },
   })
@@ -126,25 +193,22 @@ test('runnerRouting: PAPER_FACTORY_DEFAULT_RUNNER 覆盖默认槽位（不影响
   assert.equal(explicitRole.config.kind, 'codex')
 })
 
-test('runnerRouting: PAPER_FACTORY_AGENT_RUNNERS=0 一键回滚到 builtin（带 warning）', () => {
-  const route = resolveRunnerRoute({
+test('runnerRouting: 预留位回落 codex；未知 / 旧 kind 一律收敛 codex（不抛、不炸流水线）', () => {
+  const unknownKind = resolveRunnerRoute({
     roleId: 'subset_coder',
     group: 'coding',
-    global: { default: { kind: 'codex' } },
-    pipeline: { roles: { subset_coder: { kind: 'claude_code' } } },
-    env: { PAPER_FACTORY_AGENT_RUNNERS: '0' },
+    global: {},
+    pipeline: { roles: { subset_coder: { kind: 'some_future_runner' } as never } },
+    env: {},
   })
-  assert.equal(route.config.kind, 'builtin')
-  assert.equal(route.source, 'builtin_fallback')
-  assert.match(String(route.warning), /PAPER_FACTORY_AGENT_RUNNERS/)
-})
+  assert.equal(unknownKind.source, 'pipeline_role')
+  assert.equal(unknownKind.config.kind, 'codex', '非法 kind 归一成默认引擎')
 
-test('runnerRouting: deepseek_harness / antigravity 已是正式 Runner；未知 kind 仍收敛 builtin（不抛）', () => {
-  for (const kind of ['deepseek_harness', 'antigravity'] as const) {
+  for (const kind of ['dsh', 'antigravity'] as const) {
     const route = resolveRunnerRoute({
       roleId: 'subset_coder',
       group: 'coding',
-      global: { default: { kind: 'builtin' } },
+      global: {},
       pipeline: { roles: { subset_coder: { kind } } },
       env: {},
     })
@@ -160,60 +224,78 @@ test('runnerRouting: deepseek_harness / antigravity 已是正式 Runner；未知
     pipeline: { roles: { subset_coder: { kind: 'no-such-runner' } as never } },
     env: {},
   })
-  assert.equal(unknown.config.kind, 'builtin', '未知 kind 必须收敛成 builtin 而不是炸掉流水线')
+  assert.equal(unknown.config.kind, 'codex', '未知 kind 必须收敛成默认引擎而不是炸掉流水线')
+
+  // 旧库里的 builtin 角色绑定：迁移成 codex 而不是「关掉 Runner」
+  const legacy = resolveRunnerRoute({
+    roleId: 'subset_coder',
+    group: 'coding',
+    global: {},
+    pipeline: { roles: { subset_coder: { kind: 'builtin' } as never } },
+    env: {},
+  })
+  assert.equal(legacy.source, 'pipeline_role')
+  assert.equal(legacy.config.kind, 'codex')
 })
 
-test('runnerRouting: registry 默认走 builtin，未注册 kind 也回落 builtin', async () => {
+test('runnerRouting: registry 只有外部 CLI，未注册 / 旧 kind 回落 codex', () => {
   cleanEnv()
   assert.deepEqual(
     listRunners().map((runner) => runner.kind),
-    ['builtin', 'codex', 'claude_code', 'deepseek_harness', 'antigravity', 'custom_cli'],
+    ['codex', 'claude_code', 'dsh', 'antigravity', 'custom_cli'],
   )
+  assert.equal(DEFAULT_RUNNER.kind, 'codex')
   assert.equal(getRunner('codex').kind, 'codex')
-  assert.equal(getRunner('not-a-runner').kind, 'builtin')
+  assert.equal(getRunner('dsh').kind, 'dsh')
+  assert.equal(getRunner('not-a-runner').kind, 'codex')
+  // 旧名也走迁移
+  assert.equal(getRunner('builtin').kind, 'codex')
+  assert.equal(getRunner('deepseek_harness').kind, 'dsh')
 
-  // 缺省配置 → 委托 runAgentStep（用脚本化假 LLM 走 submit_result 收尾）
+  // 容器内探测覆盖全部 5 种外部 CLI（不再有「没有二进制」的 builtin 特例）
+  assert.deepEqual(
+    [...CONTAINER_PROBE_KINDS],
+    ['codex', 'claude_code', 'dsh', 'antigravity', 'custom_cli'],
+  )
+})
+
+test('runnerRouting: runStepWithRunner 缺省 = codex + in_container，没有容器时显式失败（不静默降级）', async () => {
+  cleanEnv()
   const temp = makeTempWorkspace()
   try {
-    const llm = makeFakeLlm([
-      { tool_calls: [toolCall('c1', 'submit_result', { summary: '来自 builtin 循环' })] },
-    ])
+    const llm = makeFakeLlm([])
     const input = makeStepInput(temp, llm, {
       role: {
         role_id: 'subset_coder',
         group: 'coding',
         system_prompt: '你是编码 Agent。',
-        output_schema: {
-          type: 'object',
-          required: ['summary'],
-          properties: { summary: { type: 'string' } },
-        },
+        output_schema: { type: 'object', properties: { summary: { type: 'string' } } },
         temperature: 0,
       },
     })
     const result = await runStepWithRunner(input, null)
-    assert.equal(result.finished, true)
-    assert.equal(result.finalPayload?.summary, '来自 builtin 循环')
-    assert.equal(llm.requests.length, 1)
+    assert.equal(result.finished, false)
+    assert.equal(result.nextState, 'failed')
+    // 失败原因是「容器内执行需要容器」这条显式错误，而不是偷偷跑了内置循环
+    assert.match(String(result.error?.message ?? ''), /容器/)
+    assert.equal(llm.requests.length, 0, 'CLI-Only：默认配置不会再去调内置 LLM 循环')
   } finally {
     temp.cleanup()
   }
 })
 
 test('runnerRouting: probeAllRunners 给出 /api/v1/runners 的条目形状（未安装 = available:false）', async () => {
+  const missing = (name: string) => ({ binary: path.join(ROOT, `no-such-${name}-binary`) })
   const items = await probeAllRunners({
-    codex: { binary: path.join(ROOT, 'no-such-codex-binary') },
-    claude_code: { binary: path.join(ROOT, 'no-such-claude-binary') },
+    codex: missing('codex'),
+    claude_code: missing('claude'),
+    dsh: missing('dsh'),
+    antigravity: missing('antigravity'),
   })
   const byKind = new Map(items.map((item) => [item.kind as string, item]))
 
-  const builtin = byKind.get('builtin')
-  assert.ok(builtin)
-  assert.equal(builtin!.available, true)
-  assert.equal(builtin!.binary, null)
-  assert.equal(builtin!.version, 'in-process')
-
-  for (const kind of ['codex', 'claude_code']) {
+  assert.equal(byKind.has('builtin'), false, 'builtin 已彻底移除，不应出现在探测列表里')
+  for (const kind of ['codex', 'claude_code', 'dsh', 'antigravity']) {
     const item = byKind.get(kind)
     assert.ok(item, `缺 ${kind} 探测结果`)
     assert.equal(item!.available, false, `${kind} 二进制不存在时必须 available:false`)
@@ -224,16 +306,13 @@ test('runnerRouting: probeAllRunners 给出 /api/v1/runners 的条目形状（�
     assert.equal(item!.features.host_workspace, true)
     assert.equal(item!.features.local_model_env, true)
   }
+  assert.equal(byKind.get('dsh')?.display_name, 'DSH CLI（dsh）')
 
   // custom_cli 没配 command_template → 明确提示怎么配
   const custom = byKind.get('custom_cli')
   assert.ok(custom)
   assert.equal(custom!.available, false)
   assert.match(String(custom!.message), /command_template/)
-
-  // 预留位也在列表里（前端能显示「未实现」而不是假装不存在）
-  assert.ok(items.some((item) => String(item.kind) === 'deepseek_harness'))
-  assert.ok(items.some((item) => String(item.kind) === 'antigravity'))
 })
 
 test('runnerRouting: 配置中心读写 —— 分组/角色覆盖、优先级、脱敏、非法配置 422', () => {
@@ -241,20 +320,14 @@ test('runnerRouting: 配置中心读写 —— 分组/角色覆盖、优先级�
   const store = new ScientistStore(makeDataDir('store-config'))
 
   const view0 = store.getRunnerConfigView()
-  assert.equal(view0.default.kind, 'builtin', '缺省必须是 builtin（零破坏）')
+  assert.equal(view0.default.kind, 'codex', '缺省必须是默认引擎 codex')
+  assert.equal(view0.default.execution_target, 'in_container')
   assert.deepEqual(view0.groups, {})
   assert.deepEqual(view0.roles, {})
-  assert.deepEqual(view0.kinds, [
-    'builtin',
-    'codex',
-    'claude_code',
-    'deepseek_harness',
-    'antigravity',
-    'custom_cli',
-  ])
+  assert.deepEqual(view0.kinds, ['codex', 'claude_code', 'dsh', 'antigravity', 'custom_cli'])
   assert.deepEqual(view0.planned_kinds, [])
   assert.equal(view0.env_default, null)
-  assert.equal(view0.runners_disabled, false)
+  assert.equal('runners_disabled' in view0, false, 'Runner 层已不可关闭')
 
   const updated = store.updateRunnerConfig({
     groups: { coding: { kind: 'codex', binary: '/opt/codex', extra_args: ['--sandbox', 'workspace-write'] } },
@@ -292,21 +365,22 @@ test('runnerRouting: 配置中心读写 —— 分组/角色覆盖、优先级�
   assert.equal(pipelineRoute.config.kind, 'custom_cli')
 
   const fallbackRoute = store.resolveRunnerRouteFor({ roleId: 'meta_reviewer', group: 'writing' })
-  assert.equal(fallbackRoute.source, 'builtin_fallback')
-  assert.equal(fallbackRoute.config.kind, 'builtin')
+  assert.equal(fallbackRoute.source, 'default_fallback')
+  assert.equal(fallbackRoute.config.kind, 'codex')
+  assert.equal(fallbackRoute.config.execution_target, 'in_container')
 
-  // 新增的两个 Runner 现在可以正常绑定
-  const antigravityBound = store.updateRunnerConfig({ default: { kind: 'antigravity' } })
-  assert.equal(antigravityBound.default.kind, 'antigravity')
+  // `dsh` 可以正常绑定为默认引擎
+  const dshBound = store.updateRunnerConfig({ default: { kind: 'dsh' } })
+  assert.equal(dshBound.default.kind, 'dsh')
   // 非法配置：未知 kind / custom_cli 缺模板 / 未知分组 / 未知角色
   assert.throws(() => store.updateRunnerConfig({ default: { kind: 'nope' } as never }), /未知 Runner/)
   assert.throws(() => store.updateRunnerConfig({ default: { kind: 'custom_cli' } }), /command_template/)
-  assert.throws(() => store.updateRunnerConfig({ groups: { nope: { kind: 'builtin' } } }), /未知角色分组/)
-  assert.throws(() => store.updateRunnerConfig({ roles: { nope: { kind: 'builtin' } } }), /未注册的子 Agent 角色/)
+  assert.throws(() => store.updateRunnerConfig({ groups: { nope: { kind: 'codex' } } }), /未知角色分组/)
+  assert.throws(() => store.updateRunnerConfig({ roles: { nope: { kind: 'codex' } } }), /未注册的子 Agent 角色/)
 
-  // replace：清空后只剩默认槽位
-  const replaced = store.updateRunnerConfig({ default: { kind: 'codex' }, replace: true })
-  assert.equal(replaced.default.kind, 'codex')
+  // replace：清空后只剩**默认引擎**（不再有「恢复 builtin」的语义）
+  const replaced = store.updateRunnerConfig({ replace: true })
+  assert.equal(replaced.default.kind, 'codex', 'replace 复位到默认引擎 codex')
   assert.deepEqual(replaced.groups, {})
   assert.deepEqual(replaced.roles, {})
 })
@@ -324,6 +398,33 @@ test('runnerRouting: 环境变量 PAPER_FACTORY_DEFAULT_RUNNER 在配置中心�
   } finally {
     cleanEnv()
   }
+})
+
+test('runnerRouting: 旧库行（builtin / deepseek_harness）加载时自动迁移并产出日志条目', () => {
+  const state = createRunnerConfigState()
+  const migrations = loadRunnerConfigRows(state, [
+    { scope_key: '__default__', config_json: '{"kind":"builtin"}' },
+    { scope_key: 'group:coding', config_json: '{"kind":"deepseek_harness"}' },
+    { scope_key: 'role:peer_reviewer', config_json: '{"kind":"claude_code"}' },
+  ])
+  assert.deepEqual(migrations, [
+    { scope_key: '__default__', from: 'builtin', to: 'codex' },
+    { scope_key: 'group:coding', from: 'deepseek_harness', to: 'dsh' },
+  ])
+  assert.equal(state.runnerDefault.kind, 'codex')
+  assert.equal(state.runnerGroups.get('coding')?.kind, 'dsh')
+  assert.equal(state.runnerRoles.get('peer_reviewer')?.kind, 'claude_code')
+
+  // 迁移后的旧库默认槽位仍然参与路由（source = global_default，kind = 默认引擎）
+  const route = resolveRunnerRoute({
+    roleId: 'meta_reviewer',
+    group: 'writing',
+    global: { default: state.runnerDefault },
+    pipeline: {},
+    env: {},
+  })
+  assert.equal(route.config.kind, 'codex')
+  assert.equal(route.source, 'global_default')
 })
 
 test('runnerRouting: Runner 绑定持久化（旧库幂等迁移，重开库仍能读到）', () => {

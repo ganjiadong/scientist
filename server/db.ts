@@ -700,7 +700,7 @@ export class PaperFactoryDb {
     } catch (err) {
       console.error('[Paper Factory] agent_sessions 建表失败:', err)
     }
-    // Runner 层：会话绑定的执行引擎（旧库幂等加列；`null` = 按全局路由解析，默认 builtin）
+    // Runner 层：会话绑定的执行引擎（旧库幂等加列；`null` = 按全局路由解析，默认 codex）
     this.ensureColumn('agent_sessions', 'runner_config_json', 'TEXT')
     // Runner 层（可插拔执行引擎）：配置中心的 Runner 绑定（幂等；不动任何既有表）
     //   scope_key = '__default__' | 'group:<group>' | 'role:<role_id>'

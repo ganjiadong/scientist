@@ -5,7 +5,7 @@
  * 1. 拼 argv / command；
  * 2. 把各自的流格式翻译成 `AgentEvent` / token / tool_calls / usage；
  * 3. 调这里把「原始结果 + 结构化提取」折成标准 `AgentStepResult`
- *    （`pipelineEngine` 对 builtin 与外部 Runner 的后续处理因此完全一致）。
+ *    （`pipelineEngine` 对所有外部 Runner 的后续处理因此完全一致）。
  */
 import type { LlmUsage } from '../../llm/types'
 import { resolveSandboxModeForRole, type AgentRunnerKind, type RunnerSandboxMode } from './types'
@@ -115,7 +115,7 @@ function clip(text: string, limit: number): string {
  *
  * 错误映射：
  * - `AbortSignal` → `aborted`
- * - 墙钟超时 → `budget` + `budget_stop{key:'wall_clock'}`（与 builtin 的预算语义一致）
+ * - 墙钟超时 → `budget` + `budget_stop{key:'wall_clock'}`（与旧内置循环的预算语义一致）
  * - 结构化结果缺失 / schema 不过 → `invalid_payload`（有 result.json 但校验失败）或 `llm`（根本没有）
  */
 export function buildCliStepResult(args: BuildCliStepResultArgs): AgentStepResult {

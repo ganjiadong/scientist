@@ -30,7 +30,11 @@ test('shareRo: 挂载参数是 <host>:/share:ro（不再出现 /share:rw 硬编�
   assert.equal(buildShareMountArg('/data/share', 'rw'), '/data/share:/share:rw')
   // 容器启动不再写死 rw：只有 buildShareMountArg 一处决定模式
   assert.equal(dockerRuntimeSource.includes(':/share:rw`'), false)
-  assert.equal(dockerRuntimeSource.includes('buildShareMountArg(absShared, shareMode)'), true)
+  assert.equal(
+    dockerRuntimeSource.includes('buildShareMountArg(absShared, input.shareMode)'),
+    true,
+    '容器启动参数里仍由 buildShareMountArg 单点决定 ro/rw',
+  )
 })
 
 test('shareRo: 只读档下 HF 缓存迁到 /workspace/.cache（否则下载会失败）', () => {

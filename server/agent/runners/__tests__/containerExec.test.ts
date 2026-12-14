@@ -86,10 +86,12 @@ test('containerExec: 本地模型地址重写（回环 → host.docker.internal�
 })
 
 test('containerExec: docker exec 参数拼装（-i -w /workspace -e ... <ref> <argv>）', () => {
+  // `tooling_path: false` = 关掉工具链 PATH 包装，直接看裸 argv
   const args = buildDockerExecArgs({
     ref: 'pf_proj_1',
     env: { ANTHROPIC_BASE_URL: 'http://host.docker.internal:1234', CODEX_HOME: '/workspace/.pf/tmp/s1/codex-home' },
     argv: ['codex', 'exec', '--json', '-'],
+    tooling_path: false,
   })
   assert.deepEqual(args.slice(0, 4), ['exec', '-i', '-w', '/workspace'])
   assert.ok(args.includes('-e'))
@@ -103,6 +105,26 @@ test('containerExec: docker exec 参数拼装（-i -w /workspace -e ... <ref> <a
   assert.equal(buildDockerExecArgs({ ref: 'c', cwd: '/workspace/sub', argv: ['ls'] })[3], '/workspace/sub')
   // 命令模板进容器时用 sh -lc 包装
   assert.deepEqual(buildContainerShellArgv('echo hi && ls'), ['sh', '-lc', 'echo hi && ls'])
+})
+
+test('containerExec: 默认把宿主机工具链**追加**到容器 PATH（保留 conda / venv 优先级）', () => {
+  const args = buildDockerExecArgs({ ref: 'pf_proj_1', argv: ['codex', 'exec', '-'] })
+  const refIndex = args.indexOf('pf_proj_1')
+  const tail = args.slice(refIndex + 1)
+  // 普通 argv → 包一层 `sh -c '<export PATH>; exec "$0" "$@"'`
+  assert.equal(tail[0], 'sh')
+  assert.equal(tail[1], '-c')
+  assert.match(tail[2]!, /export PATH="\$PATH:\/opt\/pf-tools\/bin:\/opt\/pf-tools\/node\/bin"/)
+  assert.match(tail[2]!, /exec "\$0" "\$@"/)
+  assert.deepEqual(tail.slice(3), ['codex', 'exec', '-'])
+  // 追加而不是覆盖：字符串里必须是 `$PATH:` 前缀（不是写死的 PATH 列表）
+  assert.equal(tail[2]!.includes('PATH="/opt/pf-tools'), false)
+
+  // sh -lc 的脚本（custom_cli / 探测）→ export 直接前置进同一个脚本，不套第二层 shell
+  const shellArgs = buildDockerExecArgs({ ref: 'pf_proj_1', argv: buildContainerShellArgv('echo hi') })
+  const shellTail = shellArgs.slice(shellArgs.indexOf('pf_proj_1') + 1)
+  assert.deepEqual(shellTail.slice(0, 2), ['sh', '-lc'])
+  assert.match(shellTail[2]!, /^export PATH="\$PATH:\/opt\/pf-tools\/bin:\/opt\/pf-tools\/node\/bin"; echo hi$/)
 })
 
 test('containerExec: 宿主工作区路径 → 容器 /workspace 路径', () => {

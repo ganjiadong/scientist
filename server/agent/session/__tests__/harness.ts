@@ -195,6 +195,10 @@ export interface TestSessionManager {
  *
  * 缺省 `buildStep` 用 `makeBuild`（不碰真实工作区），所以 standalone 会话可以真跑；
  * `deps` 用来覆写宿主能力（429 / 容器守卫 / kill_container_procs 等）。
+ *
+ * **CLI-Only 注意**：会话的每个 turn 现在都经 `AgentSessionManager` 注入的
+ * `runStepWithRunner` 跑外部 CLI。这里默认用 `fake.runStep` 代替真实 CLI（不需要装
+ * codex / claude，也不依赖网络），需要真子进程的用例传 `runnerExec: 'real'`。
  */
 export function makeSessionManager(
   db: PaperFactoryDb,
@@ -205,6 +209,8 @@ export function makeSessionManager(
     instruction?: string
     buildStep?: SessionStepBuilder
     deps?: Partial<AgentSessionManagerOptions>
+    /** `fake`（默认）= 用假内核代替外部 CLI；`real` = 真跑 `runStepWithRunner` */
+    runnerExec?: 'fake' | 'real'
   } = {},
 ): TestSessionManager {
   const registry = new AgentSessionRegistry({ db })
@@ -212,6 +218,10 @@ export function makeSessionManager(
     ? { runStep: options.runStep, calls: [] as AgentStepInput[] }
     : makeFakeRunStep(options.script)
   const runtime = new AgentSessionRuntime({ registry, runStep: fake.runStep })
+  const deps: Partial<AgentSessionManagerOptions> = { ...(options.deps ?? {}) }
+  if (!deps.runStepWithRunner && options.runnerExec !== 'real') {
+    deps.runStepWithRunner = (input) => fake.runStep(input)
+  }
   const manager = new AgentSessionManager({
     registry,
     runtime,
@@ -220,7 +230,7 @@ export function makeSessionManager(
     buildStep:
       options.buildStep ??
       makeBuildStep(options.instruction !== undefined ? { instruction: options.instruction } : {}),
-    ...(options.deps ?? {}),
+    ...deps,
   })
   return { manager, registry, runtime, fake }
 }

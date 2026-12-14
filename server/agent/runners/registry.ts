@@ -3,27 +3,29 @@
  *
  * ```ts
  * getRunner('codex').run(input, config)
- * runStepWithRunner(input, config)   // 缺省/未知名 → builtin（零破坏）
+ * runStepWithRunner(input, config)   // 缺省/未知名 → codex（默认引擎）
  * ```
+ *
+ * **CLI-Only**：注册表里只有外部 CLI Runner，不存在进程内 `builtin` 兜底；
+ * 未知 / 缺省 `kind` 一律回落到默认引擎 `codex`。
  */
 import type { AgentStepInput, AgentStepResult } from '../types'
-import { builtinRunner } from './builtinRunner'
 import { claudeCodeRunner } from './claudeCodeRunner'
 import { codexRunner } from './codexRunner'
 import { customCliRunner } from './customCliRunner'
-import { deepseekHarnessRunner } from './deepseekHarnessRunner'
+import { dshRunner } from './dshRunner'
 import { antigravityRunner } from './antigravityRunner'
 import { DEFAULT_ANTIGRAVITY_BINARY } from './antigravityRunner'
 import { DEFAULT_CLAUDE_BINARY } from './claudeCodeRunner'
 import { DEFAULT_CODEX_BINARY } from './codexRunner'
 import { probeContainerBinary } from './containerExec'
-import { DEFAULT_DEEPSEEK_BINARY } from './deepseekHarnessRunner'
+import { DEFAULT_DSH_BINARY } from './dshRunner'
 import { emptyUsage } from './cliOutcome'
 import {
   AGENT_RUNNER_KINDS,
   DEFAULT_AGENT_RUNNER_CONFIG,
-  isAgentRunnerKind,
   normalizeRunnerConfig,
+  normalizeRunnerKind,
   PLANNED_RUNNER_KINDS,
   RUNNER_DISPLAY_NAMES,
   RUNNER_FEATURE_MATRIX,
@@ -33,12 +35,14 @@ import {
   type RunnerProbeResult,
 } from './types'
 
-/** 注册顺序 = `GET /api/v1/runners` 的展示顺序 */
+/**
+ * 注册顺序 = `GET /api/v1/runners` 的展示顺序。
+ * 第一项是**默认引擎**（`codex`）：前端与验收脚本都按第一个条目识别默认值。
+ */
 const RUNNERS: AgentRunner[] = [
-  builtinRunner,
   codexRunner,
   claudeCodeRunner,
-  deepseekHarnessRunner,
+  dshRunner,
   antigravityRunner,
   customCliRunner,
 ]
@@ -47,13 +51,20 @@ const RUNNER_MAP = new Map<AgentRunnerKind, AgentRunner>(
   RUNNERS.map((runner) => [runner.kind, runner] as const),
 )
 
-/** 取 Runner（未注册的 kind 回落 builtin，绝不抛） */
+/** 默认引擎实例（未注册 / 缺省 kind 的唯一回落目标，绝不抛） */
+export const DEFAULT_RUNNER: AgentRunner = codexRunner
+
+/**
+ * 取 Runner：当前 kind 命中即返回；旧名（`builtin` / `deepseek_harness`）先迁移；
+ * 其余一律回落默认引擎 `codex`（CLI-Only 下不存在「进程内循环」可退）。
+ */
 export function getRunner(kind: AgentRunnerKind | string | null | undefined): AgentRunner {
-  if (isAgentRunnerKind(kind)) {
-    const found = RUNNER_MAP.get(kind)
+  const normalized = normalizeRunnerKind(kind)
+  if (normalized) {
+    const found = RUNNER_MAP.get(normalized)
     if (found) return found
   }
-  return builtinRunner
+  return DEFAULT_RUNNER
 }
 
 export function listRunners(): AgentRunner[] {
@@ -136,9 +147,15 @@ function failedStepResult(message: string): AgentStepResult {
   }
 }
 
+/** `runStepWithRunner` 的执行签名（宿主可注入替身；见 `pipelineEngine` / `AgentSessionManager`） */
+export type RunnerStepExecutor = (
+  input: AgentStepInput,
+  config: AgentRunnerConfig,
+) => Promise<AgentStepResult>
+
 /**
- * 统一执行入口：**默认 builtin**。
- * 外部 Runner 抛出的意外异常在这里折成标准失败结果（保持 run 级错误语义可控）。
+ * 统一执行入口：**所有** Agent 步骤（流水线节点 + 独立会话）都从这里进外部 CLI。
+ * Runner 抛出的意外异常在这里折成标准失败结果（保持 run 级错误语义可控）。
  */
 export async function runStepWithRunner(
   input: AgentStepInput,
@@ -148,7 +165,6 @@ export async function runStepWithRunner(
     (runnerConfig ?? DEFAULT_AGENT_RUNNER_CONFIG) as unknown as Record<string, unknown>,
   )
   const runner = getRunner(config.kind)
-  if (config.kind === 'builtin') return runner.run(input, config)
   try {
     return await runner.run(input, config)
   } catch (err) {
@@ -158,18 +174,22 @@ export async function runStepWithRunner(
   }
 }
 
-export { builtinRunner, codexRunner, claudeCodeRunner, customCliRunner }
+export { codexRunner, claudeCodeRunner, customCliRunner, dshRunner }
 export type { AgentRunner, AgentRunnerConfig, AgentRunnerKind, RunnerProbeResult }
 
 // ---------------------------------------------------------------------------
 // 容器内 CLI 探测（`GET /api/v1/projects/:projectId/runners/probe`）
 // ---------------------------------------------------------------------------
 
-/** 参与容器内探测的外部 Runner（`builtin` 是进程内循环，没有二进制） */
+/**
+ * 参与容器内探测的 Runner（全部都是外部 CLI）。
+ * 容器里跑的就是宿主机 `.tooling` 只读挂载的 `/opt/pf-tools`，所以探测同时覆盖
+ * `command -v` 与 `/opt/pf-tools/bin` 两条查找路径（见 `probeContainerBinary`）。
+ */
 export const CONTAINER_PROBE_KINDS: AgentRunnerKind[] = [
   'codex',
   'claude_code',
-  'deepseek_harness',
+  'dsh',
   'antigravity',
   'custom_cli',
 ]
@@ -190,7 +210,7 @@ export function containerBinaryFor(
   const defaults: Partial<Record<AgentRunnerKind, string>> = {
     codex: DEFAULT_CODEX_BINARY,
     claude_code: DEFAULT_CLAUDE_BINARY,
-    deepseek_harness: DEFAULT_DEEPSEEK_BINARY,
+    dsh: DEFAULT_DSH_BINARY,
     antigravity: DEFAULT_ANTIGRAVITY_BINARY,
   }
   return defaults[kind] ?? null

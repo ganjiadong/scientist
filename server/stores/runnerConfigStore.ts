@@ -17,7 +17,6 @@ import {
   envDefaultRunnerKind,
   normalizeRunnerScopeConfig,
   resolveRunnerRoute,
-  runnersDisabled,
   RUNNER_DEFAULT_SCOPE_KEY,
   type RunnerRoute,
   type RunnerScopeConfig,
@@ -25,9 +24,10 @@ import {
 import {
   AGENT_RUNNER_KINDS,
   DEFAULT_AGENT_RUNNER_CONFIG,
-  isAgentRunnerKind,
+  isLegacyRunnerKind,
   isPlannedRunnerKind,
   normalizeRunnerConfig,
+  normalizeRunnerKind,
   PLANNED_RUNNER_KINDS,
   type AgentRunnerConfig,
 } from '../agent/runners/types'
@@ -59,14 +59,25 @@ export interface RunnerConfigRow {
   config_json: string
 }
 
+/** 旧引擎名迁移记录（启动日志用） */
+export interface RunnerKindMigration {
+  scope_key: string
+  from: string
+  to: string
+}
+
 /**
- * 从库加载 Runner 绑定（旧库无表/无行 → 全部 builtin，不报错）。
- * 读取失败只打日志并保持 builtin —— 与抽取前的行为一致。
+ * 从库加载 Runner 绑定（旧库无表/无行 → 默认引擎 `codex`，不报错）。
+ * 读取失败只打日志并保持默认配置。
+ *
+ * 老库兼容：`builtin` / `deepseek_harness` 这类已迁移的旧引擎名会**自动转换**成
+ * `codex` / `dsh`（`normalizeRunnerConfig` 负责），迁移事实以返回值交给调用方打启动日志。
  */
 export function loadRunnerConfigRows(
   state: RunnerConfigState,
   rows: RunnerConfigRow[],
-): void {
+): RunnerKindMigration[] {
+  const migrations: RunnerKindMigration[] = []
   state.runnerDefault = { ...DEFAULT_AGENT_RUNNER_CONFIG }
   state.runnerGroups.clear()
   state.runnerRoles.clear()
@@ -79,6 +90,11 @@ export function loadRunnerConfigRows(
     } catch {
       continue
     }
+    const rawKind = (parsed as { kind?: unknown } | null)?.kind
+    if (isLegacyRunnerKind(rawKind)) {
+      const to = normalizeRunnerKind(rawKind)
+      if (to) migrations.push({ scope_key: key, from: rawKind, to })
+    }
     const config = normalizeRunnerConfig(parsed as Record<string, unknown>)
     if (key === RUNNER_DEFAULT_SCOPE_KEY) {
       state.runnerDefault = config
@@ -90,6 +106,7 @@ export function loadRunnerConfigRows(
       if (role) state.runnerRoles.set(role, config)
     }
   }
+  return migrations
 }
 
 /** 全局 Runner 作用域（路由入口；每次读当前内存状态） */
@@ -98,11 +115,17 @@ export function globalRunnerScopeOf(state: RunnerConfigState): RunnerScopeConfig
   for (const [key, value] of state.runnerGroups.entries()) groups[key] = { ...value }
   const roles: Record<string, AgentRunnerConfig> = {}
   for (const [key, value] of state.runnerRoles.entries()) roles[key] = { ...value }
-  // 纯 builtin 的默认槽位等价于「没配置」：不进 scope，路由 source 才会诚实显示 builtin_fallback
+  // 纯默认槽位（只有 kind，值与 DEFAULT 一致）等价于「没配置」：不进 scope，
+  // 路由 source 才会诚实显示 default_fallback，而不是假装用户显式配了 codex
   const defaultConfig = state.runnerDefault
-  const pureBuiltin = defaultConfig.kind === 'builtin' && Object.keys(defaultConfig).length <= 1
+  const pureDefault =
+    defaultConfig.kind === DEFAULT_AGENT_RUNNER_CONFIG.kind &&
+    Object.keys(defaultConfig).length <= Object.keys(DEFAULT_AGENT_RUNNER_CONFIG).length &&
+    Object.entries(DEFAULT_AGENT_RUNNER_CONFIG).every(
+      ([key, value]) => (defaultConfig as unknown as Record<string, unknown>)[key] === value,
+    )
   return {
-    ...(pureBuiltin ? {} : { default: { ...defaultConfig } }),
+    ...(pureDefault ? {} : { default: { ...defaultConfig } }),
     groups,
     roles,
   }
@@ -157,7 +180,6 @@ export function runnerConfigViewOfState(
     kinds: [...AGENT_RUNNER_KINDS],
     planned_kinds: [...PLANNED_RUNNER_KINDS],
     env_default: envDefaultRunnerKind(env),
-    runners_disabled: runnersDisabled(env),
   }
 }
 
@@ -197,7 +219,8 @@ export function updateRunnerConfigIn(
     if (isPlannedRunnerKind(kind)) {
       return deps.fail(422, `${where}: Runner「${String(kind)}」是预留扩展位，本轮尚未实现`)
     }
-    if (!isAgentRunnerKind(kind)) {
+    // 旧名（`builtin` / `deepseek_harness`）在这里被兼容迁移，不算非法配置
+    if (!normalizeRunnerKind(kind)) {
       return deps.fail(
         422,
         `${where}: 未知 Runner「${String(kind)}」（允许：${AGENT_RUNNER_KINDS.join(', ')}）`,
@@ -283,7 +306,7 @@ export interface RunnerOverrideDeps {
  * Runner 层：规范化 + 严格校验「单条流水线的 Runner 覆盖」。
  * - `undefined` → 不动（返回 null，调用方跳过）
  * - `null` → 清空（返回 `{}`）
- * - 非法 kind / 未知分组 / 未知角色 → 422（不静默收敛成 builtin，避免「以为换 Engine 了其实没换」）
+ * - 非法 kind / 未知分组 / 未知角色 → 422（不静默收敛成默认引擎，避免「以为换 Engine 了其实没换」）
  */
 export function normalizePipelineRunnerOverridesWith(
   raw: unknown,
@@ -300,7 +323,7 @@ export function normalizePipelineRunnerOverridesWith(
       deps.fail(422, `${where}: 需要 Runner 配置对象`)
     }
     const kind = (value as Record<string, unknown>).kind
-    if (!isAgentRunnerKind(kind)) {
+    if (!normalizeRunnerKind(kind)) {
       deps.fail(422, `${where}: 未知 Runner「${String(kind)}」（允许：${AGENT_RUNNER_KINDS.join(', ')}）`)
     }
   }

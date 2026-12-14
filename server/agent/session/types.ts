@@ -90,7 +90,7 @@ export interface AgentSessionRecord {
   runtime_profile: string | null
   workspace_path: string | null
   container_id: string | null
-  /** Runner 层：本会话绑定的执行引擎（null = 按全局路由解析；默认 builtin） */
+  /** Runner 层：本会话绑定的执行引擎（null = 按全局路由解析；默认 codex） */
   runner_config?: AgentRunnerConfig | null
   budget: SessionBudget | null
   usage: SessionUsage
@@ -112,7 +112,7 @@ export interface CreateAgentSessionInput {
   mode?: SessionMode
   workspacePath?: string | null
   containerId?: string | null
-  /** Runner 层：本会话绑定的执行引擎（null/缺省 = 按全局路由解析，默认 builtin） */
+  /** Runner 层：本会话绑定的执行引擎（null/缺省 = 按全局路由解析，默认 codex） */
   runnerConfig?: AgentRunnerConfig | null
   parentSessionId?: string | null
   executionMode?: string | null

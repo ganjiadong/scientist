@@ -3,18 +3,19 @@
  *
  * 解析优先级（高 → 低，命中即停）：
  * ```
- * pipeline_override[role] > pipeline_override[group]
- *   > global[role] > global[group] > global[__default__] > builtin
+ * pipeline_role > pipeline_group > global_role > global_group
+ *   > env_default(PAPER_FACTORY_DEFAULT_RUNNER) / global_default > default_fallback(codex)
  * ```
- * 两个逃生口：
- * - `PAPER_FACTORY_DEFAULT_RUNNER`：覆盖**默认槽位**（`global[__default__]`），不影响角色/分组显式绑定；
- * - `PAPER_FACTORY_AGENT_RUNNERS=0`：全局回滚到 `builtin`（一个环境变量关掉整层）。
+ *
+ * **CLI-Only**：不存在「关掉 Runner 层退回内置循环」的开关；水位最低处回落到
+ * `DEFAULT_AGENT_RUNNER_CONFIG`（= 默认引擎 `codex`）。`PAPER_FACTORY_DEFAULT_RUNNER`
+ * 仍然可以覆盖**默认槽位**（不影响角色/分组显式绑定）。
  */
 import {
   DEFAULT_AGENT_RUNNER_CONFIG,
-  isAgentRunnerKind,
   isPlannedRunnerKind,
   normalizeRunnerConfig,
+  normalizeRunnerKind,
   type AgentRunnerConfig,
   type AgentRunnerKind,
 } from './types'
@@ -28,7 +29,18 @@ export type RunnerConfigSource =
   | 'global_group'
   | 'global_default'
   | 'env_default'
-  | 'builtin_fallback'
+  | 'default_fallback'
+
+/** 优先级链（日志排障用；顺序即生效顺序） */
+export const RUNNER_ROUTE_CHAIN: RunnerConfigSource[] = [
+  'pipeline_role',
+  'pipeline_group',
+  'global_role',
+  'global_group',
+  'env_default',
+  'global_default',
+  'default_fallback',
+]
 
 /** 一层 Runner 配置（全局配置中心 / 单条流水线覆盖都用这个形状） */
 export interface RunnerScopeConfig {
@@ -45,7 +57,7 @@ export interface RunnerRoute {
   source: RunnerConfigSource
   /** 供日志排障：完整优先级链 */
   chain: RunnerConfigSource[]
-  /** 非致命提示（如「预留 Runner 未实现，已回落 builtin」） */
+  /** 非致命提示（如「预留 Runner 未实现，已回落默认引擎 codex」） */
   warning?: string
 }
 
@@ -76,21 +88,15 @@ export function normalizeRunnerScopeConfig(raw: unknown): RunnerScopeConfig {
   return out
 }
 
-/** 环境变量的默认 Runner（非法值被忽略） */
-export function envDefaultRunnerKind(env: Record<string, string | undefined> = process.env): AgentRunnerKind | null {
+/** 环境变量的默认 Runner（旧名自动迁移；非法值被忽略） */
+export function envDefaultRunnerKind(
+  env: Record<string, string | undefined> = process.env,
+): AgentRunnerKind | null {
   const raw = String(env.PAPER_FACTORY_DEFAULT_RUNNER ?? '')
     .trim()
     .toLowerCase()
   if (!raw) return null
-  return isAgentRunnerKind(raw) ? raw : null
-}
-
-/** `PAPER_FACTORY_AGENT_RUNNERS=0` → 整层关闭，回到 builtin */
-export function runnersDisabled(env: Record<string, string | undefined> = process.env): boolean {
-  const raw = String(env.PAPER_FACTORY_AGENT_RUNNERS ?? '')
-    .trim()
-    .toLowerCase()
-  return raw === '0' || raw === 'false' || raw === 'off'
+  return normalizeRunnerKind(raw)
 }
 
 export interface ResolveRunnerRouteArgs {
@@ -117,30 +123,28 @@ function pick(
   return scope.groups?.[group] ?? null
 }
 
+/** 最低水位：默认引擎配置（codex + in_container 的副本） */
+export function defaultRunnerRoute(args: {
+  roleId: string
+  group: string
+  warning?: string
+}): RunnerRoute {
+  return {
+    role_id: args.roleId,
+    group: args.group,
+    config: { ...DEFAULT_AGENT_RUNNER_CONFIG },
+    source: 'default_fallback',
+    chain: [...RUNNER_ROUTE_CHAIN],
+    ...(args.warning ? { warning: args.warning } : {}),
+  }
+}
+
 /** 纯函数：算出一条路由（不读 DB、不做 IO，便于单测） */
 export function resolveRunnerRoute(args: ResolveRunnerRouteArgs): RunnerRoute {
   const env = args.env ?? process.env
   const roleId = args.roleId
   const group = args.group
-  const chain: RunnerConfigSource[] = [
-    'pipeline_role',
-    'pipeline_group',
-    'global_role',
-    'global_group',
-    'global_default',
-    'builtin_fallback',
-  ]
-
-  if (runnersDisabled(env)) {
-    return {
-      role_id: roleId,
-      group,
-      config: { ...DEFAULT_AGENT_RUNNER_CONFIG },
-      source: 'builtin_fallback',
-      chain,
-      warning: 'Runner 层已被 PAPER_FACTORY_AGENT_RUNNERS=0 关闭',
-    }
-  }
+  const chain = [...RUNNER_ROUTE_CHAIN]
 
   const pipeline = args.pipeline ?? null
   const global = args.global ?? null
@@ -163,32 +167,24 @@ export function resolveRunnerRoute(args: ResolveRunnerRouteArgs): RunnerRoute {
     if (!candidate.config) continue
     const rawKind = (candidate.config as { kind?: unknown }).kind
     if (isPlannedRunnerKind(rawKind)) {
-      return {
-        role_id: roleId,
+      return defaultRunnerRoute({
+        roleId,
         group,
-        config: { ...DEFAULT_AGENT_RUNNER_CONFIG },
-        source: 'builtin_fallback',
-        chain,
-        warning: `Runner「${String(rawKind)}」是预留扩展位，本轮尚未实现，已回落 builtin`,
-      }
+        warning: `Runner「${String(rawKind)}」是预留扩展位，本轮尚未实现，已回落默认引擎 ${DEFAULT_AGENT_RUNNER_CONFIG.kind}`,
+      })
     }
     const config = normalizeRunnerConfig(candidate.config)
     return { role_id: roleId, group, config, source: candidate.source, chain }
   }
 
-  return {
-    role_id: roleId,
-    group,
-    config: { ...DEFAULT_AGENT_RUNNER_CONFIG },
-    source: 'builtin_fallback',
-    chain,
-  }
+  return defaultRunnerRoute({ roleId, group })
 }
 
 /** 日志用一行说明 */
 export function describeRunnerRoute(route: RunnerRoute, model?: string | null): string {
   const pieces = [`runner=${route.config.kind}`, `source=${route.source}`]
   if (model) pieces.push(`model=${model}`)
+  if (route.config.execution_target) pieces.push(`target=${route.config.execution_target}`)
   if (route.config.binary) pieces.push(`binary=${route.config.binary}`)
   if (route.config.sandbox) pieces.push(`sandbox=${route.config.sandbox}`)
   if (route.warning) pieces.push(`warning=${route.warning}`)

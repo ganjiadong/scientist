@@ -32,7 +32,7 @@ import { SessionOverloadError } from '../agent/session/semaphore'
 import type { SessionInputKind, SessionMode, SessionStatus } from '../agent/session/types'
 import {
   AGENT_RUNNER_KINDS,
-  isAgentRunnerKind,
+  normalizeRunnerKind,
   normalizeRunnerConfig,
   type AgentRunnerConfig,
 } from '../agent/runners/types'
@@ -74,7 +74,8 @@ function optionalString(raw: unknown): string | null {
 
 /**
  * Runner 层：`body.runner` → `AgentRunnerConfig`。
- * 不传 / `null` → 由 manager 按全局路由解析（缺省 builtin）；传了但形状或 kind 不合法 → 422。
+ * 不传 / `null` → 由 manager 按全局路由解析（落空即默认引擎 `codex`）；
+ * 传了旧名（`builtin` / `deepseek_harness`）→ 自动迁移；其它非法 kind → 422。
  */
 function parseSessionRunner(raw: unknown): AgentRunnerConfig | null {
   if (raw === undefined || raw === null) return null
@@ -82,7 +83,7 @@ function parseSessionRunner(raw: unknown): AgentRunnerConfig | null {
     throw invalidValue('runner 必须是对象（{kind, execution_target?, binary?, ...}）')
   }
   const source = raw as Record<string, unknown>
-  if (!isAgentRunnerKind(source.kind)) {
+  if (!normalizeRunnerKind(source.kind)) {
     throw invalidValue(
       `未知 Runner「${String(source.kind)}」（允许：${AGENT_RUNNER_KINDS.join(', ')}）`,
     )
@@ -205,7 +206,7 @@ export function createAgentSessionsRouter(manager: AgentSessionManager): express
           throw invalidValue('attached 会话必须给 pipeline_id（脱离编排请用 mode=standalone）')
         }
         const attemptNo = optionalInt(body.attempt_no, 'attempt_no')
-        // Runner 层（可选）：显式绑定本会话的执行引擎；不传 = 按全局路由解析（默认 builtin）
+        // Runner 层（可选）：显式绑定本会话的执行引擎；不传 = 按全局路由解析（默认 codex）
         const runnerConfig = parseSessionRunner(body.runner)
 
         const record = await manager.createSession({

@@ -105,6 +105,8 @@ test('reviewGateResume: checkpoint 落库后 resume，下一个 turn 的 history
       runtime,
       events,
       buildStep: makeBuildStep({}),
+      // CLI-Only：生产路径是外部 CLI；本用例验证跨 turn 闸门与 historySeed，用假内核代替
+      runStepWithRunner: (input) => fake.runStep(input),
     })
 
     const session = await manager.createSession({

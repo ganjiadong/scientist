@@ -55,6 +55,8 @@ function makeEngine(
       savedSteps.push(step)
     },
     agentLlmCall: llm.call,
+    // CLI-Only：生产路径是外部 CLI；本用例验证 steer 通道，用 runAgentStep + 假 LLM 代替
+    runStepWithRunner: (input) => runAgentStep(input),
     ...extra,
   }
   return { engine: new PipelineEngine(hooks, { approval_policy: 'never', sandbox_mode: 'danger_full_access', name: 'yolo' }), savedSteps }

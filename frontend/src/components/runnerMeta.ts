@@ -19,17 +19,12 @@ export interface RunnerKindOption {
   hint: string
 }
 
-/** 6 种已实现的执行引擎（与后端 AGENT_RUNNER_KINDS 一致） */
+/** 5 种已实现的执行引擎（与后端 AGENT_RUNNER_KINDS 一致；**第一项是默认引擎 Codex**） */
 export const RUNNER_KIND_OPTIONS: RunnerKindOption[] = [
   {
-    kind: 'builtin',
-    label: '内置循环（builtin）',
-    hint: '平台自带 Agent 循环，直接调用 LLM 端点；无需安装任何 CLI（默认，最稳）',
-  },
-  {
     kind: 'codex',
-    label: 'Codex CLI（codex）',
-    hint: 'codex exec --json，事件流与工具调用最完整；符号链接到本地 OpenAI 兼容端点',
+    label: 'Codex CLI（codex）· 默认引擎',
+    hint: 'codex exec --json，事件流与工具调用最完整；符号链接到本地 OpenAI 兼容端点（CLI-Only 默认）',
   },
   {
     kind: 'claude_code',
@@ -37,9 +32,9 @@ export const RUNNER_KIND_OPTIONS: RunnerKindOption[] = [
     hint: 'claude -p；OpenAI 兼容本地端点会自动启用内置 OpenAI→Anthropic 协议桥接',
   },
   {
-    kind: 'deepseek_harness',
-    label: 'DeepSeek Harness（deepseek）',
-    hint: 'deepseek CLI，读取 DEEPSEEK_* + OPENAI_* + PF_LLM_* 本地模型环境',
+    kind: 'dsh',
+    label: 'DSH CLI（dsh）',
+    hint: 'dsh CLI（DeepSeek Harness），读取 DEEPSEEK_* + OPENAI_* + PF_LLM_* 本地模型环境',
   },
   {
     kind: 'antigravity',
@@ -71,10 +66,10 @@ export const SANDBOX_OPTIONS: Array<{ value: AgentRunnerSandboxView | ''; label:
 
 /** 4 个能力分组的批量 Runner 配置（典型科研组合） */
 export const RUNNER_BATCH_GROUPS: Array<{ key: AgentGroupKey; label: string; hint: string }> = [
-  { key: 'ideation', label: '调研与构思组', hint: '典型：claude_code / deepseek_harness + 宿主机' },
-  { key: 'coding', label: '编程与实验组', hint: '典型：codex + 项目容器内' },
+  { key: 'ideation', label: '调研与构思组', hint: '典型：claude_code / dsh + 宿主机' },
+  { key: 'coding', label: '编程与实验组', hint: '典型：codex（默认引擎）+ 项目容器内' },
   { key: 'review', label: '评审组', hint: '典型：claude_code + 宿主机（多为只读角色）' },
-  { key: 'writing', label: '写作与终审组', hint: '典型：claude_code / deepseek_harness + 宿主机' },
+  { key: 'writing', label: '写作与终审组', hint: '典型：claude_code / dsh + 宿主机' },
 ]
 
 /** `custom_cli` 命令模板可用占位符 */
@@ -94,28 +89,25 @@ export function runnerKindLabel(kind: string | null | undefined): string {
 
 /** 会话列表 / 详情用的**紧凑** Runner 标签（长文案会挤爆侧栏） */
 export const RUNNER_SHORT_LABELS: Record<string, string> = {
-  builtin: '内置',
   codex: 'Codex',
   claude_code: 'Claude',
-  deepseek_harness: 'DeepSeek',
+  dsh: 'DSH',
   antigravity: 'Antigravity',
   custom_cli: '自定义CLI',
 }
 
 export function runnerShortLabel(kind: string | null | undefined): string {
   const key = String(kind ?? '').trim()
-  if (!key) return RUNNER_SHORT_LABELS.builtin
+  if (!key) return RUNNER_SHORT_LABELS.codex
   return RUNNER_SHORT_LABELS[key] ?? key
 }
 
-/** `Codex · 容器内`（builtin 只显示引擎名，避免"内置 · 宿主机"这类废话） */
+/** `Codex · 项目容器内`（CLI-Only：任何引擎都带上执行位置，不再有「内置」这种无位置可说的引擎） */
 export function runnerBadgeText(
   kind: string | null | undefined,
   target: string | null | undefined,
 ): string {
   const label = runnerShortLabel(kind)
-  const key = String(kind ?? '').trim()
-  if (!key || key === 'builtin') return label
   return `${label} · ${executionTargetLabel(target)}`
 }
 
@@ -153,7 +145,7 @@ export function effectiveRunnerFor(
   roleId: string,
   group: string,
 ): EffectiveRunner {
-  const fallback: AgentRunnerConfigView = { kind: 'builtin' }
+  const fallback: AgentRunnerConfigView = { kind: 'codex', execution_target: 'in_container' }
   if (!state) return { config: fallback, source: 'default' }
   const roleConfig = state.roles?.[roleId]
   if (roleConfig) return { config: roleConfig, source: 'role' }

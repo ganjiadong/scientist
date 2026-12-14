@@ -607,7 +607,7 @@ export interface AgentStepResult {
   nextState: 'idle' | 'awaiting_input' | 'failed'
   /**
    * Runner 层：外部 CLI 本步落盘的任务包路径（**相对工作区**，如
-   * `.pf/runs/<run_id>/steps/<step_key>/prompt.md`）。builtin 路径不设置。
+   * `.pf/runs/<run_id>/steps/<step_key>/prompt.md`）。未落盘任务包的步骤不设置。
    */
   cli_artifacts?: {
     step_key: string

@@ -696,7 +696,7 @@ export interface PipelineStepArtifact {
   /** R5（§3.1）：本步装配后的估算 token 与压缩次数 */
   context_estimated_tokens?: number
   compactions?: number
-  /** Runner 层：本步外部 CLI 诊断元数据（builtin 步骤没有；只增字段） */
+  /** Runner 层：本步外部 CLI 诊断元数据（只增字段） */
   runner_meta?: PipelineRunnerMetaView
 }
 
@@ -706,7 +706,7 @@ export interface PipelineStepArtifact {
  */
 export interface PipelineRunnerMetaView {
   kind: string
-  /** 路由来源：`role` / `group` / `default` / `env` / `builtin_fallback` … */
+  /** 路由来源：`role` / `group` / `default` / `env` / `default_fallback` … */
   source: string
   execution_target: 'host_workspace' | 'in_container'
   model?: string | null
@@ -1156,7 +1156,7 @@ export interface PipelineUpdateRequest {
   execution_mode?: PipelineExecutionMode
   step_mode?: boolean
   budget_config?: Partial<PipelineBudgetConfig> | null
-  /** Runner 层：单条流水线的 Runner 覆盖（`null` = 清空，回到配置中心/builtin） */
+  /** Runner 层：单条流水线的 Runner 覆盖（`null` = 清空，回到配置中心默认） */
   runner_overrides?: AgentRunnerOverridesView | null
 }
 
@@ -1170,20 +1170,19 @@ export interface PipelineAgentModelsPatch {
   group_overrides?: Record<string, string | null> | null
   prompt_overrides?: Record<string, Partial<AgentRoleParamConfig> | null> | null
   reset?: boolean
-  /** Runner 层：单条流水线的 Runner 覆盖（`null` = 清空，回到配置中心/builtin） */
+  /** Runner 层：单条流水线的 Runner 覆盖（`null` = 清空，回到配置中心默认） */
   runner_overrides?: AgentRunnerOverridesView | null
 }
 
 // ---------------------------------------------------------------------------
-// Runner 层（可插拔执行引擎）：内置循环 / Codex / Claude Code / 自定义 CLI
+// Runner 层（CLI-Only 执行引擎）：默认 Codex / Claude Code / DSH / Antigravity / 自定义 CLI
 // ---------------------------------------------------------------------------
 
-/** 已实现（可路由）的 Runner 种类 */
+/** 已实现（可路由）的 Runner 种类；`codex` 是默认引擎 */
 export type AgentRunnerKindView =
-  | 'builtin'
   | 'codex'
   | 'claude_code'
-  | 'deepseek_harness'
+  | 'dsh'
   | 'antigravity'
   | 'custom_cli'
 export type AgentRunnerExecutionTargetView = 'host_workspace' | 'in_container'
@@ -1251,8 +1250,6 @@ export interface AgentRunnerConfigResponse extends AgentRunnerConfigStateView {
   planned_kinds: string[]
   /** `PAPER_FACTORY_DEFAULT_RUNNER` 的生效值（null = 未设置） */
   env_default: string | null
-  /** `PAPER_FACTORY_AGENT_RUNNERS=0` → 整层关闭 */
-  runners_disabled: boolean
 }
 
 export interface AgentRunnerConfigUpdate {
@@ -1425,7 +1422,7 @@ export interface AgentSessionView {
   runtime_profile: string | null
   workspace_path: string | null
   container_id: string | null
-  /** Runner 层：本会话生效的执行引擎（`builtin` = 内置循环） */
+  /** Runner 层：本会话生效的执行引擎（CLI-Only，缺省 `codex`） */
   runner_kind?: string | null
   /** Runner 层：执行位置（`host_workspace` / `in_container`） */
   execution_target?: string | null
@@ -1487,7 +1484,7 @@ export interface AgentSessionCreatePayload {
   container_id?: string | null
   execution_mode?: string | null
   runtime_profile?: string | null
-  /** Runner 层：本会话显式绑定的执行引擎（缺省 = 按全局 Runner 路由解析，默认 builtin） */
+  /** Runner 层：本会话显式绑定的执行引擎（缺省 = 按全局 Runner 路由解析，默认 codex） */
   runner?: AgentRunnerConfigView | null
 }
 

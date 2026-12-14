@@ -216,29 +216,14 @@ export function buildVendorLocalModelEnv(
 
 /**
  * 统一入口：按 Runner 种类生成隔离环境 + 清理句柄。
- * `builtin` 不需要任何注入（直接返回空环境与空 cleanup）。
+ * 所有 Runner 都是外部 CLI（CLI-Only），因此每种 kind 都会注入环境；
+ * `dsh` / `antigravity` 走厂商前缀（`DEEPSEEK_*` / `ANTIGRAVITY_*`）+ `OPENAI_*` + `PF_LLM_*`。
  */
 export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Promise<LocalModelEnvResult> {
   const kind = args.kind
   const effectiveBaseUrl = String(args.baseUrlOverride ?? args.cfg.base_url ?? '')
   const effectiveCfg = { ...args.cfg, base_url: effectiveBaseUrl }
   const localEndpoint = isLocalEndpoint(effectiveBaseUrl)
-
-  if (kind === 'builtin') {
-    return {
-      env: {},
-      cleanup: async () => undefined,
-      tempDir: null,
-      summary: {
-        kind,
-        injected: [],
-        temp_dir: null,
-        files: [],
-        local_endpoint: localEndpoint,
-        key_source: 'none',
-      },
-    }
-  }
 
   if (kind === 'codex') {
     const built = buildCodexLocalModelEnv({
@@ -272,7 +257,7 @@ export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Prom
   const built =
     kind === 'claude_code'
       ? buildClaudeLocalModelEnv(effectiveCfg)
-      : kind === 'deepseek_harness'
+      : kind === 'dsh'
         ? buildVendorLocalModelEnv('deepseek', effectiveCfg)
         : kind === 'antigravity'
           ? buildVendorLocalModelEnv('antigravity', effectiveCfg)

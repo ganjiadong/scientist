@@ -15,6 +15,7 @@ import {
   type ScriptedTurn,
   type TempWorkspace,
 } from '../../agent/__tests__/helpers'
+import { runAgentStep } from '../../agent/agentLoop'
 import { PipelineEngine, type PipelineEngineHooks, type PipelineRecord } from '../../pipelineEngine'
 import { ROLE_MAP } from '../../roles'
 
@@ -125,6 +126,12 @@ export function makeHarness(options: HarnessOptions): Harness {
       savedSteps.push(step)
     },
     agentLlmCall: llm.call,
+    /**
+     * **CLI-Only**：生产路径上这一步是 `runStepWithRunner`（真子进程跑 codex / claude / dsh）。
+     * 这些接线用例只验证编排 / 闸门 / 台账逻辑，所以用 `runAgentStep` + 假 LLM 代替外部 CLI
+     * （不需要装任何 CLI，也不依赖网络）；CLI 本身的行为由 `server/agent/runners/**` 单独覆盖。
+     */
+    runStepWithRunner: (input) => runAgentStep(input),
   }
   const engine = new PipelineEngine(hooks)
   const run = engine.create({

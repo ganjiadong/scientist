@@ -17,6 +17,12 @@ import path from 'node:path'
 import { runChildProcess, type ChildRunResult } from './childProcess'
 import { toContainerPath, CONTAINER_WORKSPACE_ROOT } from './promptContract'
 import type { AgentRunnerExecutionTarget, RunnerContainerRef } from './types'
+import {
+  CONTAINER_TOOLING_BIN,
+  CONTAINER_TOOLING_NODE_BIN,
+  CONTAINER_TOOLING_PATH_APPEND,
+  SETUP_TOOLING_COMMAND,
+} from './tooling'
 
 /** 容器内工作区挂载点（= `dockerRuntime` 的 `WORKSPACE_MOUNT`） */
 export const CONTAINER_WORKSPACE = CONTAINER_WORKSPACE_ROOT
@@ -65,16 +71,52 @@ export interface DockerExecArgsInput {
   env?: Record<string, string>
   /** 容器内命令（argv） */
   argv: string[]
+  /**
+   * 是否把宿主机工具链目录追加到容器 PATH（默认 `true`）。
+   * 完整测试断言可以用 `false` 关掉包装，直接看裸 argv。
+   */
+  tooling_path?: boolean
 }
 
-/** 拼 `docker exec -i -w <cwd> [-e K=V ...] <ref> <argv...>`（导出供测试断言） */
+/** 容器内「把工具链追加到 PATH 末尾并 exec 原命令」的 shell 前缀（**追加**，不覆盖镜像 PATH） */
+export const CONTAINER_TOOLING_EXEC_WRAPPER = `export PATH="$PATH:${CONTAINER_TOOLING_PATH_APPEND}"; exec "$0" "$@"`
+
+/** shell 脚本前缀（`custom_cli` / 探测脚本用 `sh -lc` 时把工具链拼进同一行） */
+export function withContainerToolingPathExport(script: string): string {
+  return `export PATH="$PATH:${CONTAINER_TOOLING_PATH_APPEND}"; ${script}`
+}
+
+/**
+ * 把「容器内工具链目录」安全拼进 argv：
+ * - 普通 argv（`codex exec ...`）→ 包一层 `sh -c 'export PATH="$PATH:<tooling>"; exec "$0" "$@"'`；
+ * - 已经是 `sh -c/-lc '<script>'` → 直接把 `export` 前置进同一个脚本（不再套第二层 shell，
+ *   避免登录 shell 重读 profile 把 PATH 又盖回去）。
+ *
+ * 关键：工具链**追加在末尾**，镜像自带的 conda / venv / CUDA PATH 优先级保持不变。
+ */
+export function withContainerToolingPath(argv: string[]): string[] {
+  if (argv.length === 0) return argv
+  const [head, ...rest] = argv
+  if (head === 'sh' && (rest[0] === '-lc' || rest[0] === '-c') && rest.length >= 2) {
+    const script = String(rest[1] ?? '')
+    return [head, rest[0]!, withContainerToolingPathExport(script), ...rest.slice(2)]
+  }
+  return ['sh', '-c', CONTAINER_TOOLING_EXEC_WRAPPER, ...argv]
+}
+
+/**
+ * 拼 `docker exec -i -w <cwd> [-e K=V ...] <ref> <argv...>`（导出供测试断言）。
+ * 默认会把 `/opt/pf-tools/bin` / `/opt/pf-tools/node/bin` 追加到容器 PATH
+ * （宿主机 `.tooling` 只读挂载；镜像无需预装 Node/npm）。
+ */
 export function buildDockerExecArgs(input: DockerExecArgsInput): string[] {
   const args = ['exec', '-i', '-w', input.cwd || CONTAINER_WORKSPACE]
   for (const [key, value] of Object.entries(input.env ?? {})) {
     if (!key) continue
     args.push('-e', `${key}=${value}`)
   }
-  args.push(input.ref, ...input.argv)
+  const argv = input.tooling_path === false ? input.argv : withContainerToolingPath(input.argv)
+  args.push(input.ref, ...argv)
   return args
 }
 
@@ -286,6 +328,8 @@ export interface ContainerBinaryProbe {
   path: string | null
   /** `--version` 的首行输出 */
   version: string | null
+  /** `/opt/pf-tools` 是否已挂载进容器（拿不到探测输出时为 `null`） */
+  tooling_mounted: boolean | null
   /** 面向用户的一行诊断（绝不含密钥） */
   message: string
 }
@@ -294,6 +338,13 @@ export interface ContainerBinaryProbe {
 function shellSingleQuote(value: string): string {
   return `'${String(value).replace(/'/g, `'\\''`)}'`
 }
+
+/**
+ * 「二进制存在但跑不起来」的输出特征：musl/Alpine、glibc 过旧、动态库缺失、架构不匹配。
+ * 命中即判定为**不可用**，并在 message 里给出换镜像 / 切 `host_workspace` 的指引。
+ */
+export const CONTAINER_EXEC_FAILURE_PATTERN =
+  /(GLIBC_|glibc|not found|No such file or directory|Exec format error|libstdc\+\+|musl|error while loading shared libraries|cannot execute|Permission denied)/i
 
 /**
  * 在项目容器内探测某个 CLI 是否存在 / 是什么版本。
@@ -313,13 +364,21 @@ export async function probeContainerBinary(
     available: false,
     path: null,
     version: null,
+    tooling_mounted: null,
     message,
   })
   if (!target) return unavailable('没有可用的容器引用（请先启动项目容器）')
   if (!bin) return unavailable('未指定要探测的二进制名')
   const timeoutMs = options.timeoutMs ?? CONTAINER_PROBE_TIMEOUT_MS
   const quoted = shellSingleQuote(bin)
-  const command = `command -v ${quoted} && (${quoted} --version 2>&1 | head -n 1)`
+  const toolingDirQuoted = shellSingleQuote(CONTAINER_TOOLING_BIN)
+  // 一次 exec 里同时回答三个问题：/opt/pf-tools 挂没挂、命令解析到哪、能不能 --version
+  const command = [
+    `if [ -d ${toolingDirQuoted} ]; then echo "PF_TOOLING:mounted"; else echo "PF_TOOLING:missing"; fi`,
+    `pf_path=$(command -v ${quoted} 2>/dev/null || true)`,
+    'echo "PF_PATH:${pf_path}"',
+    `if [ -n "\${pf_path}" ]; then echo "PF_VERSION:$(${quoted} --version 2>&1 | head -n 1)"; fi`,
+  ].join('; ')
   let result: ChildRunResult
   try {
     result = await activeBackend.exec({
@@ -339,18 +398,63 @@ export async function probeContainerBinary(
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
-  const resolvedPath = lines[0] ?? null
-  if (!resolvedPath) {
-    return unavailable(
-      result.error ? `探测失败：${result.error}` : `容器内未找到 ${bin}（command -v 无输出）`,
-    )
+  const marker = (prefix: string): string | null => {
+    const hit = lines.find((line) => line.startsWith(prefix))
+    return hit === undefined ? null : hit.slice(prefix.length)
   }
-  const version = lines.length > 1 ? (lines[1] ?? '').slice(0, 200) : null
+  // 兼容旧输出（没有 PF_* 标记时按「首行=路径、次行=版本」解析）
+  const hasMarkers = lines.some((line) => line.startsWith('PF_'))
+  const toolingMounted = hasMarkers ? marker('PF_TOOLING:') === 'mounted' : null
+  const resolvedPath = hasMarkers ? (marker('PF_PATH:') || null) : (lines[0] ?? null)
+  const rawVersion = hasMarkers
+    ? (marker('PF_VERSION:') || null)
+    : lines.length > 1
+      ? (lines[1] ?? null)
+      : null
+  if (!resolvedPath) {
+    if (result.error) return unavailable(`探测失败：${result.error}`)
+    const hint =
+      toolingMounted === true
+        ? `：${CONTAINER_TOOLING_BIN} 已挂载但没有 ${bin} wrapper（请重新运行 ${SETUP_TOOLING_COMMAND} 补齐工具链）`
+        : `：宿主机工具链未挂载到 ${CONTAINER_TOOLING_BIN}。请先在宿主机运行 ${SETUP_TOOLING_COMMAND}，再重建/重启项目容器即可全项目共享同一份 CLI`
+    return {
+      binary: bin,
+      available: false,
+      path: null,
+      version: null,
+      tooling_mounted: toolingMounted,
+      message: `容器内未找到 ${bin}${hint}`,
+    }
+  }
+  const version = rawVersion ? rawVersion.slice(0, 200) : null
+  // 二进制存在但跑不起来（Alpine/musl、glibc 过旧、动态库缺失、架构不匹配）
+  if (version && CONTAINER_EXEC_FAILURE_PATTERN.test(version)) {
+    return {
+      binary: bin,
+      available: false,
+      path: resolvedPath,
+      version,
+      tooling_mounted: toolingMounted,
+      message:
+        `容器内 ${bin} 存在（${resolvedPath}）但无法运行：${version} ——` +
+        `镜像与工具链 ABI 不兼容（Alpine/musl 或 glibc 版本过低）。` +
+        `建议把该角色切到 host_workspace，或改用 Debian/Ubuntu 系镜像（无需在镜像里装 Node/npm）`,
+    }
+  }
+  const toolingNote =
+    resolvedPath.startsWith(CONTAINER_TOOLING_BIN) || resolvedPath.startsWith(CONTAINER_TOOLING_NODE_BIN)
+      ? '，来自宿主机工具链'
+      : toolingMounted === false
+        ? `（注意：${CONTAINER_TOOLING_BIN} 未挂载，当前用的是镜像自带版本）`
+        : ''
   return {
     binary: bin,
     available: true,
     path: resolvedPath,
     version,
-    message: version ? `容器内可用：${resolvedPath}（${version}）` : `容器内可用：${resolvedPath}`,
+    tooling_mounted: toolingMounted,
+    message: version
+      ? `容器内可用：${resolvedPath}（${version}）${toolingNote}`
+      : `容器内可用：${resolvedPath}${toolingNote}`,
   }
 }
