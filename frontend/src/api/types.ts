@@ -1186,6 +1186,18 @@ export interface AgentRunnerProbeView {
   checked_at: string
 }
 
+/** `GET /api/v1/projects/:projectId/runners/probe` —— **项目容器内**的 CLI 探测结果 */
+export interface ProjectRunnerProbeResponse {
+  container_running: boolean
+  /** 容器名（缺省为 Docker ID）；容器不存在时为 null */
+  container_ref: string | null
+  container_name: string | null
+  /** 面向用户的一行说明（未启动/未就绪的原因） */
+  detail: string
+  /** 容器未运行时为空数组 */
+  items: AgentRunnerProbeView[]
+}
+
 /** 全局 Runner 绑定状态（`default` = 默认槽位，`groups`/`roles` = 覆盖） */
 export interface AgentRunnerConfigStateView {
   default: AgentRunnerConfigView

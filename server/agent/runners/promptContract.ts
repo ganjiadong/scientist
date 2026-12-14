@@ -163,7 +163,21 @@ export interface RenderCliPromptOptions {
    * 由各 Runner 按 `resolveSandboxModeForRole()` 传入。
    */
   readOnly?: boolean
+  /**
+   * 独立调试会话（`standalone:<session_id>`）：不强制写 `result.json`、不要求 JSON Schema，
+   * 改为自由协作指引。`writeCliPrompt` 会依据 `isStandaloneRun()` 自动打开。
+   */
+  standalone?: boolean
 }
+
+/**
+ * 独立调试会话（Agent 控制台）的判定：`buildStandaloneStepInput` 用 `standalone:<session_id>`
+ * 作为 run_id，所以前缀是可靠的标识（流水线的 run_id 是 `run_...`）。
+ */
+export function isStandaloneRun(input: Pick<AgentStepInput, 'run'> | null | undefined): boolean {
+  return String(input?.run?.run_id ?? '').startsWith('standalone:')
+}
+
 
 /** 渲染面向外部 CLI 的自包含任务包 */
 export function renderCliPrompt(
@@ -172,6 +186,8 @@ export function renderCliPrompt(
   options: RenderCliPromptOptions = {},
 ): string {
   const role = input.role
+  // 独立调试会话（`standalone:<session_id>`）自动切到自由协作契约；显式 options 仍可强制
+  const standalone = options.standalone === true || isStandaloneRun(input)
   const includeSchema = options.includeSchema !== false
   const includeHistory = options.includeHistory !== false
   const lines: string[] = []
@@ -179,8 +195,11 @@ export function renderCliPrompt(
   lines.push('# Paper Factory · 外部 Agent 任务包')
   lines.push('')
   lines.push(
-    `你正在以 **${role.display_name ?? role.role_id}**（role_id=${role.role_id} · group=${role.group}）的身份` +
-      `完成科研流水线的一个节点。跑批由宿主编排，你只需要完成本次任务并交付结构化结果。`,
+    standalone
+      ? `你正在以 **${role.display_name ?? role.role_id}**（role_id=${role.role_id} · group=${role.group}）的身份` +
+          `参与一次**交互式调试会话**：用户在控制台直接提需求，你直接动手完成并用清晰文本汇报。`
+      : `你正在以 **${role.display_name ?? role.role_id}**（role_id=${role.role_id} · group=${role.group}）的身份` +
+          `完成科研流水线的一个节点。跑批由宿主编排，你只需要完成本次任务并交付结构化结果。`,
   )
   if (options.cwd) {
     lines.push('')
@@ -218,6 +237,30 @@ export function renderCliPrompt(
       lines.push(history)
       lines.push('')
     }
+  }
+
+  if (standalone) {
+    // 独立调试会话：用户要的是"办事 + 汇报"，不是流水线 JSON 交付物。
+    // 这里提前收口，**不**输出 result.json 强制要求，也不贴 JSON Schema。
+    lines.push('## 调试会话契约（自由协作）')
+    lines.push('')
+    lines.push(
+      '1. 这是一次**交互式调试会话**（不属于科研流水线节点）：直接完成用户指令即可 —— ' +
+        '**不需要**写结果文件、**不需要**遵守任何 JSON Schema、也不要求输出 JSON。',
+    )
+    lines.push(
+      '2. 该动手就动手：读文件、跑命令、改代码都在当前工作区内进行（任务明确要求只读时只读）。',
+    )
+    lines.push(
+      '3. 结束时用清晰的中文文本汇报：做了什么 · 改了哪些文件（相对路径）· 验证方式与结论' +
+        '（命令 + 关键输出）· 遗留风险或下一步建议。',
+    )
+    lines.push('4. 无法完成时：说明卡点、已尝试的方案、需要用户补充的信息（不要编造结果）。')
+    lines.push('')
+    lines.push('---')
+    lines.push(`任务包文件：\`${paths.relativePromptPath}\``)
+    lines.push('')
+    return lines.join('\n')
   }
 
   const readOnly = options.readOnly === true
@@ -336,6 +379,7 @@ export function writeCliPrompt(input: AgentStepInput, args: WriteCliPromptArgs):
     args.view === 'container' ? containerViewOf(paths, args.workspaceRoot) : paths
   const prompt = renderCliPrompt(input, viewPaths, {
     cwd: args.view === 'container' ? CONTAINER_WORKSPACE_ROOT : args.workspaceRoot,
+    // `standalone` 由 `renderCliPrompt` 按 run_id 前缀自动判定（调试会话不强制 JSON 交付）
     ...args.options,
   })
   fs.mkdirSync(paths.dir, { recursive: true })

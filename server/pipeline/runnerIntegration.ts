@@ -120,6 +120,36 @@ export function containerRefFromSessionDetail(
   }
 }
 
+/** Paper Factory 挂载会话（`sess_...`）的最小形状：`agent_sessions.container_id` 存的是它的 id */
+export interface MountSessionLike {
+  id?: string | null
+  status?: string | null
+  /** **Docker** 容器 id（不是 `sess_...`） */
+  container_id?: string | null
+  effective_config?: { container_name?: string | null } | null
+}
+
+/**
+ * 挂载会话（`sess_...`）→ **真实**容器引用。
+ *
+ * 关键坑：`agent_sessions.container_id` / `project.container_session_id` 里存的是 Paper Factory
+ * 的 `sess_...`，直接当 `container_ref` 会让 `docker exec` 找不到容器。这里解析出真实容器名
+ * （`effective_config.container_name`）与 Docker ID；容器既没在运行、也没有 Docker 引用时返回
+ * `null` —— 由 Runner 显式报错，绝不静默降级到宿主机执行。
+ */
+export function containerRefFromMountSession(
+  mount: MountSessionLike | null | undefined,
+): RunnerContainerRef | null {
+  if (!mount) return null
+  const running = String(mount.status ?? '').trim() === 'running'
+  const containerId = String(mount.container_id ?? '').trim()
+  if (!running && !containerId) return null
+  return containerRefFromSessionDetail({
+    container_id: containerId || null,
+    effective_config: { container_name: String(mount.effective_config?.container_name ?? '').trim() },
+  } as unknown as SessionDetailResponse)
+}
+
 export interface RunnerSelectedEventArgs {
   stage: number
   roleId: string

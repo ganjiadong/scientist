@@ -5,11 +5,17 @@
  * 当有角色配置为 `in_container` 执行、但容器未运行时给出高亮警告（严格失败语义的前置提醒）。
  */
 import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, Box, Loader2, Play, RotateCcw, Square, ArrowUpRight } from 'lucide-react'
+import { AlertTriangle, Box, Loader2, Play, RotateCcw, ScanSearch, Square, ArrowUpRight } from 'lucide-react'
 
-import { getProject, rebuildProjectContainer, startProjectContainer, stopProjectContainer } from '../../api'
+import {
+  getProject,
+  probeProjectContainerRunners,
+  rebuildProjectContainer,
+  startProjectContainer,
+  stopProjectContainer,
+} from '../../api'
 import { errorText } from '../../api/client'
-import type { ProjectDetailResponse } from '../../api/types'
+import type { ProjectDetailResponse, ProjectRunnerProbeResponse } from '../../api/types'
 import type { ToastApi } from '../../components/Toast'
 import { cx } from '../../lib/format'
 
@@ -58,6 +64,9 @@ export default function ContainerStatusBar({
   const [project, setProject] = useState<ProjectDetailResponse | null>(null)
   const [busy, setBusy] = useState<'start' | 'stop' | 'rebuild' | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
+  /** 容器内 CLI 探测结果（用户点「探测容器 CLI」才有；切换项目/重启容器时清空） */
+  const [cliProbe, setCliProbe] = useState<ProjectRunnerProbeResponse | null>(null)
+  const [probing, setProbing] = useState(false)
 
   const load = useCallback(async () => {
     if (!projectId) {
@@ -94,8 +103,39 @@ export default function ContainerStatusBar({
       toast.push(errorText(error), 'error')
     } finally {
       setBusy(null)
+      // 容器启停/重建后旧的探测结果不再代表现状
+      setCliProbe(null)
     }
   }
+
+  const runCliProbe = async () => {
+    if (!projectId) return
+    setProbing(true)
+    try {
+      const result = await probeProjectContainerRunners(projectId)
+      setCliProbe(result)
+      if (!result.container_running) {
+        toast.push(result.detail || '容器未运行，无法探测容器内 CLI', 'info')
+        return
+      }
+      const ready = result.items.filter((item) => item.available).map((item) => item.kind)
+      toast.push(
+        ready.length > 0
+          ? `容器内已就绪 ${ready.length} 个 CLI：${ready.join(' · ')}`
+          : '容器内没有发现可用的外部 CLI（可在容器镜像里安装，或改用宿主工作区执行）',
+        ready.length > 0 ? 'success' : 'info',
+      )
+    } catch (error) {
+      toast.push(errorText(error), 'error')
+    } finally {
+      setProbing(false)
+    }
+  }
+
+  // 切换项目时丢弃上一个项目的探测结果（避免显示别人的 CLI 清单）
+  useEffect(() => {
+    setCliProbe(null)
+  }, [projectId])
 
   if (!projectId) return null
 
@@ -129,6 +169,26 @@ export default function ContainerStatusBar({
       >
         {gpuIds.length > 0 ? `GPU ${gpuIds.join(',')}` : 'CPU'}
       </span>
+      {cliProbe && cliProbe.container_running && (
+        <span className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-ink-500">
+          <span className="text-ink-700">容器内 CLI:</span>
+          {cliProbe.items.map((item) => (
+            <span
+              key={item.kind}
+              className={cx(
+                'chip !py-0 text-[10px]',
+                item.available
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-line bg-surface text-ink-500',
+              )}
+              title={item.message ?? `${item.kind}`}
+            >
+              {item.kind} {item.available ? '✓' : '✗'}
+              {item.available && item.version ? ` ${item.version.slice(0, 24)}` : ''}
+            </span>
+          ))}
+        </span>
+      )}
       {workspacePath && (
         <span
           className="hidden max-w-[22rem] truncate font-mono text-[10px] text-ink-500 lg:inline"
@@ -150,6 +210,20 @@ export default function ContainerStatusBar({
       )}
 
       <div className="ml-auto flex items-center gap-1.5">
+        <button
+          type="button"
+          className="btn btn-ghost !py-0.5 text-[10px]"
+          disabled={probing || tone !== 'running'}
+          onClick={() => void runCliProbe()}
+          title="探测容器内已安装的 CLI（codex / claude / deepseek / antigravity / 自定义），切换 in_container 前先确认环境"
+        >
+          {probing ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <ScanSearch className="h-3 w-3" />
+          )}
+          探测容器 CLI
+        </button>
         <button
           type="button"
           className="btn !py-0.5 text-[10px]"

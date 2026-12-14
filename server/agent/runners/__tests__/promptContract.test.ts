@@ -17,6 +17,7 @@ import { allowAllPolicy } from '../../policy'
 import {
   extractAndValidateCliResult,
   extractLastJsonObject,
+  isStandaloneRun,
   neutralizeBuiltinToolMentions,
   renderCliPrompt,
   stepArtifactPaths,
@@ -235,4 +236,46 @@ test('promptContract: 裸 JSON 提取取最后一个配平对象（字符串里�
   const parsed = extractLastJsonObject(raw)
   assert.deepEqual(parsed, { note: '含 } 花括号', y: { z: 2 } })
   assert.equal(extractLastJsonObject('没有 JSON'), null)
+})
+
+test('promptContract: standalone 会话渲染自由协作契约（不要求 result.json / 不贴 schema）', () => {
+  const tmp = tmpDir()
+  try {
+    const standaloneInput = {
+      ...makeInput(tmp.dir),
+      run: { run_id: 'standalone:ags_1', project_id: 'proj_1', session_id: 'sess_1', stage: 2 },
+    } satisfies AgentStepInput
+    assert.equal(isStandaloneRun(standaloneInput), true)
+    assert.equal(isStandaloneRun(makeInput(tmp.dir)), false)
+
+    const paths = stepArtifactPaths(tmp.dir, 'standalone:ags_1', 'subset_coder_s2')
+    const prompt = renderCliPrompt(standaloneInput, paths, { runnerKind: 'codex' })
+
+    // 自由协作契约：不再要求写 result.json，也不贴流水线 JSON Schema
+    assert.match(prompt, /交互式调试会话/)
+    assert.match(prompt, /调试会话契约（自由协作）/)
+    assert.doesNotMatch(prompt, /必须写入文件/)
+    assert.doesNotMatch(prompt, /结果 JSON Schema/)
+    assert.doesNotMatch(prompt, /```json/)
+    // 但角色准则 / 任务 / 历史照旧（上下文没丢）
+    assert.match(prompt, /你是编码 Agent/)
+    assert.match(prompt, /修复 train\.py/)
+
+    // 流水线节点仍保留硬性交付契约（零破坏）
+    const pipelinePaths = stepArtifactPaths(tmp.dir, 'run_contract', 'subset_coder_s2')
+    const pipelinePrompt = renderCliPrompt(makeInput(tmp.dir), pipelinePaths, {})
+    assert.match(pipelinePrompt, /必须写入文件/)
+    assert.match(pipelinePrompt, /结果 JSON Schema/)
+
+    // writeCliPrompt 自动按 run_id 前缀切换（调用方不需要额外传参）
+    const written = writeCliPrompt(standaloneInput, {
+      workspaceRoot: tmp.dir,
+      runId: 'standalone:ags_1',
+      stepKey: 'subset_coder_s2',
+      options: { runnerKind: 'custom_cli' },
+    })
+    assert.match(written.prompt, /调试会话契约（自由协作）/)
+  } finally {
+    tmp.cleanup()
+  }
 })

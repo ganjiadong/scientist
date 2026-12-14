@@ -270,3 +270,87 @@ export function stepTempDir(workspaceRoot: string, stepKey: string, name: string
   fs.mkdirSync(hostDir, { recursive: true })
   return { hostDir, containerDir: toContainerPath(workspaceRoot, hostDir) }
 }
+
+// ---------------------------------------------------------------------------
+// 容器内 CLI 探测（`in_container` 执行前的环境确认；只读，不影响运行态）
+// ---------------------------------------------------------------------------
+
+/** 单次探测的默认超时（轻量：`command -v` + 一行 `--version`） */
+export const CONTAINER_PROBE_TIMEOUT_MS = 4000
+
+export interface ContainerBinaryProbe {
+  /** 探测的二进制名（如 `codex`） */
+  binary: string
+  available: boolean
+  /** `command -v` 解析出的容器内路径 */
+  path: string | null
+  /** `--version` 的首行输出 */
+  version: string | null
+  /** 面向用户的一行诊断（绝不含密钥） */
+  message: string
+}
+
+/** POSIX 单引号转义（二进制名可能来自配置，必须安全拼进 `sh -lc`） */
+function shellSingleQuote(value: string): string {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * 在项目容器内探测某个 CLI 是否存在 / 是什么版本。
+ *
+ * 单次轻量 exec（默认 4s 超时），**永不抛异常**：拿不到就当"不可用"，失败原因进 `message`。
+ * 复用 `activeBackend`（默认 `docker exec`；测试用 `setContainerExecBackend` 注入假后端）。
+ */
+export async function probeContainerBinary(
+  ref: string,
+  binary: string,
+  options: { timeoutMs?: number } = {},
+): Promise<ContainerBinaryProbe> {
+  const target = String(ref ?? '').trim()
+  const bin = String(binary ?? '').trim()
+  const unavailable = (message: string): ContainerBinaryProbe => ({
+    binary: bin,
+    available: false,
+    path: null,
+    version: null,
+    message,
+  })
+  if (!target) return unavailable('没有可用的容器引用（请先启动项目容器）')
+  if (!bin) return unavailable('未指定要探测的二进制名')
+  const timeoutMs = options.timeoutMs ?? CONTAINER_PROBE_TIMEOUT_MS
+  const quoted = shellSingleQuote(bin)
+  const command = `command -v ${quoted} && (${quoted} --version 2>&1 | head -n 1)`
+  let result: ChildRunResult
+  try {
+    result = await activeBackend.exec({
+      ref: target,
+      cwd: CONTAINER_WORKSPACE,
+      argv: buildContainerShellArgv(command),
+      timeoutMs,
+      maxCaptureBytes: 16 * 1024,
+    })
+  } catch (err) {
+    return unavailable(`探测失败：${(err as Error)?.message ?? String(err)}`)
+  }
+  if (result.timed_out) {
+    return unavailable(`探测超时（>${Math.round(timeoutMs / 1000)}s）`)
+  }
+  const lines = String(result.stdout ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  const resolvedPath = lines[0] ?? null
+  if (!resolvedPath) {
+    return unavailable(
+      result.error ? `探测失败：${result.error}` : `容器内未找到 ${bin}（command -v 无输出）`,
+    )
+  }
+  const version = lines.length > 1 ? (lines[1] ?? '').slice(0, 200) : null
+  return {
+    binary: bin,
+    available: true,
+    path: resolvedPath,
+    version,
+    message: version ? `容器内可用：${resolvedPath}（${version}）` : `容器内可用：${resolvedPath}`,
+  }
+}

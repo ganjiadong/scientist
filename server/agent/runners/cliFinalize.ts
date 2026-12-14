@@ -12,6 +12,7 @@ import { addUsage } from './cliOutcome'
 import type { CliResultExtraction } from './promptContract'
 import { repairCliPayload } from './payloadRepair'
 import { readOnlyViolationNote } from './workspaceAudit'
+import { isStandaloneRun } from './promptContract'
 
 export interface FinalizeCliStepArgs {
   input: AgentStepInput
@@ -47,6 +48,16 @@ export async function finalizeCliStep(args: FinalizeCliStepArgs): Promise<Finali
   const notes = [...args.notes]
   const violationNote = readOnlyViolationNote(args.violations ?? [])
   if (violationNote) notes.push(violationNote)
+
+  // 独立调试会话（Agent 控制台）：根本没有 JSON 交付契约，纠错请求纯属浪费一次模型调用
+  if (isStandaloneRun(args.input)) {
+    return {
+      extraction: args.extraction,
+      finalText: args.finalText,
+      usage: args.usage,
+      notes: [...notes, 'standalone=1(自由对话，跳过结构化纠错)'],
+    }
+  }
 
   const repair = await repairCliPayload({
     input: args.input,

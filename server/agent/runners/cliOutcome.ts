@@ -11,6 +11,7 @@ import type { LlmUsage } from '../../llm/types'
 import { resolveSandboxModeForRole, type AgentRunnerKind, type RunnerSandboxMode } from './types'
 import type { ChildRunResult } from './childProcess'
 import type { CliResultExtraction, StepArtifactPaths } from './promptContract'
+import { isStandaloneRun } from './promptContract'
 import { scrubSecrets } from './localModelEnv'
 import type { AgentStepInput, AgentStepResult, ToolCallRecord } from '../types'
 
@@ -201,6 +202,18 @@ export function buildCliStepResult(args: BuildCliStepResultArgs): AgentStepResul
       finished: true,
       finalPayload: args.extraction.payload,
       finish_reason: 'submit_result',
+      nextState: 'idle',
+    }
+  }
+
+  // 独立调试会话（Agent 控制台）：没有结构化交付物**不算失败** ——
+  // 用户要的是自由多轮对话，子进程正常退出即按 self_stop 收口（下一轮继续聊）。
+  if (isStandaloneRun(args.input) && child.ok && !child.error) {
+    return {
+      ...base,
+      finished: true,
+      finalPayload: null,
+      finish_reason: 'self_stop',
       nextState: 'idle',
     }
   }

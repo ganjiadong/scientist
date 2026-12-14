@@ -24,7 +24,7 @@ import {
   type AgentSessionSocketLike,
 } from './server/agent/session/wsEvents'
 import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
-import { probeAllRunners } from './server/agent/runners/registry'
+import { probeAllRunners, probeRunnersInContainer } from './server/agent/runners/registry'
 import type { AgentRunnerConfig, AgentRunnerKind } from './server/agent/runners/types'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
@@ -314,24 +314,35 @@ function createApiRouter(): express.Router {
     })
   })
 
+  /**
+   * 每种 Runner 取「配置里出现的第一条同名配置」作为探测参数
+   * （`binary` / `command_template` 可能是用户自定义路径，不能只用默认值）。
+   */
+  function runnerConfigCandidates(view: {
+    default: { kind: string }
+    groups: Record<string, { kind: string }>
+    roles: Record<string, { kind: string }>
+  }): Partial<Record<AgentRunnerKind, Partial<AgentRunnerConfig>>> {
+    const configs: Partial<Record<AgentRunnerKind, Partial<AgentRunnerConfig>>> = {}
+    const candidates: Array<{ kind: string; config: unknown }> = [
+      { kind: view.default.kind, config: view.default },
+      ...Object.values(view.groups).map((config) => ({ kind: config.kind, config })),
+      ...Object.values(view.roles).map((config) => ({ kind: config.kind, config })),
+    ]
+    for (const candidate of candidates) {
+      const kind = candidate.kind as AgentRunnerKind
+      if (!configs[kind]) configs[kind] = candidate.config as Partial<AgentRunnerConfig>
+    }
+    return configs
+  }
+
   // -------------------------------------------------------------------------
   // Runner 层（可插拔执行引擎）：能力探测 + 配置中心
   // -------------------------------------------------------------------------
   router.get('/runners', async (_req, res, next) => {
     try {
       const view = store.getRunnerConfigView()
-      // 每种 Runner 用「配置里出现的第一条同名配置」探测（binary / command_template 可能是自定义路径）
-      const configs: Partial<Record<AgentRunnerKind, Partial<AgentRunnerConfig>>> = {}
-      const candidates: Array<{ kind: string; config: unknown }> = [
-        { kind: view.default.kind, config: view.default },
-        ...Object.values(view.groups).map((config) => ({ kind: config.kind, config })),
-        ...Object.values(view.roles).map((config) => ({ kind: config.kind, config })),
-      ]
-      for (const candidate of candidates) {
-        if (!configs[candidate.kind as AgentRunnerKind]) {
-          configs[candidate.kind as AgentRunnerKind] = candidate.config as Partial<AgentRunnerConfig>
-        }
-      }
+      const configs = runnerConfigCandidates(view)
       const items = await probeAllRunners(configs)
       res.json({
         items,
@@ -339,6 +350,37 @@ function createApiRouter(): express.Router {
         planned_kinds: view.planned_kinds,
         bindings: { default: view.default, groups: view.groups, roles: view.roles },
         env_default: view.env_default,
+      })
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  // Runner 层：**项目容器内**的 CLI 探测（选 `in_container` 前的一次环境确认）。
+  // 与 `/runners` 的区别：那个探宿主 PATH，这个探项目 1:1 容器里真正装了什么。
+  router.get('/projects/:projectId/runners/probe', async (req, res, next) => {
+    try {
+      const target = await store.projectContainerProbeTarget(req.params.projectId)
+      if (!target.container_ref || !target.container_running) {
+        res.json({
+          container_running: false,
+          container_ref: target.container_ref,
+          container_name: target.container_name,
+          detail: target.detail,
+          items: [],
+        })
+        return
+      }
+      const items = await probeRunnersInContainer(
+        target.container_ref,
+        runnerConfigCandidates(store.getRunnerConfigView()),
+      )
+      res.json({
+        container_running: true,
+        container_ref: target.container_ref,
+        container_name: target.container_name,
+        detail: target.detail,
+        items,
       })
     } catch (err) {
       next(err)

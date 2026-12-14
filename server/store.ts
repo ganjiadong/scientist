@@ -60,6 +60,10 @@ import type {
 } from './agent/types'
 // Runner 层（可插拔执行引擎）：路由解析（配置中心读写见 stores/runnerConfigStore）
 import { resolveRunnerRoute, type RunnerRoute, type RunnerScopeConfig } from './agent/runners/routing'
+import {
+  containerRefFromMountSession,
+  type RunnerContainerRef,
+} from './pipeline/runnerIntegration'
 import type { AgentRunnerConfig } from './agent/runners/types'
 import {
   PipelineEventStore,
@@ -2646,6 +2650,11 @@ export class ScientistStore {
       project?.task_dir_path ??
       this.resolveProjectTaskDir(session.project_id, session.pipeline_id ?? undefined)
     const workspace = new DiskFileWorkspace(wsPath, {})
+    // Runner 层（`in_container`）：`agent_sessions.container_id` 存的是 Paper Factory 的挂载
+    // 会话 id（`sess_...`），**不是** Docker 容器名/ID。必须先解析成真实容器引用，
+    // 否则 `docker exec` 会拿 `sess_...` 去找容器而必然失败。
+    const containerSession = session.container_id ? this.sessions.get(session.container_id) : undefined
+    const containerRef = this.runnerContainerRefOfMount(containerSession)
     const exec = session.container_id ? this.buildAgentExecCapability(session.container_id) : undefined
     const instruction =
       ctx.pendingInput
@@ -2659,10 +2668,14 @@ export class ScientistStore {
         project_id: session.project_id,
         session_id: session.container_id ?? '',
         stage: session.stage,
-        // Runner 层（`in_container`）：把会话绑定的容器透传进执行上下文；
-        // 拿不到就留空 —— 由 Runner 显式报错，绝不静默降级到宿主机执行。
-        ...(session.container_id
-          ? { container_ref: session.container_id, container_id: session.container_id }
+        // 真实容器引用（名字优先，其次 Docker ID）；拿不到就留空 —— 由 Runner 显式报错，
+        // 绝不静默降级到宿主机执行。
+        ...(containerRef
+          ? {
+              container_ref: containerRef.ref,
+              container_name: containerRef.container_name,
+              container_id: containerRef.container_id,
+            }
           : {}),
       },
       role,
@@ -2699,6 +2712,64 @@ export class ScientistStore {
     } catch (err) {
       console.warn('[Paper Factory] standalone Runner 路由解析失败（回落 builtin）:', err)
       return null
+    }
+  }
+
+  /**
+   * Runner 层：Paper Factory 挂载会话（`sess_...`）→ **真实 Docker 容器引用**。
+   *
+   * `agent_sessions.container_id` / `project.container_session_id` 存的都是 store 的挂载会话 id，
+   * 真实的容器名在 `effective_config.container_name`、Docker ID 在 `session.container_id`。
+   * 只有容器仍在运行、或至少持有有效 Docker 引用时才返回；否则 `null`
+   * （由 Runner 显式报错，绝不静默降级到宿主机执行）。
+   */
+  private runnerContainerRefOfMount(
+    mount: StoredSession | undefined | null,
+  ): RunnerContainerRef | null {
+    try {
+      // 真实解析逻辑在 `pipeline/runnerIntegration`（纯函数，可离线单测）
+      return containerRefFromMountSession(mount)
+    } catch (err) {
+      console.warn('[Paper Factory] 解析项目容器引用失败（in_container 将显式失败）:', err)
+      return null
+    }
+  }
+
+  /**
+   * Runner 层：某项目 1:1 容器引用的**真实运行态**（容器内 CLI 探测 / `in_container` 前置检查）。
+   * 没有关联容器 → `container_ref: null` + 可读 `detail`（不报错，前端据此显示"未启动"）。
+   */
+  async projectContainerProbeTarget(projectId: string): Promise<{
+    container_ref: string | null
+    container_running: boolean
+    container_name: string | null
+    detail: string
+  }> {
+    const project = this.projects.get(projectId)
+    if (!project) {
+      throw new HttpError(404, `项目不存在: ${projectId}`)
+    }
+    const mountSessionId = project.container_session_id ?? null
+    const mount = mountSessionId ? this.sessions.get(mountSessionId) : undefined
+    const ref = this.runnerContainerRefOfMount(mount)
+    if (!mount || !ref) {
+      return {
+        container_ref: null,
+        container_running: false,
+        container_name: null,
+        detail: project.container_status === 'running'
+          ? '项目容器状态标记为 running，但缺少可用的 Docker 引用（请重建容器）'
+          : '项目容器未启动：请先在项目页启动 1:1 容器，再探测容器内 CLI',
+      }
+    }
+    const running = await this.isSessionContainerRunning(mount.id)
+    return {
+      container_ref: ref.ref,
+      container_running: running,
+      container_name: ref.container_name,
+      detail: running
+        ? `容器 ${ref.ref} 运行中`
+        : `容器 ${ref.ref} 未在运行（请启动项目容器后重试）`,
     }
   }
 

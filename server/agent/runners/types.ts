@@ -95,6 +95,29 @@ export interface RunnerProbeResult {
   checked_at: string
 }
 
+/** 能力矩阵里的「全支持」档位（除 `custom_cli` 无沙箱控制外，其余一致） */
+const FULL_FEATURES: RunnerProbeFeatures = {
+  host_workspace: true,
+  in_container: true,
+  structured_output: true,
+  streaming_events: true,
+  local_model_env: true,
+  sandbox_control: true,
+}
+
+/**
+ * 各 Runner 的**静态能力矩阵**（单一真相，供 `GET /api/v1/projects/:id/runners/probe`
+ * 的容器内探测复用）。取值必须与各 Runner `probe()` 里声明的 `features` 一致。
+ */
+export const RUNNER_FEATURE_MATRIX: Record<AgentRunnerKind, RunnerProbeFeatures> = {
+  builtin: { ...FULL_FEATURES },
+  codex: { ...FULL_FEATURES },
+  claude_code: { ...FULL_FEATURES },
+  deepseek_harness: { ...FULL_FEATURES },
+  antigravity: { ...FULL_FEATURES },
+  custom_cli: { ...FULL_FEATURES, sandbox_control: false },
+}
+
 /** 统一 Runner 接口 */
 export interface AgentRunner {
   readonly kind: AgentRunnerKind

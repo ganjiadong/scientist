@@ -41,6 +41,7 @@ import type {
   PipelineView,
   ProjectCreatePayload,
   ProjectDetailResponse,
+  ProjectRunnerProbeResponse,
   ProjectUpdatePayload,
   ProjectView,
   ProposalView,
@@ -133,6 +134,10 @@ export const rebuildProjectContainer = (projectId: string) =>
   request<ContainerActionResponse>(`/api/v1/projects/${projectId}/container/rebuild`, {
     method: 'POST',
   })
+
+/** `GET /api/v1/projects/:projectId/runners/probe`（容器内 CLI 探测；容器未运行返回 items: []） */
+export const probeProjectContainerRunners = (projectId: string) =>
+  request<ProjectRunnerProbeResponse>(`/api/v1/projects/${projectId}/runners/probe`)
 
 export const deleteProject = (projectId: string) =>
   request<{ detail: string; deleted_project_id: string }>(`/api/v1/projects/${projectId}`, {
