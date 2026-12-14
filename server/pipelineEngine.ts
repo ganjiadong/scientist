@@ -36,7 +36,7 @@ import { runStepWithRunner } from './agent/runners/registry'
 import type { RunnerRoute, RunnerScopeConfig } from './agent/runners/routing'
 import { resolveExecTarget } from './agent/runners/containerExec'
 import { buildRunnerStepMeta } from './pipeline/cliArtifacts'
-import type { AgentRunnerConfig } from './agent/runners/types'
+import { resolveSandboxModeForRole, type AgentRunnerConfig } from './agent/runners/types'
 // Runner 层集成（视图脱敏 / 路由解析 / 容器引用 / runner_selected 负载）已抽到 pipeline/：
 // 本文件只保留「取 hooks → 调这里 → 写日志与事件」的胶水。
 import {
@@ -797,6 +797,8 @@ export class PipelineEngine {
         warning: route.warning ?? null,
         model: args.model ?? null,
         containerRef: containerRef?.ref ?? null,
+        // 用**真实**沙箱档位（只读角色 → read_only），保证复现命令与实际执行一致
+        sandbox: resolveSandboxModeForRole(args.roleId, route.config),
         artifacts: args.artifacts,
         apiKey: args.apiKey ?? null,
         roleId: args.roleId,

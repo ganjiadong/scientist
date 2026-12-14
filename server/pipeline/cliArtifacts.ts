@@ -52,9 +52,11 @@ export function readCliArtifactFile(
   try {
     const stat = fs.statSync(abs)
     if (!stat.isFile()) return null
-    // 符号链接逃逸防护：真实路径也必须落在工作区内
+    // 符号链接逃逸防护：用**真实**根目录比较（工作区本身可能通过 symlink 访问，
+    // 直接用词法 root 比较会把合法文件误判为越界）
+    const realRoot = fs.realpathSync(rootAbs)
     const real = fs.realpathSync(abs)
-    const relReal = path.relative(rootAbs, real)
+    const relReal = path.relative(realRoot, real)
     if (!relReal || relReal.startsWith('..') || path.isAbsolute(relReal)) return null
     const size = stat.size
     const length = Math.min(size, Math.max(1, maxBytes))

@@ -73,6 +73,46 @@ test('readCliArtifactFile：超过 200KB 截断并标记 truncated', () => {
   }
 })
 
+test('readCliArtifactFile：工作区根目录通过 symlink 访问时可读；指向工作区外的 symlink 仍返回 null', () => {
+  const real = tmpWorkspace()
+  const linkParent = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-cli-artifacts-link-'))
+  try {
+    const rel = '.pf/runs/run_1/steps/step_a/prompt.md'
+    fs.mkdirSync(path.dirname(path.join(real.root, rel)), { recursive: true })
+    fs.writeFileSync(path.join(real.root, rel), 'VIA SYMLINK ROOT', 'utf8')
+
+    // 工作区根本身是个符号链接（Windows 用 junction，无需管理员权限）
+    const linkRoot = path.join(linkParent, 'workspace-link')
+    fs.symlinkSync(real.root, linkRoot, process.platform === 'win32' ? 'junction' : 'dir')
+
+    // 修复前：realpath(file) 落在真实根下、词法 root 是 link 路径 → 被误判为越界
+    const viaLink = readCliArtifactFile(linkRoot, rel)
+    assert.ok(viaLink, '符号链接工作区下的合法文件应能正常读取')
+    assert.equal(viaLink?.content, 'VIA SYMLINK ROOT')
+
+    // 工作区**内部**的 symlink 指向工作区外的文件 → 必须拒绝
+    const outside = path.join(linkParent, 'outside-secret.txt')
+    fs.writeFileSync(outside, 'TOP SECRET', 'utf8')
+    let canSymlinkFile = true
+    try {
+      fs.symlinkSync(outside, path.join(real.root, 'evil.md'), 'file')
+    } catch {
+      // Windows 无 Developer Mode 时普通文件 symlink 可能 EPERM：跳过该子断言
+      canSymlinkFile = false
+    }
+    if (canSymlinkFile) {
+      assert.equal(
+        readCliArtifactFile(linkRoot, 'evil.md'),
+        null,
+        '指向工作区外的 symlink 必须拒绝',
+      )
+    }
+  } finally {
+    fs.rmSync(linkParent, { recursive: true, force: true })
+    real.cleanup()
+  }
+})
+
 test('buildRunnerStepMeta：记录任务包路径 + 脱敏复现命令（不含 api_key）', () => {
   const artifacts = {
     step_key: 'subset_coder__s2__a1__run',

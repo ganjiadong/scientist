@@ -78,7 +78,7 @@ if [[ -n "${NPM_REGISTRY:-}" ]]; then
 fi
 
 echo "==> 检查容器 $CONTAINER 内的 node / npm"
-if ! "$DOCKER_BIN" exec "${ENV_ARGS[@]}" "$CONTAINER" sh -lc 'command -v node && command -v npm'; then
+if ! "$DOCKER_BIN" exec ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} "$CONTAINER" sh -lc 'command -v node && command -v npm'; then
   cat >&2 <<'EOF'
 容器内没有 node / npm：外部 CLI 用 npm 分发，必须先装 Node。
 任选其一：
@@ -95,12 +95,12 @@ install_one() {
   local pkg="$2"
   local bin="$3"
   echo "==> 安装 $label（$pkg）"
-  if ! "$DOCKER_BIN" exec -i "${ENV_ARGS[@]}" "$CONTAINER" sh -lc "npm install -g $pkg"; then
+  if ! "$DOCKER_BIN" exec -i ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} "$CONTAINER" sh -lc "npm install -g $pkg"; then
     echo "安装 $label 失败：请检查容器内网络 / 代理 / registry" >&2
     return 1
   fi
   echo "==> 验证 $bin --version"
-  if "$DOCKER_BIN" exec -i "${ENV_ARGS[@]}" "$CONTAINER" sh -lc "command -v $bin && ($bin --version 2>&1 | head -n 1)"; then
+  if "$DOCKER_BIN" exec -i ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} "$CONTAINER" sh -lc "command -v $bin && ($bin --version 2>&1 | head -n 1)"; then
     echo "✅ $label 已就绪"
   else
     echo "⚠️  $pkg 安装成功但 $bin 不在 PATH：检查 npm 全局 bin 目录（npm prefix -g）" >&2

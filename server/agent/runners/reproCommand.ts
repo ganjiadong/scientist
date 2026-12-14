@@ -173,7 +173,9 @@ export function buildCliReproCommand(args: CliReproCommandArgs): string {
     const argv = buildReproArgv(args, { promptViewPath, resultViewPath, model, extraArgs, inContainer })
     const [base, ...rest] = splitBinaryArgs(args.binary ?? '', fallbackBinary)
     const tokens = [shellQuote(base), ...rest.map(shellQuote), ...argv.map(shellQuote)]
-    const stdinRedirect = needsStdinRedirect(args.kind) ? ` < ${shellQuote(promptViewPath)}` : ''
+    // `< ...` 由**宿主机** shell 解析（docker exec 只是把宿主机 stdin 透传进容器），
+    // 所以重定向必须用宿主工作区相对路径，而不是容器内的 `/workspace/...`。
+    const stdinRedirect = needsStdinRedirect(args.kind) ? ` < ${shellQuote(promptHostPath)}` : ''
     rendered = inContainer
       ? `docker exec -i -w ${REPRO_CONTAINER_WORKSPACE} ${containerToken} ${tokens.join(' ')}${stdinRedirect}`
       : `${tokens.join(' ')}${stdinRedirect}`

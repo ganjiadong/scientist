@@ -41,9 +41,14 @@ test('in_container · codex：包一层 docker exec，Prompt 用 /workspace 视�
     sandbox: 'workspace_write',
   })
   assert.match(command, /^docker exec -i -w \/workspace pf_proj_1 codex exec --json /)
-  assert.ok(command.includes(`/workspace/${PROMPT}`), `容器内路径应为 /workspace/...：${command}`)
-  assert.ok(command.endsWith(`- < /workspace/${PROMPT}`))
-  assert.doesNotMatch(command, new RegExp(`< ${PROMPT.replace(/\./g, '\\.')}$`))
+  // CLI 在容器内的工作目录仍是 `/workspace`（`--cd` 由容器内进程解析）
+  assert.match(command, /--cd \/workspace/)
+  // `< ...` 由**宿主机** shell 解析（docker exec 透传 stdin）→ 必须是宿主工作区相对路径
+  assert.ok(command.endsWith(`- < ${PROMPT}`), `stdin 重定向应为宿主相对路径：${command}`)
+  assert.ok(
+    !command.includes(`< /workspace/${PROMPT}`),
+    `容器内路径不能出现在宿主机重定向里：${command}`,
+  )
 })
 
 test('只读角色：claude_code 用 --allowedTools 而不是 bypassPermissions', () => {
@@ -96,6 +101,25 @@ test('custom_cli：命令模板占位符按执行位置渲染（含 output_file�
     promptPath: PROMPT,
   })
   assert.match(missing, /command_template/)
+})
+
+test('vendor（deepseek / antigravity）：in_container 仍用容器内 /workspace 路径作为 argv', () => {
+  for (const kind of ['deepseek_harness', 'antigravity'] as const) {
+    const command = buildCliReproCommand({
+      kind,
+      executionTarget: 'in_container',
+      containerRef: 'pf_proj_1',
+      promptPath: PROMPT,
+      resultPath: RESULT,
+      model: 'deepseek-chat',
+    })
+    assert.match(command, /^docker exec -i -w \/workspace pf_proj_1 /, command)
+    // 这些路径是**交给容器内进程**的 argv，必须是 /workspace 视图
+    assert.ok(command.includes(`/workspace/${PROMPT}`), command)
+    assert.ok(command.includes(`/workspace/${RESULT}`), command)
+    // 它们读 --prompt-file，不需要宿主机 shell 重定向
+    assert.ok(!command.includes(' < '), command)
+  }
 })
 
 test('严格脱敏：api_key 与形似密钥的片段绝不出现', () => {
