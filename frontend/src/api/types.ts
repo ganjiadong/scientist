@@ -720,6 +720,13 @@ export interface PipelineRunnerMetaView {
   repro_command?: string | null
   warning?: string | null
   recorded_at?: string | null
+  /**
+   * Phase 5 · 步骤级 Git 快照（安全模型第 4 层）。
+   * `refs/pf/snapshots/<run>/<step>`：本步执行**前**的非侵入式快照，可一键回滚到这里。
+   */
+  pre_snapshot_ref?: string | null
+  /** 本步执行后相对快照的改动规模（`git diff --stat`，排除 `.pf/`；无改动为 null） */
+  post_diff_stat?: string | null
 }
 
 /** `GET /api/v1/pipelines/:runId/steps/:stepId/cli-artifacts` 的单个文件视图 */
@@ -730,6 +737,19 @@ export interface PipelineStepCliArtifactFileView {
   size: number
   /** 超过 200KB 上限被截断（前端提示"仅显示前 200KB"） */
   truncated: boolean
+}
+
+/** Phase 5 · `POST /api/v1/pipelines/:runId/steps/:stepId/rollback` 的返回 */
+export interface PipelineStepRollbackResponse {
+  ok: boolean
+  step_id: string
+  /** 回滚目标（`refs/pf/snapshots/<run>/<step>`） */
+  snapshot_ref: string
+  /** 回滚前的保险快照（当前脏状态），没有脏改动时为 null */
+  safety_ref: string | null
+  /** 被恢复内容 / 被删除（快照后新增）的路径 */
+  restored_paths: string[]
+  removed_paths: string[]
 }
 
 /** 「查看 CLI 任务包」：脱敏复现命令 + prompt.md / result.json 原文（不存在为 null） */

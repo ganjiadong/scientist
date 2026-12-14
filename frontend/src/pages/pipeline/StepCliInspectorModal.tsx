@@ -7,9 +7,9 @@
  * - 文件不存在时显示"未生成"而不是报错（只读会话任务包可能已被清理）。
  */
 import { useCallback, useEffect, useState } from 'react'
-import { Check, Copy, FileJson, FileText, Loader2, RefreshCw, Terminal } from 'lucide-react'
+import { Check, Copy, FileJson, FileText, History, Loader2, RefreshCw, Terminal } from 'lucide-react'
 
-import { fetchStepCliArtifacts } from '../../api'
+import { fetchStepCliArtifacts, rollbackPipelineStep } from '../../api'
 import { errorText } from '../../api/client'
 import type {
   PipelineRunnerMetaView,
@@ -77,6 +77,10 @@ export default function StepCliInspectorModal({
   const [error, setError] = useState<string | null>(null)
   const [tab, setTab] = useState<ArtifactTab>('prompt')
   const [copiedTag, setCopiedTag] = useState<string | null>(null)
+  // Phase 5 · 步骤 Git 快照回滚（两段式确认：先摆出确认按钮，再真的打 API）
+  const [rollbackState, setRollbackState] = useState<'idle' | 'confirm'>('idle')
+  const [rollbacking, setRollbacking] = useState(false)
+  const [rollbackMessage, setRollbackMessage] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     if (!runId || !stepId) {
@@ -101,6 +105,30 @@ export default function StepCliInspectorModal({
     setCopiedTag(null)
     void load()
   }, [open, load])
+
+  /** Phase 5：把工作区回滚到本步执行前（先摆确认按钮，第二下才真打 API） */
+  const handleRollback = async () => {
+    if (!runId || !stepId) return
+    setRollbacking(true)
+    setRollbackMessage(null)
+    try {
+      const result = await rollbackPipelineStep(runId, stepId)
+      const restored = result.restored_paths.length
+      const removed = result.removed_paths.length
+      setRollbackMessage(
+        `已回滚到本步之前：恢复 ${restored} 个路径 / 删除 ${removed} 个新增文件` +
+          (result.safety_ref ? ` · 回滚前的改动已存为 ${result.safety_ref}` : ''),
+      )
+      onToast?.(`已回滚到「${stepId}」执行之前`, 'success')
+      setRollbackState('idle')
+      void load()
+    } catch (err) {
+      setRollbackMessage(`回滚失败：${errorText(err)}`)
+      setRollbackState('idle')
+    } finally {
+      setRollbacking(false)
+    }
+  }
 
   const handleCopy = async (text: string, tag: string) => {
     const ok = await copyToClipboard(text)
@@ -185,6 +213,62 @@ export default function StepCliInspectorModal({
             {meta?.repro_command || '（本步没有记录复现命令：Runner 未落盘任务包）'}
           </pre>
         </div>
+
+        {/* Phase 5 · 步骤级 Git 快照：Diff 摘要 + 一键回滚（二次确认） */}
+        {meta?.pre_snapshot_ref && (
+          <div className="rounded-md border border-line bg-console-bg">
+            <div className="flex items-center gap-1.5 border-b border-line px-2 py-1 text-[10px] text-ink-500">
+              <History className="h-3 w-3" />
+              <span className="font-medium text-ink-700">步骤 Git 快照</span>
+              <span className="truncate font-mono text-ink-500" title={meta.pre_snapshot_ref}>
+                {meta.pre_snapshot_ref}
+              </span>
+              <span className="ml-auto">
+                {rollbackState === 'confirm' ? (
+                  <span className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px] !text-rose-300"
+                      disabled={rollbacking}
+                      onClick={() => void handleRollback()}
+                    >
+                      {rollbacking ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                      确认回滚
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+                      onClick={() => setRollbackState('idle')}
+                    >
+                      取消
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+                    onClick={() => setRollbackState('confirm')}
+                    title="把工作区恢复到本步执行前（回滚前的脏改动会先打成保险快照）"
+                  >
+                    <History className="h-3 w-3" />
+                    回滚到此步之前
+                  </button>
+                )}
+              </span>
+            </div>
+            <pre className="max-h-32 overflow-auto px-2 py-1.5 font-mono text-[10px] leading-relaxed text-ink-700">
+              {meta.post_diff_stat || '（本步之后工作区没有改动）'}
+            </pre>
+            {rollbackState === 'confirm' && (
+              <div className="border-t border-line px-2 py-1 text-[10px] text-amber-300">
+                回滚会覆盖本步之后的全部工作区改动（`.pf/` 平台目录不动）。确认前建议先看一眼上面的 Diff 摘要。
+              </div>
+            )}
+            {rollbackMessage && (
+              <div className="border-t border-line px-2 py-1 text-[10px] text-emerald-300">{rollbackMessage}</div>
+            )}
+          </div>
+        )}
 
         {error && (
           <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">

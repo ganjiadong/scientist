@@ -32,6 +32,8 @@ import type { AgentRunnerConfig, AgentRunnerKind } from './server/agent/runners/
 import { getActiveGateway } from './server/llm/gateway'
 import type { LlmCallConfig } from './server/llm/types'
 import { ensureLlmGateway, shutdownLlmGateway } from './server/llm/gateway'
+import { createHostMcpHooks } from './server/mcp/hostHooks'
+import { rollbackWorkspaceToSnapshot } from './server/agent/runners/workspaceSnapshot'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
 const frontendDir = path.resolve(rootDir, 'frontend')
@@ -768,6 +770,67 @@ function createApiRouter(): express.Router {
   })
 
   /**
+   * Phase 5 · 步骤级 Git Snapshot 一键回滚（安全模型第 4 层）。
+   *
+   * 前置：步骤存在、有 `runner_meta.pre_snapshot_ref`、流水线不在运行中。
+   * 回滚前会先把当前脏状态打成 `refs/pf/snapshots/pre-rollback-<ts>` 保险（返回 `safety_ref`）。
+   */
+  router.post('/pipelines/:runId/steps/:stepId/rollback', (req, res) => {
+    const run = store.pipelines.get(req.params.runId)
+    if (!run) {
+      res.status(404).json({ detail: `流水线会话不存在: ${req.params.runId}` })
+      return
+    }
+    const step = run.steps.find((item) => item.step_id === req.params.stepId)
+    if (!step) {
+      res.status(404).json({ detail: `步骤不存在: ${req.params.stepId}` })
+      return
+    }
+    const snapshotRef = String(step.runner_meta?.pre_snapshot_ref ?? '').trim()
+    if (!snapshotRef) {
+      res.status(400).json({
+        detail: '该步骤没有 Git 快照（只读角色 / 非 Git 工作区步骤不产生回滚点）',
+        reason: 'no_snapshot_ref',
+      })
+      return
+    }
+    if (run.status === 'running') {
+      res.status(409).json({ detail: '流水线正在运行，先暂停或等本步结束后再回滚', reason: 'pipeline_running' })
+      return
+    }
+    const result = rollbackWorkspaceToSnapshot(run.workspace_path ?? null, snapshotRef)
+    if (!result.ok) {
+      res.status(400).json({ detail: `回滚失败：${result.error ?? 'unknown'}`, reason: result.error ?? 'rollback_failed' })
+      return
+    }
+    try {
+      store.events.append({
+        pipeline_id: run.id,
+        type: 'workspace_rolled_back',
+        payload: {
+          step_id: step.step_id,
+          role_id: step.role_id,
+          stage: step.stage,
+          snapshot_ref: snapshotRef,
+          safety_ref: result.safetyRef,
+          restored: result.restoredPaths.slice(0, 200),
+          removed: result.removedPaths.slice(0, 200),
+        },
+      })
+    } catch (err) {
+      console.warn('[Paper Factory] 回滚事件写入失败（忽略）:', err)
+    }
+    res.json({
+      ok: true,
+      step_id: step.step_id,
+      snapshot_ref: snapshotRef,
+      safety_ref: result.safetyRef,
+      restored_paths: result.restoredPaths,
+      removed_paths: result.removedPaths,
+    })
+  })
+
+  /**
    * R5（§3.9）：某一步的上下文层摘要（**只读，不返回全文**：层 id / tokens / 前 200 字符）。
    * 用于排查「模型到底看到了什么」。
    */
@@ -1331,11 +1394,21 @@ async function startServer(): Promise<void> {
     )
     // Phase 2：常驻统一 LLM 网关（容器零密钥暴露 + 单一真相 token 计量）。
     // 起不来不影响服务启动：Runner 会自动回落到「直连端点 / 临时桥接」的老路径。
-    void ensureLlmGateway()
+    //
+    // Phase 5：同时注入 MCP 宿主钩子 —— `pf_get_stage_context` / `pf_share_pull` /
+    // `pf_report_blocked` 从这里真正接上 store（流水线 goal / 步骤 / 证据台账、共享目录、事件流）。
+    const mcpHooks = createHostMcpHooks(store, {
+      shareRoot: store.getStorageLayoutView().shared_root,
+      log: (message) => console.log(message),
+    })
+    void ensureLlmGateway({ mcp: mcpHooks })
       .then((gateway) => {
         console.log(
           `[Paper Factory] LLM 网关: http://${gateway.host}:${gateway.port}` +
             `（容器内 http://host.docker.internal:${gateway.port}，CLI 只持有 pf_gw_ 临时令牌）`,
+        )
+        console.log(
+          `[Paper Factory] MCP: enabled (/mcp，4 工具：pf_submit_result / pf_get_stage_context / pf_share_pull / pf_report_blocked)`,
         )
       })
       .catch((err) => {

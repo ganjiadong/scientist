@@ -272,11 +272,12 @@ ws://<host>/api/v1/agent-sessions/<id>/tui/ws?cols=120&rows=32
 
 ## 安全模型
 
-平台的安全边界由三层组成。**诚实说明**：命令策略防的是"模型做傻事/坏事"，**不是**"防御恶意代码"（用户自己的训练脚本不是攻击者；容器内仍可直连 IP、访问挂载的 `/workspace`）。
+平台的安全边界由四层组成。**诚实说明**：命令策略防的是"模型做傻事/坏事"，**不是**"防御恶意代码"（用户自己的训练脚本不是攻击者；容器内仍可直连 IP、访问挂载的 `/workspace`）。
 
 1. **容器隔离（第 0 层）**：每项目 1:1 容器，`--init`、`--cap-drop=ALL`、`--no-new-privileges`、`--pids-limit`；只挂 `/workspace`（读写）与 `/share`（默认只读）。
 2. **命令策略（第 1 层）**：`exec_command` 在宿主侧解析（shlex + 管道/重定向/嵌套执行）→ `allow | prompt | forbidden`；规则表在 `server/policy/rules/default.rules.json`，每条都带"给模型的建议"（拒绝时原样回灌）。
 3. **能力档位（第 2 层）**：26 个角色映射到 `read_only` / `workspace_write` / `danger_full_access` 三档（工具白名单 + 可写路径 + 网络域），并在工具层、策略层、存储层三处强制。
+4. **步骤级 Git Snapshot（第 3 层，Phase 5）**：外部 CLI 在容器里自主改代码，谁也不能保证它不删错文件 —— 每个读写步骤执行前后自动打一个**非侵入式**轻量快照（`refs/pf/snapshots/<run>/<step>`，不动分支历史、不动暂存区），配合一键回滚（见下文「步骤级 Git Snapshot 与一键回滚」）。这一层不防恶，只做**可恢复**。
 
 **yolo 的真实语义**（默认档，对齐 Codex `AskForApproval::Never` + `SandboxMode::DangerFullAccess`）：不打断 ≈ 不设限并不成立——策略照样逐条检查，**检查通过就放行、检查不过就把原因 + justification 作为工具错误回灌模型**，由模型自己改道；默认路径**没有**"等用户点同意"这一步。只有显式切到 `untrusted` / `on_request` 才会挂人工审批（30 分钟超时自动拒绝），可经 `GET/POST /api/v1/pipelines/:runId/approvals*` 处理。
 
@@ -358,6 +359,80 @@ Phase 1–3 已经把执行路径全量切到外部 CLI，遗留的 `agent/agent
    旧文件会让 CLI 一连就报错）、`wire_api = "chat"`、只引用 `env_key = "OPENAI_API_KEY"`，
    并在 MCP 开启时带上 `[mcp_servers.paper_factory]`；
 3. 写入失败只告警**不阻断**：最差是没有预置配置，TUI 仍然能开。
+
+### Phase 5：MCP 宿主能力闭环（四个工具全部真接线）
+
+Phase 4 只把 MCP 的**协议面**（JSON-RPC / tools/list / schema 校验 / 令牌即身份）打通，
+`pf_get_stage_context` / `pf_share_pull` / `pf_report_blocked` 当时是「声明了但宿主没实现」。
+本轮补上宿主实现（`server/mcp/hostHooks.ts`，`server.ts` 启动时
+`ensureLlmGateway({ mcp: createHostMcpHooks(store, …) })` 一次注入）：
+
+- **`pf_get_stage_context`**：按令牌租约里的 `runId` / `roleId` / `stage` 现读
+  `pipeline_goals` / 上游 `pipeline_steps` / `pipeline_evidence` / `pipeline_metrics`，
+  `section` 支持 `all | goal | upstream | coe | constraints | evidence` 按需取用（首轮 Prompt 不必塞满）。
+  **绝不回显宿主机绝对路径、密钥、其它 run 的数据**。
+- **`pf_share_pull`**：复用 `shareTransfer.ts` 从只读 `<root>/share` 安全拷进步骤工作区，
+  带路径穿越防护（`normalizeRelativePath` + `resolveInsideRoot`）与大小/数量上限，并写
+  `mcp.share_pull` 事件进项目时间线。
+- **`pf_report_blocked`**：写 `cli_blocked` 流水线事件 + 广播 `cli.blocked` 到会话事件流，
+  前端 `ActionNeededBanner` 立刻弹出人工介入提示，无需等模型自己说「我卡住了」。
+
+### Phase 5：只读角色的 `pf_submit_result` 内存回传（零落盘）
+
+只读角色（审稿 / 评审 / 事实核查）不该往工作区写任何文件 —— 但 Phase 4 的 `pf_submit_result`
+通过后是「原子写入 `result.json`」，对只读角色语义别扭。现在：
+
+- 网关租约条目新增 `submittedResult`（内存槽，初值 `null`），`POST /mcp` 收到校验通过的
+  `pf_submit_result` 时**先登记到租约**，再转发给外部 `hooks.onResultSubmitted`；
+- `GatewayTokenHandle.submittedResult()` 暴露只读 getter，runner 在收口时把它交给
+  `finalizeCliStep({ mcpSubmittedPayload })`；
+- 验收优先级：**`mcpSubmittedPayload`（已过 MCP 实时 schema 校验）> `result.json` >
+  stdout 末尾 JSON > `payloadRepair` 兜底**。命中第一条时只再过一次
+  `validateRolePayload` 确认，`runner_meta.notes` 标 `result_source=mcp_memory`，
+  **不触发 `payloadRepair` LLM 请求、不在只读工作区落盘**。
+
+### Phase 5：步骤级 Git Snapshot 与一键回滚（安全模型第 4 层）
+
+读写角色是外部 CLI 在容器里自己动手改代码 —— 删错文件、覆盖用户权重这类事故，靠 Prompt
+防不住，只能靠**可恢复**。`server/agent/runners/workspaceSnapshot.ts` 提供零侵入快照：
+
+- 步骤执行前 `git stash create` 拿到临时树对象（**不动当前分支 commit、不动暂存区**），
+  再 `git update-ref refs/pf/snapshots/<run>/<step> <hash>` 固定引用；工作区干净时直接指向 `HEAD`；
+- 步骤结束后 `git diff --stat <pre_ref> -- . ':(exclude).pf'` 写入 `runner_meta.post_diff_stat`，
+  快照引用写入 `runner_meta.pre_snapshot_ref`；
+- 非 Git 工作区**静默跳过**（`skipped`，不报错不阻断）。
+
+回滚（`POST /api/v1/pipelines/:runId/steps/:stepId/rollback`，前端在
+`StepCliInspectorModal` 里给二次确认按钮）：
+
+```bash
+# 1) 回滚前先把当前脏状态存成 refs/pf/snapshots/pre-rollback-<ts>（保险丝，回滚本身也可回滚）
+# 2) git checkout <pre_ref> -- . ':(exclude).pf'   恢复快照内的受控文件
+# 3) 删除「快照之后新增、且已被 git 跟踪」的文件
+curl -X POST http://localhost:8787/api/v1/pipelines/<runId>/steps/<stepId>/rollback
+```
+
+两条刻意的取舍：**`.pf/` 永远排除**（任务包、`cli_home`、会话记录不能被回滚吃掉）；
+**未跟踪文件不删**（大概率是用户刚下的权重/数据集，误删比留着更贵）。运行中的流水线拒绝回滚（`409`）。
+
+### Phase 5：全栈自动化验收 `npm run acceptance:fullstack`
+
+一条命令跑完四块关键链路，**不需要真实 GPU / 外部模型密钥**（本地起假上游）：
+
+```bash
+npm run acceptance:fullstack            # 全新机器 / CI 自检
+npm run acceptance:fullstack -- --offline --verbose
+```
+
+| 区块 | 覆盖内容 |
+| --- | --- |
+| A. 宿主工具链 | `scripts/setup-tooling.sh` 结构 + 容器路径常量（`/opt/pf-tools/bin:/opt/pf-tools/node/bin` **追加**而非覆盖 `PATH`） |
+| B. 统一网关 | OpenAI `/v1/chat/completions` 透传 + 精确 token 计量、Anthropic `/v1/messages` 自动桥接、无令牌 / 吊销 `401`、超 `maxTokensBudget` → `429 budget_exceeded`、响应中不含真实上游密钥 |
+| C. MCP | `initialize` → `tools/list`（4 工具齐）→ `pf_submit_result`（非法 schema 字段级报错 / 合法落盘 / 只读角色仅内存 `submittedResult()`）→ `pf_get_stage_context`（不含宿主绝对路径）→ `pf_share_pull` + `pf_report_blocked` 事件落库 |
+| D. Agent Session | 创建会话 → `PATCH /:id/runner` 热切换 `codex → claude_code → dsh` + Handoff Digest → `POST /:id/interrupt` 优雅中断（中断不销毁会话） |
+
+退出码 `0` = 全绿；非 `0` 打印失败明细（`✖ 名称 — 原因`），可直接挂进 CI。
+
 ---
 
 ## 快速开始：一键部署

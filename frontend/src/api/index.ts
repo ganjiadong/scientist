@@ -42,6 +42,7 @@ import type {
   ProjectCreatePayload,
   ProjectDetailResponse,
   ProjectRunnerProbeResponse,
+  PipelineStepRollbackResponse,
   PipelineStepCliArtifactsResponse,
   ProjectUpdatePayload,
   ProjectView,
@@ -429,6 +430,16 @@ export const getPipeline = (runId: string, eventsLimit = 400) =>
 export const fetchStepCliArtifacts = (runId: string, stepId: string) =>
   request<PipelineStepCliArtifactsResponse>(
     `/api/v1/pipelines/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/cli-artifacts`,
+  )
+
+/**
+ * Phase 5 · `POST /api/v1/pipelines/:runId/steps/:stepId/rollback`
+ * （把工作区恢复到该步执行前的 Git 快照；`safety_ref` 是回滚前的保险快照）
+ */
+export const rollbackPipelineStep = (runId: string, stepId: string) =>
+  request<PipelineStepRollbackResponse>(
+    `/api/v1/pipelines/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/rollback`,
+    { method: 'POST' },
   )
 
 export type PipelineAction = 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel' | 'retry'

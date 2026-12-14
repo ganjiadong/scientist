@@ -13,7 +13,8 @@
     "test": "node --import tsx --test --test-concurrency=1 \"server/**/*.test.ts\"",
     "build": "npm run typecheck && vite build --config frontend/vite.config.ts",
     "preview": "NODE_ENV=production tsx server.ts",
-    "acceptance:runners": "node scripts/acceptance/acceptance-cli-runners.mjs"
+    "acceptance:runners": "node scripts/acceptance/acceptance-cli-runners.mjs",
+    "acceptance:fullstack": "node --import tsx scripts/acceptance/acceptance-fullstack.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

@@ -37,6 +37,11 @@ import type { RunnerRoute, RunnerScopeConfig } from './agent/runners/routing'
 import { resolveExecTarget } from './agent/runners/containerExec'
 import { buildRunnerStepMeta } from './pipeline/cliArtifacts'
 import { resolveSandboxModeForRole, type AgentRunnerConfig } from './agent/runners/types'
+import {
+  createWorkspaceSnapshot,
+  postDiffStat,
+  type WorkspaceSnapshot,
+} from './agent/runners/workspaceSnapshot'
 // Phase 3：UCIP 细粒度交互事件（`cli.*`）→ 流水线事件流（过滤高频 delta，不撑爆 pipeline_events）
 import { ucipIsTransient, ucipPayload, type UcipEvent } from './agent/runners/ucip'
 // Runner 层集成（视图脱敏 / 路由解析 / 容器引用 / runner_selected 负载）已抽到 pipeline/：
@@ -590,6 +595,12 @@ export class PipelineEngine {
   private hooks: PipelineEngineHooks
   /** Phase 3：`run|roleId|stage` → 外部 CLI 原生会话 id（跨 turn 续接；进程内缓存） */
   private readonly cliSessions = new Map<string, string>()
+  /**
+   * Phase 5：步骤级 Git 快照（`run|role` → {pre_ref, post_diff_stat}）。
+   *
+   * 只保留最近一次：`runnerMetaFor()` 在本步结束后立刻取用（同一角色重试会覆盖上一条）。
+   */
+  private readonly stepSnapshots = new Map<string, { pre: string; post: string | null; stage: number }>()
   /** R2B：运行档位（PAPER_FACTORY_RUNTIME_PROFILE；默认 yolo = never + danger_full_access） */
   private runtime: RuntimeProfile
   /** R2B：工具策略接缝（默认按档位判定；legacy 档退回 allowAll） */
@@ -779,8 +790,11 @@ export class PipelineEngine {
           this.forwardUcipToPipeline(run, stage, roleId, event)
         },
       }
+      // Phase 5：读写角色执行前打非侵入式快照（非 Git 工作区 / 只读角色静默跳过）
+      const snapshot = this.captureStepSnapshot(run, roleId, stage, config)
       const result = await executor(withPhase3, config)
       this.rememberCliSessionId(run, roleId, stage, result?.cli_session_id ?? null)
+      this.finishStepSnapshot(run, roleId, stage, snapshot)
       return result
     }
   }
@@ -815,13 +829,78 @@ export class PipelineEngine {
     this.cliSessions.set(`${run.id}|${roleId}|${stage}`, value)
   }
 
+  // ---------------------------------------------------------------------------
+  // Phase 5 · 步骤级 Git 快照（安全模型第 4 层：外部 CLI 改坏了能一键回滚）
+  // ---------------------------------------------------------------------------
+
+  /** 工作区根目录（宿主绝对路径）；没有就返回 null（快照静默跳过） */
+  private workspaceRootOf(run: PipelineRecord): string | null {
+    const fromRun = String(run.workspace_path ?? '').trim()
+    if (fromRun) return fromRun
+    try {
+      const workspace = this.hooks.getAgentWorkspace?.(run)
+      const root = String((workspace as { rootDir?: string } | null)?.rootDir ?? '').trim()
+      return root || null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 步骤执行**前**打快照。只读角色 / 非 Git 工作区一律跳过（返回 null）。
+   * 失败不阻断跑批：只是这次没有回滚点。
+   */
+  private captureStepSnapshot(
+    run: PipelineRecord,
+    roleId: string,
+    stage: number,
+    config: AgentRunnerConfig,
+  ): WorkspaceSnapshot | null {
+    try {
+      if (resolveSandboxModeForRole(roleId, config) === 'read_only') return null
+      const workspaceRoot = this.workspaceRootOf(run)
+      if (!workspaceRoot) return null
+      const snapshot = createWorkspaceSnapshot(workspaceRoot, {
+        runId: run.id,
+        stepKey: `${roleId}__s${stage}`,
+      })
+      if (snapshot.skipped || !snapshot.ref) return null
+      return snapshot
+    } catch (err) {
+      this.warnSession('步骤快照失败（跳过回滚点）', err)
+      return null
+    }
+  }
+
+  /** 步骤执行**后**记下 diff 规模（供 `runner_meta.post_diff_stat` 与回滚入口使用） */
+  private finishStepSnapshot(
+    run: PipelineRecord,
+    roleId: string,
+    stage: number,
+    snapshot: WorkspaceSnapshot | null,
+  ): void {
+    if (!snapshot?.ref) return
+    try {
+      const post = postDiffStat(this.workspaceRootOf(run), snapshot.ref)
+      this.stepSnapshots.set(`${run.id}|${roleId}`, { pre: snapshot.ref, post, stage })
+    } catch (err) {
+      this.warnSession('步骤快照收尾失败（跳过 diff 统计）', err)
+      this.stepSnapshots.set(`${run.id}|${roleId}`, { pre: snapshot.ref, post: null, stage })
+    }
+  }
+
+  /** 本步的快照信息（`runner_meta` 用）；没有就返回 null */
+  private stepSnapshotOf(run: PipelineRecord, roleId: string): { pre: string; post: string | null } | null {
+    const entry = this.stepSnapshots.get(`${run.id}|${roleId}`)
+    return entry ? { pre: entry.pre, post: entry.post } : null
+  }
+
   /**
    * UCIP → 流水线事件流。
    *
    * 高频增量（`cli.assistant.delta` / `cli.thinking.delta` / `cli.tool.exec.output`）**不进**
    * `pipeline_events`（一次 CLI turn 能有上千帧，写库会把表撑爆）；结构化事件
-   * （exec started/finished、file.diff、plan、usage、turn.completed）照常落库，流水线视图据此
-   * 渲染 Plan / Exec / Diff / Usage 块。
+   * （exec started/finished、file.diff、plan、usage、turn.completed）照常落库。
    */
   private forwardUcipToPipeline(
     run: PipelineRecord,
@@ -875,7 +954,7 @@ export class PipelineEngine {
         resolveExecTarget(route.config) === 'in_container'
           ? this.runnerContainerRefFor(args.run)
           : null
-      return buildRunnerStepMeta({
+      const meta = buildRunnerStepMeta({
         config: route.config,
         source: route.source,
         warning: route.warning ?? null,
@@ -888,6 +967,11 @@ export class PipelineEngine {
         roleId: args.roleId,
         runId: args.run.id,
       })
+      // Phase 5：把本步的 Git 快照信息（回滚点 + 改动规模）一并带出
+      const snapshot = this.stepSnapshotOf(args.run, args.roleId)
+      return snapshot
+        ? { ...meta, pre_snapshot_ref: snapshot.pre, post_diff_stat: snapshot.post }
+        : meta
     } catch (err) {
       // 诊断元数据不能拖垮跑批：失败就只写日志
       this.warnSession('装配 runner_meta 失败（跳过 CLI 任务包诊断）', err)

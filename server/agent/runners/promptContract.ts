@@ -420,7 +420,7 @@ export function removeStepArtifacts(paths: StepArtifactPaths): void {
 // 结构化结果提取与校验
 // ---------------------------------------------------------------------------
 
-export type CliResultSource = 'result_file' | 'stdout_json' | 'none'
+export type CliResultSource = 'mcp_memory' | 'result_file' | 'stdout_json' | 'none'
 
 export interface CliResultExtraction {
   ok: boolean

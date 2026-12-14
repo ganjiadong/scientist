@@ -107,6 +107,14 @@ export interface GatewayTokenHandle {
   revoke: () => void
   /** 是否已吊销 */
   revoked: () => boolean
+  /**
+   * Phase 5：CLI 通过 `POST /mcp` 的 `pf_submit_result` 提交、且**已过 schema 校验**的 payload。
+   *
+   * 只读角色不许写工作区，所以这是它们唯一的交付通道：Runner 收尾时优先采信它
+   * （`finalizeCliStep` 的最高优先档），再退回 `result.json` / stdout JSON / 纠错。
+   * 未提交时返回 `null`。
+   */
+  submittedResult: () => Record<string, unknown> | null
 }
 
 export interface LlmGatewayOptions {
@@ -311,8 +319,9 @@ interface TokenEntry {
   lease: GatewayLease
   usage: GatewayUsage
   revoked: boolean
+  /** Phase 5：`pf_submit_result` 校验通过的 payload（只读角色唯一交付通道） */
+  submittedResult: Record<string, unknown> | null
 }
-
 export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<LlmGateway> {
   const entries = new Map<string, TokenEntry>()
   const log = options.log ?? (() => undefined)
@@ -453,9 +462,27 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
             return
           }
           const rawMcp = await readBody(req)
+          const hostMcpHooks = options.mcp ?? {}
           const mcpResult = await handleMcpHttpBody(rawMcp, {
             context: mcpContextOf(entry.lease),
-            hooks: { ...(options.mcp ?? {}), log },
+            hooks: {
+              ...hostMcpHooks,
+              log,
+              // Phase 5 闭环：`pf_submit_result` 校验通过后把 payload 记到**本令牌的租约**上。
+              // 只读角色不许写工作区，Runner 收尾时会用 `token.submittedResult()` 取走它，
+              // 所以这里必须记在 entry 上而不是只转发给宿主钩子。
+              onResultSubmitted: (context, payload, meta) => {
+                entry.submittedResult = payload
+                log(
+                  `[gateway] MCP 结果已登记（step=${context.stepId ?? '-'} stored=${meta.stored}）`,
+                )
+                try {
+                  hostMcpHooks.onResultSubmitted?.(context, payload, meta)
+                } catch (err) {
+                  log(`[gateway] onResultSubmitted 宿主钩子抛错（已忽略）：${(err as Error)?.message ?? String(err)}`)
+                }
+              },
+            },
           })
           res.setHeader('mcp-protocol-version', MCP_PROTOCOL_VERSION)
           if (mcpResult.body === null) {
@@ -796,7 +823,13 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
       inContainer ? `http://host.docker.internal:${port}` : `http://127.0.0.1:${port}`,
     issueSessionToken: (lease: GatewayLease): GatewayTokenHandle => {
       const token = randomToken()
-      const entry: TokenEntry = { token, lease, usage: emptyGatewayUsage(), revoked: false }
+      const entry: TokenEntry = {
+        token,
+        lease,
+        usage: emptyGatewayUsage(),
+        revoked: false,
+        submittedResult: null,
+      }
       entries.set(token, entry)
       stats.tokens += 1
       log(`[gateway] 签发会话令牌（session=${lease.sessionId ?? '-'} step=${lease.stepId ?? '-'}）`)
@@ -808,6 +841,7 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
           entries.delete(token)
         },
         revoked: () => entry.revoked,
+        submittedResult: () => entry.submittedResult,
       }
     },
     getUsage: (token: string) => {

@@ -541,6 +541,8 @@ export const codexRunner: AgentRunner = {
         extraction,
         finalText: acc.finalText || child.stdout,
         resultFilePath: paths.resultPath,
+        // Phase 5：MCP `pf_submit_result` 的内存提交优先（只读角色唯一交付通道）
+        mcpSubmittedPayload: lease?.submittedResult() ?? null,
         readOnly,
         violations: ctx.readOnlyViolations,
         notes: [

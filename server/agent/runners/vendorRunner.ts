@@ -259,6 +259,8 @@ export function createVendorRunner(spec: VendorRunnerSpec): AgentRunner {
           finalText: acc.finalText || child.stdout,
           resultFilePath: paths.resultPath,
           readOnly,
+          // Phase 5：MCP `pf_submit_result` 的内存提交优先（只读角色唯一交付通道）
+          mcpSubmittedPayload: lease?.submittedResult() ?? null,
           violations: ctx.readOnlyViolations,
           notes: [...notes, ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : [])],
           usage: merged.usage,

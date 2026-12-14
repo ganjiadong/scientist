@@ -338,6 +338,11 @@ export interface RunnerGatewayLease {
   usage: () => GatewayUsage
   /** 吊销令牌（幂等，`finally` 调用） */
   revoke: () => void
+  /**
+   * Phase 5：CLI 通过 MCP `pf_submit_result` 提交并已过 schema 校验的 payload。
+   * 只读角色不落盘，Runner 收尾时用它作为最高优先级的交付物。
+   */
+  submittedResult: () => Record<string, unknown> | null
 }
 
 /**
@@ -391,5 +396,6 @@ export function leaseRunnerGateway(args: {
     token: handle.token,
     usage: handle.usage,
     revoke: handle.revoke,
+    submittedResult: () => handle.submittedResult(),
   }
 }

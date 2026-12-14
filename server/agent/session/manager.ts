@@ -908,6 +908,18 @@ export class AgentSessionManager {
     }
   }
 
+  /**
+   * Phase 5：MCP `pf_report_blocked` 的会话侧回执 —— 广播 `cli.blocked`，
+   * 前端 `ActionNeededBanner` 立刻弹出「需要人工介入」提示（不改变会话状态机）。
+   */
+  notifyBlocked(sessionId: string, payload: Record<string, unknown>): void {
+    try {
+      this.events.publish(sessionId, 'cli.blocked', payload)
+    } catch (err) {
+      this.log('[agent-session] 阻塞事件广播失败（忽略）', err)
+    }
+  }
+
   /** `stop`：abort 当前 turn → `stopped`；幂等 */
   async stopSession(
     id: string,
