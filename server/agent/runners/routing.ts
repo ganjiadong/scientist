@@ -123,16 +123,31 @@ function pick(
   return scope.groups?.[group] ?? null
 }
 
-/** 最低水位：默认引擎配置（codex + in_container 的副本） */
+/**
+ * 全局默认配置（含 `execution_target`）：路由链末端的 fallback。
+ * 缺省 `execution_target` 的口径统一从这里取（见 `normalizeRunnerConfig`）。
+ */
+function routeFallbackConfig(global: RunnerScopeConfig | null): AgentRunnerConfig {
+  const defaultTarget = global?.default?.execution_target
+  return {
+    ...DEFAULT_AGENT_RUNNER_CONFIG,
+    ...(defaultTarget === 'in_container' || defaultTarget === 'host_workspace'
+      ? { execution_target: defaultTarget }
+      : {}),
+  }
+}
+
+/** 最低水位：默认引擎配置（codex + in_container 的副本；可继承全局默认的 execution_target） */
 export function defaultRunnerRoute(args: {
   roleId: string
   group: string
   warning?: string
+  fallback?: AgentRunnerConfig
 }): RunnerRoute {
   return {
     role_id: args.roleId,
     group: args.group,
-    config: { ...DEFAULT_AGENT_RUNNER_CONFIG },
+    config: { ...(args.fallback ?? DEFAULT_AGENT_RUNNER_CONFIG) },
     source: 'default_fallback',
     chain: [...RUNNER_ROUTE_CHAIN],
     ...(args.warning ? { warning: args.warning } : {}),
@@ -148,6 +163,8 @@ export function resolveRunnerRoute(args: ResolveRunnerRouteArgs): RunnerRoute {
 
   const pipeline = args.pipeline ?? null
   const global = args.global ?? null
+  // 缺省 execution_target / 末端 fallback 都跟随「全局默认配置」
+  const fallbackConfig = routeFallbackConfig(global)
 
   const candidates: Array<{ source: RunnerConfigSource; config: AgentRunnerConfig | null }> = [
     { source: 'pipeline_role', config: pick(pipeline, roleId, group, 'pipeline_role') },
@@ -170,14 +187,15 @@ export function resolveRunnerRoute(args: ResolveRunnerRouteArgs): RunnerRoute {
       return defaultRunnerRoute({
         roleId,
         group,
+        fallback: fallbackConfig,
         warning: `Runner「${String(rawKind)}」是预留扩展位，本轮尚未实现，已回落默认引擎 ${DEFAULT_AGENT_RUNNER_CONFIG.kind}`,
       })
     }
-    const config = normalizeRunnerConfig(candidate.config)
+    const config = normalizeRunnerConfig(candidate.config, fallbackConfig)
     return { role_id: roleId, group, config, source: candidate.source, chain }
   }
 
-  return defaultRunnerRoute({ roleId, group })
+  return defaultRunnerRoute({ roleId, group, fallback: fallbackConfig })
 }
 
 /** 日志用一行说明 */

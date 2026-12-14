@@ -535,8 +535,20 @@ export interface AgentStepInput {
   historySeed?: ChatMessageInput[]
   /** R3（§4）：本次调用归属的会话 id（仅用于事件归因与日志，不改变循环语义） */
   sessionId?: string
+  /**
+   * Phase 2 · 有状态 CLI 会话：上次该会话在同一 CLI 里拿到的**原生会话 id**
+   * （codex thread / claude session / dsh session）。与 `cli_runner_kind` 不匹配时 Runner 会忽略它。
+   */
+  cli_session_id?: string | null
+  /** 该 `cli_session_id` 归属的 CLI（防止切引擎后误复用别的 CLI 的会话文件） */
+  cli_runner_kind?: string | null
+  /**
+   * Phase 2 · UCIP：细粒度交互事件出口（`cli.turn.started` / `cli.thinking.delta` /
+   * `cli.tool.exec.*` / `cli.file.diff` / `cli.plan.updated` / `cli.turn.usage` …）。
+   * 与 `onEvent` / `onToken` 并行发射，保持向后兼容。
+   */
+  onUcipEvent?: (event: import('./runners/ucip').UcipEvent) => void
 }
-
 
 /** R5：每轮预算检查的输入 */
 export interface TurnBudgetInfo {
@@ -614,6 +626,14 @@ export interface AgentStepResult {
     prompt_path: string
     result_path: string
   }
+  /**
+   * Phase 2 · 有状态 CLI 会话：本步捕获到的原生会话 id
+   * （codex `thread.started` / claude `system.session_id` / dsh `session.created`），
+   * 下一次同引擎的 turn 用它 `--resume` 续接。
+   */
+  cli_session_id?: string | null
+  /** 该 `cli_session_id` 归属的 CLI（`codex` / `claude_code` / `dsh` …） */
+  cli_runner_kind?: string | null
 }
 
 // ---------------------------------------------------------------------------

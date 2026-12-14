@@ -39,7 +39,11 @@ import {
 } from './approvals'
 // Runner 层（CLI-Only 执行引擎）：每个 turn 都交给外部 CLI（默认 codex），没有进程内循环可退
 import { runStepWithRunner, type RunnerStepExecutor } from '../runners/registry'
-import { DEFAULT_AGENT_RUNNER_CONFIG, type AgentRunnerConfig } from '../runners/types'
+import { resolveExecTarget } from '../runners/containerExec'
+import { DEFAULT_AGENT_RUNNER_CONFIG, normalizeRunnerKind, type AgentRunnerConfig } from '../runners/types'
+import { interruptChild } from '../runners/childProcess'
+import { buildHandoffDigest, handoffMessagesOf, type HandoffDigest } from '../runners/handoff'
+import { ucipPayload } from '../runners/ucip'
 import {
   resolveSessionRuntimeProfile,
   resolveRuntimeProfile,
@@ -106,6 +110,10 @@ export interface SessionView {
   runner_kind?: string | null
   /** Runner 层：执行位置（`host_workspace` / `in_container`） */
   execution_target?: string | null
+  /** Phase 2：CLI 原生会话 id（下一 turn 用它 resume；切 CLI 后清空） */
+  cli_session_id?: string | null
+  /** Phase 2：该 `cli_session_id` 归属的 CLI */
+  cli_runner_kind?: string | null
   budget: AgentSessionRecord['budget']
   usage: AgentSessionRecord['usage']
   turn_count: number
@@ -316,6 +324,10 @@ export class AgentSessionManager {
         registry: options.registry,
         log: options.log,
         emit: (event) => this.events.publishRuntimeEvent(event),
+        // Phase 2（UCIP）：Runner 的细粒度事件直接落到会话事件流（高频增量只广播、不进回放缓冲）
+        onUcipEvent: (sessionId, event) => {
+          this.events.publish(sessionId, event.type, ucipPayload(event))
+        },
       })
     this.limiter = options.limiter ?? new SessionConcurrencyLimiter()
     this.log = options.log ?? (() => undefined)
@@ -368,7 +380,9 @@ export class AgentSessionManager {
       container_id: record.container_id,
       // Runner 层：本会话生效的执行引擎（CLI-Only，缺省 codex）
       runner_kind: runnerConfig.kind,
-      execution_target: runnerConfig.execution_target ?? 'host_workspace',
+      execution_target: resolveExecTarget(runnerConfig),
+      cli_session_id: record.cli_session_id ?? null,
+      cli_runner_kind: record.cli_runner_kind ?? null,
       budget: record.budget,
       usage: record.usage,
       turn_count: record.turn_count,
@@ -925,6 +939,111 @@ export class AgentSessionManager {
     }
   }
 
+  /**
+   * Phase 2 · 跨 CLI 热切换（`PATCH /api/v1/agent-sessions/:id/runner`）。
+   *
+   * 语义：
+   * 1. 只允许在**会话空闲**时切换（`running` → 409，先 interrupt / stop）；
+   * 2. 清空旧 `cli_session_id`（别的 CLI 的会话文件互不通用）；
+   * 3. 生成 Handoff Digest 并写入 transcript（下一 turn 的 `historySeed` 自带交接上下文）；
+   * 4. 发布 `runner_switched` 事件（前端据此刷新引擎徽标并提示「已交接」）。
+   */
+  switchRunner(
+    id: string,
+    patch: {
+      runnerKind?: string | null
+      executionTarget?: string | null
+      sandbox?: string | null
+      model?: string | null
+      binary?: string | null
+      /** 关掉自动交接（默认生成） */
+      handoff?: boolean
+    } = {},
+  ): { session: SessionView; previous_runner_kind: string; handoff: HandoffDigest | null } {
+    const record = this.requireSession(id)
+    if (record.status === 'running' || this.inflight.has(id)) {
+      throw new SessionLifecycleError(
+        409,
+        'session_busy',
+        '会话正在执行 turn：请先 interrupt 或等它跑完再切换引擎',
+      )
+    }
+    const previous = this.effectiveRunnerConfig(record)
+    const next: AgentRunnerConfig = {
+      ...previous,
+      ...(patch.runnerKind ? { kind: normalizeRunnerKind(patch.runnerKind) ?? previous.kind } : {}),
+      ...(patch.executionTarget
+        ? { execution_target: patch.executionTarget as AgentRunnerConfig['execution_target'] }
+        : {}),
+      ...(patch.sandbox ? { sandbox: patch.sandbox as AgentRunnerConfig['sandbox'] } : {}),
+      ...(patch.model ? { model: patch.model } : {}),
+      ...(patch.binary ? { binary: patch.binary } : {}),
+    }
+    const switched = previous.kind !== next.kind
+    const written = this.registry.setRunnerConfig(id, next, { clearCliSession: true }) ?? record
+
+    let handoff: HandoffDigest | null = null
+    if (switched && patch.handoff !== false) {
+      try {
+        handoff = buildHandoffDigest({
+          sessionId: id,
+          fromKind: previous.kind,
+          toKind: next.kind,
+          roleId: record.role_id,
+          messages: handoffMessagesOf(this.registry.history(id, { limit: 24 })),
+          workspaceRoot: record.workspace_path,
+          now: this.options.now,
+        })
+        // 交接摘要写进 transcript：下一 turn 的 historySeed 自动带上（对新 CLI 就是「前情提要」）
+        this.registry.appendMessage(id, {
+          role: 'user',
+          content: handoff.digest,
+          kind: 'handoff',
+        })
+      } catch (err) {
+        this.log('[agent-session] Handoff Digest 生成失败（忽略，切引擎照常生效）', err)
+      }
+    }
+    this.events.publish(id, 'runner_switched', {
+      from: previous.kind,
+      to: next.kind,
+      execution_target: resolveExecTarget(next),
+      handoff: handoff ? { goal: handoff.goal, recent_count: handoff.recent_count } : null,
+    })
+    return {
+      session: this.sessionView(this.requireSession(written.id)),
+      previous_runner_kind: previous.kind,
+      handoff,
+    }
+  }
+
+  /**
+   * Phase 2 · 会话级优雅中断（`POST /api/v1/agent-sessions/:id/interrupt`）。
+   *
+   * 与 `stopSession` 的区别：**不关会话**。向正在跑的 CLI 子进程发 `SIGINT`（宽限后 SIGTERM），
+   * turn 干净收口回 `idle` 并保留 `cli_session_id` —— 用户可以立刻补一句继续聊。
+   */
+  interruptSession(id: string): { session: SessionView; interrupted: boolean } {
+    const record = this.requireSession(id)
+    const running = this.inflight.has(id) || record.status === 'running'
+    const hit = interruptChild(id)
+    if (!hit) {
+      const controller = this.abortControllers.get(id)
+      if (running && controller && !controller.signal.aborted) {
+        try {
+          controller.abort(new Error('用户中断会话（无 CLI 子进程，走 AbortSignal）'))
+        } catch {
+          /* abort 本身不抛 */
+        }
+      }
+    }
+    this.events.publish(id, 'session_interrupted', {
+      delivered: hit,
+      status: record.status,
+    })
+    this.log('[agent-session] 会话中断', { session_id: id, sigint: hit, running })
+    return { session: this.sessionView(this.requireSession(id)), interrupted: hit || running }
+  }
   /**
    * `restart`：关旧会话（`closed_at`）→ 建新会话（`parent_session_id` 指向旧 id）。
    * - `keep_transcript:true`：复制旧 transcript，`usage` 归零、`turn_count=0`；

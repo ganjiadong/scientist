@@ -8,6 +8,7 @@
  * 不引第三方依赖；没有事件时 WS 侧靠 `heartbeat` 保活。
  */
 import type { AgentSessionEvent } from './types'
+import { ucipIsTransient } from '../runners/ucip'
 
 /** 每会话保留的事件条数（超出丢最旧；客户端可用 `from_seq` 判断是否断档） */
 export const DEFAULT_EVENT_BUFFER = 1000
@@ -33,24 +34,36 @@ export class AgentSessionEventBus {
     this.now = options.now ?? (() => new Date().toISOString())
   }
 
-  /** 追加一条事件并广播；返回落进缓冲的帧（含 `seq`） */
+  /**
+   * 追加一条事件并广播；返回帧（含 `seq`）。
+   *
+   * Phase 2（UCIP）：`cli.assistant.delta` / `cli.thinking.delta` / `cli.tool.exec.output`
+   * 这类高频增量**只广播不落缓冲**（不进断线回放，避免把会话事件表撑爆），
+   * 其 `seq` 取当前最后序号（客户端据此知道「这是实时增量，不是新事件」）。
+   */
   publish(
     sessionId: string,
     eventType: string,
     payload: Record<string, unknown> = {},
+    options: { transient?: boolean } = {},
   ): SessionEventFrame {
-    const seq = (this.seqs.get(sessionId) ?? 0) + 1
-    this.seqs.set(sessionId, seq)
+    const transient = options.transient === true || ucipIsTransient(eventType)
+    if (!transient) {
+      const seq = (this.seqs.get(sessionId) ?? 0) + 1
+      this.seqs.set(sessionId, seq)
+    }
     const frame: SessionEventFrame = {
-      seq,
+      seq: this.seqs.get(sessionId) ?? 0,
       event_type: eventType,
       payload,
       at: this.now(),
     }
-    const buffer = this.buffers.get(sessionId) ?? []
-    buffer.push(frame)
-    if (buffer.length > this.limit) buffer.splice(0, buffer.length - this.limit)
-    this.buffers.set(sessionId, buffer)
+    if (!transient) {
+      const buffer = this.buffers.get(sessionId) ?? []
+      buffer.push(frame)
+      if (buffer.length > this.limit) buffer.splice(0, buffer.length - this.limit)
+      this.buffers.set(sessionId, buffer)
+    }
     for (const listener of [...(this.listeners.get(sessionId) ?? [])]) {
       try {
         listener(frame)

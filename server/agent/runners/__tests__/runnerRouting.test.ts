@@ -457,3 +457,32 @@ test('runnerRouting: Runner 绑定持久化（旧库幂等迁移，重开库仍�
   assert.match(String(byKey.get('group:coding')), /claude_code/)
   assert.match(String(byKey.get('role:peer_reviewer')), /command_template/)
 })
+
+// ---------------------------------------------------------------------------
+// Phase 1 审查修复：`execution_target` 缺省口径统一（不再硬编码回落 host_workspace）
+// ---------------------------------------------------------------------------
+
+test('execution_target: 缺省跟随全局默认配置（in_container），显式值优先', async () => {
+  const { resolveExecTarget } = await import('../containerExec')
+  const { DEFAULT_AGENT_RUNNER_CONFIG } = await import('../types')
+
+  // 没有显式值 → 跟随全局默认（DEFAULT_AGENT_RUNNER_CONFIG.execution_target）
+  const noTarget: { execution_target?: 'host_workspace' | 'in_container' } = {}
+  assert.equal(resolveExecTarget(noTarget), DEFAULT_AGENT_RUNNER_CONFIG.execution_target)
+  assert.equal(resolveExecTarget(null), DEFAULT_AGENT_RUNNER_CONFIG.execution_target)
+  assert.equal(resolveExecTarget(undefined), DEFAULT_AGENT_RUNNER_CONFIG.execution_target)
+
+  // 显式值必须生效（两个方向都要能覆盖默认）
+  assert.equal(resolveExecTarget({ execution_target: 'host_workspace' }), 'host_workspace')
+  assert.equal(resolveExecTarget({ execution_target: 'in_container' }), 'in_container')
+
+  // 归一化（路由）落库的配置一定带 execution_target（UI / 复现命令据此显示执行位置）
+  const { normalizeRunnerConfig } = await import('../types')
+  assert.equal(normalizeRunnerConfig({ kind: 'claude_code' }).execution_target, 'in_container')
+  assert.equal(
+    normalizeRunnerConfig({ kind: 'claude_code' }, { kind: 'codex', execution_target: 'host_workspace' })
+      .execution_target,
+    'host_workspace',
+    '缺省继承 fallback（全局默认）的 execution_target',
+  )
+})

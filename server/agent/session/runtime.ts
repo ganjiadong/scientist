@@ -12,6 +12,7 @@
  * - `AgentStepResult.transcript` 的增量落 `agent_messages`，`usageDelta` 累加进 `usage_json`，`nextState → status`。
  */
 import { runAgentStep } from '../agentLoop'
+import type { UcipEvent } from '../runners/ucip'
 import type { AgentStepInput, AgentStepResult, ChatMessageInput, TurnInput } from '../types'
 import { withSessionLock } from './lock'
 import type { AgentSessionRegistry } from './registry'
@@ -34,6 +35,11 @@ export interface AgentSessionRuntimeOptions {
   now?: () => string
   log?: (message: string, detail?: unknown) => void
   emit?: (event: AgentSessionEvent) => void
+  /**
+   * Phase 2（UCIP）：Runner 的细粒度交互事件（thinking / plan / exec / diff / usage …）
+   * 统一从这里出到会话事件总线（WebSocket `event` 帧）。
+   */
+  onUcipEvent?: (sessionId: string, event: UcipEvent) => void
 }
 
 /** `nextState` → 会话状态机（`01-target-architecture.md` §2） */
@@ -107,12 +113,14 @@ export class AgentSessionRuntime {
   private readonly now: () => string
   private readonly log: (message: string, detail?: unknown) => void
   private readonly emit: (event: AgentSessionEvent) => void
+  private readonly onUcipEvent: ((sessionId: string, event: UcipEvent) => void) | null
 
   constructor(options: AgentSessionRuntimeOptions) {
     this.registry = options.registry
     this.runStep = options.runStep ?? runAgentStep
     this.now = options.now ?? (() => new Date().toISOString())
     this.log = options.log ?? (() => undefined)
+    this.onUcipEvent = options.onUcipEvent ?? null
     this.emit = options.emit ?? (() => undefined)
   }
 
@@ -179,7 +187,17 @@ export class AgentSessionRuntime {
 
     let result: AgentStepResult
     try {
-      const stepInput = await turn.build({ session: running, historySeed, pendingInput: queue })
+      const built = await turn.build({ session: running, historySeed, pendingInput: queue })
+      // Phase 2：把会话记录里的 CLI 原生会话 id 注入本步（Runner 据此 `resume`），
+      // 并把 UCIP 事件通道接到会话事件总线（高频增量只广播、不进回放缓冲）。
+      const stepInput: AgentStepInput = {
+        ...built,
+        ...(running.cli_session_id ? { cli_session_id: running.cli_session_id } : {}),
+        ...(running.cli_runner_kind ? { cli_runner_kind: running.cli_runner_kind } : {}),
+        ...(this.onUcipEvent
+          ? { onUcipEvent: (event: UcipEvent) => this.onUcipEvent?.(sessionId, event) }
+          : {}),
+      }
       // Runner 层：turn 级执行内核覆盖（外部 CLI）；缺省 = 构造时注入的 runStep（旧行为）
       const runStep = turn.runStep ?? this.runStep
       result = await runStep(stepInput)
@@ -193,6 +211,19 @@ export class AgentSessionRuntime {
         payload: { message: (err as Error)?.message ?? String(err) },
       })
       throw err
+    }
+
+    // Phase 2：把本步捕获 / 续接的 CLI 原生会话 id 落回会话记录（下一 turn 用它 resume）
+    const capturedCliSession = String(result.cli_session_id ?? '').trim()
+    if (capturedCliSession) {
+      try {
+        this.registry.setCliSession(sessionId, {
+          cliSessionId: capturedCliSession,
+          cliRunnerKind: String(result.cli_runner_kind ?? '').trim() || null,
+        })
+      } catch (err) {
+        this.log('[agent-session] cli_session_id 落库失败（忽略）', err)
+      }
     }
 
     // 1) 消费收件箱：队列里剩下的就是没被 drain 的；

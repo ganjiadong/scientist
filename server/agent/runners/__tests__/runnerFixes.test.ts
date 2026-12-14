@@ -94,6 +94,7 @@ test('fix1: codexRunner 对只读角色把 readOnly 传给 Prompt（端到端）
     })
     const result = await codexRunner.run(input, {
       kind: 'codex',
+      execution_target: 'host_workspace',
       binary: `"${process.execPath}" "${script}"`,
     })
     assert.equal(result.finished, true, `只读角色应能用 stdout JSON 交付（error=${result.error?.message ?? 'none'}）`)
@@ -232,8 +233,15 @@ test('fix4: 流水线级 runner_overrides —— 写入 / 清空 / 校验 / 持�
         groups: { review: { kind: 'claude_code' } },
       }),
     })
-    assert.deepEqual(run.runner_overrides?.roles?.subset_coder, { kind: 'codex', binary: '/opt/codex' })
-    assert.deepEqual(run.runner_overrides?.groups?.review, { kind: 'claude_code' })
+    assert.deepEqual(run.runner_overrides?.roles?.subset_coder, {
+      kind: 'codex',
+      binary: '/opt/codex',
+      execution_target: 'in_container',
+    })
+    assert.deepEqual(run.runner_overrides?.groups?.review, {
+      kind: 'claude_code',
+      execution_target: 'in_container',
+    })
 
     // PATCH 路径：清空覆盖（null → {}）
     store.updatePipeline(run.id, { runner_overrides: null })
@@ -244,7 +252,7 @@ test('fix4: 流水线级 runner_overrides —— 写入 / 清空 / 校验 / 持�
       runner_overrides: { roles: { subset_critic: { kind: 'antigravity' } } },
     })
     assert.deepEqual(store.pipelines.get(run.id)?.runner_overrides, {
-      roles: { subset_critic: { kind: 'antigravity' } },
+      roles: { subset_critic: { kind: 'antigravity', execution_target: 'in_container' } },
     })
 
     // 非法配置：未知 kind / 未知分组 / 未知角色

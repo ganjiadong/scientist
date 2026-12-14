@@ -139,6 +139,10 @@ export interface AgentSessionDbRow {
   runtime_profile: string | null
   workspace_path: string | null
   container_id: string | null
+  /** Phase 2：CLI 原生会话 id（`codex` thread / `claude` session / `dsh` session） */
+  cli_session_id?: string | null
+  /** Phase 2：该 `cli_session_id` 归属的 CLI（切引擎后不复用别的 CLI 的会话文件） */
+  cli_runner_kind?: string | null
   /** Runner 层：会话绑定的执行引擎 JSON（null = 按全局路由解析） */
   runner_config_json?: string | null
   budget_json: string | null
@@ -702,6 +706,10 @@ export class PaperFactoryDb {
     }
     // Runner 层：会话绑定的执行引擎（旧库幂等加列；`null` = 按全局路由解析，默认 codex）
     this.ensureColumn('agent_sessions', 'runner_config_json', 'TEXT')
+    // Phase 2：有状态 CLI 会话（原生 session id + 归属 CLI）；旧库幂等加列
+    this.ensureColumn('agent_sessions', 'cli_session_id', 'TEXT')
+    this.ensureColumn('agent_sessions', 'cli_runner_kind', 'TEXT')
+    this.ensureColumn('pipeline_steps', 'cli_session_id', 'TEXT')
     // Runner 层（可插拔执行引擎）：配置中心的 Runner 绑定（幂等；不动任何既有表）
     //   scope_key = '__default__' | 'group:<group>' | 'role:<role_id>'
     try {
@@ -1732,8 +1740,8 @@ export class PaperFactoryDb {
 
       this.db.prepare('DELETE FROM pipeline_steps WHERE pipeline_id = ?').run(sqlStr(run.id))
       const stepStmt = this.db.prepare(
-        `INSERT INTO pipeline_steps (step_id, pipeline_id, step_index, stage, role_id, role_display_name, llm_profile_name, model, model_source, execution_kind, verdict, output_type, output_summary_json, output_json, conversation_json, duration_ms, created_at, updated_at, prompt_tokens, completion_tokens, cached_tokens, cost_usd)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO pipeline_steps (step_id, pipeline_id, step_index, stage, role_id, role_display_name, llm_profile_name, model, model_source, execution_kind, verdict, output_type, output_summary_json, output_json, conversation_json, duration_ms, created_at, updated_at, prompt_tokens, completion_tokens, cached_tokens, cost_usd, cli_session_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       for (const s of run.steps ?? []) {
         stepStmt.run(
@@ -1759,6 +1767,7 @@ export class PaperFactoryDb {
           sqlNum(s.completion_tokens ?? 0, 0),
           sqlNum(s.cached_tokens ?? 0, 0),
           sqlNum(s.cost_usd ?? 0, 0),
+          sqlOptStr((s as { cli_session_id?: string | null }).cli_session_id ?? null),
         )
       }
 
@@ -2564,8 +2573,9 @@ export class PaperFactoryDb {
         `INSERT OR REPLACE INTO agent_sessions
          (id, pipeline_id, project_id, stage, role_id, node_id, scope_key, attempt_no, parent_session_id,
           mode, status, execution_mode, runtime_profile, workspace_path, container_id, runner_config_json,
+          cli_session_id, cli_runner_kind,
           budget_json, usage_json, turn_count, created_at, updated_at, closed_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         sqlStr(row.id, newLocalId('ags')),
@@ -2584,6 +2594,8 @@ export class PaperFactoryDb {
         sqlOptStr(row.workspace_path ?? null),
         sqlOptStr(row.container_id ?? null),
         sqlOptStr(row.runner_config_json ?? null),
+        sqlOptStr(row.cli_session_id ?? null),
+        sqlOptStr(row.cli_runner_kind ?? null),
         sqlOptStr(row.budget_json ?? null),
         sqlOptStr(row.usage_json ?? null),
         sqlNum(row.turn_count, 0),

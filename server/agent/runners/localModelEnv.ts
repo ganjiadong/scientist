@@ -16,6 +16,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { LlmCallConfig } from '../../llm/types'
+import {
+  getActiveGateway,
+  type GatewayTokenHandle,
+  type GatewayUsage,
+  type LlmGateway,
+} from '../../llm/gateway'
 import type { AgentRunnerKind } from './types'
 
 /** 本地端点几乎都不校验 key；但 Codex / Claude CLI 缺 key 会拒绝启动，所以给占位值 */
@@ -138,6 +144,7 @@ export function buildCodexLocalModelEnv(args: {
 /** Claude Code 的本地模型环境（Anthropic 兼容端点） */
 export function buildClaudeLocalModelEnv(
   cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'api_key' | 'model'>,
+  options: { cliHome?: string | null } = {},
 ): { env: Record<string, string>; keySource: 'endpoint' | 'placeholder' } {
   const apiKey = String(cfg.api_key ?? '').trim()
   const keySource: 'endpoint' | 'placeholder' = apiKey ? 'endpoint' : 'placeholder'
@@ -149,6 +156,9 @@ export function buildClaudeLocalModelEnv(
     PF_LLM_BASE_URL: String(cfg.base_url ?? ''),
     PF_LLM_MODEL: String(cfg.model ?? ''),
   }
+  // Phase 2：持久化 CLI Home（`<workspace>/.pf/sessions/<id>/cli_home/claude_code`）
+  const home = String(options.cliHome ?? '').trim()
+  if (home) env.CLAUDE_CONFIG_DIR = home
   return { env, keySource }
 }
 
@@ -179,21 +189,31 @@ export interface CreateRunnerEnvArgs {
   /** 临时目录父目录（测试注入；缺省 os.tmpdir()） */
   tempRoot?: string
   /**
-   * 覆盖注入的 base_url（`in_container` 模式会传改写后的 `host.docker.internal` 地址）。
+   * 覆盖注入的 base_url（`in_container` 模式会传改写后的 `host.docker.internal` 地址；
+   * 网关就绪时会传网关地址）。
    * 缺省 = `cfg.base_url`。
    */
   baseUrlOverride?: string
   /**
-   * Codex 的 `CODEX_HOME` 在 CLI 视角下的路径（`in_container` 时是 `/workspace/.pf/tmp/...`）。
+   * 覆盖注入的 api_key（**Phase 2 网关**：这里传 `pf_gw_...` 一次令牌，
+   * 真实上游 key 只留在宿主进程）。缺省 = `cfg.api_key`。
+   */
+  apiKeyOverride?: string
+  /**
+   * Codex 的 `CODEX_HOME` 在 CLI 视角下的路径（容器内是 `/workspace/.pf/...`）。
    * 缺省 = 临时目录的宿主路径。
    */
   codexHomeForCli?: string
+  /** Phase 2：持久化 CLI Home（claude `CLAUDE_CONFIG_DIR` / dsh `DSH_HOME`） */
+  cliHomeForCli?: string
+  /** Phase 2：会话级持久化 Home —— 跑完**不删**（保留 CLI 原生会话文件） */
+  keepTempDir?: boolean
 }
-
 /** DeepSeek Harness / Antigravity 的厂商前缀注入（键名 `<VENDOR>_API_KEY / _BASE_URL / _MODEL`） */
 export function buildVendorLocalModelEnv(
   vendor: 'deepseek' | 'antigravity',
   cfg: Pick<LlmCallConfig, 'provider' | 'base_url' | 'api_key' | 'model'>,
+  options: { cliHome?: string | null } = {},
 ): { env: Record<string, string>; keySource: 'endpoint' | 'placeholder' } {
   const prefix = vendor.toUpperCase()
   const apiKey = String(cfg.api_key ?? '').trim()
@@ -211,6 +231,9 @@ export function buildVendorLocalModelEnv(
     OPENAI_BASE_URL: baseUrl,
     OPENAI_API_KEY: resolved,
   }
+  // Phase 2：持久化 CLI Home（dsh 的原生会话文件放在这里）
+  const home = String(options.cliHome ?? '').trim()
+  if (home) env.DSH_HOME = home
   return { env, keySource }
 }
 
@@ -222,9 +245,10 @@ export function buildVendorLocalModelEnv(
 export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Promise<LocalModelEnvResult> {
   const kind = args.kind
   const effectiveBaseUrl = String(args.baseUrlOverride ?? args.cfg.base_url ?? '')
-  const effectiveCfg = { ...args.cfg, base_url: effectiveBaseUrl }
+  const effectiveApiKey = String(args.apiKeyOverride ?? args.cfg.api_key ?? '')
+  const effectiveCfg = { ...args.cfg, base_url: effectiveBaseUrl, api_key: effectiveApiKey }
   const localEndpoint = isLocalEndpoint(effectiveBaseUrl)
-
+  const keepTempDir = args.keepTempDir === true
   if (kind === 'codex') {
     const built = buildCodexLocalModelEnv({
       cfg: effectiveCfg,
@@ -237,6 +261,7 @@ export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Prom
       env,
       tempDir: built.tempDir,
       cleanup: async () => {
+        if (keepTempDir) return
         try {
           fs.rmSync(built.tempDir, { recursive: true, force: true })
         } catch {
@@ -256,9 +281,9 @@ export async function createRunnerLocalModelEnv(args: CreateRunnerEnvArgs): Prom
 
   const built =
     kind === 'claude_code'
-      ? buildClaudeLocalModelEnv(effectiveCfg)
+      ? buildClaudeLocalModelEnv(effectiveCfg, { cliHome: args.cliHomeForCli })
       : kind === 'dsh'
-        ? buildVendorLocalModelEnv('deepseek', effectiveCfg)
+        ? buildVendorLocalModelEnv('deepseek', effectiveCfg, { cliHome: args.cliHomeForCli })
         : kind === 'antigravity'
           ? buildVendorLocalModelEnv('antigravity', effectiveCfg)
           : buildCustomCliLocalModelEnv(effectiveCfg)
@@ -296,4 +321,59 @@ export function describeRunnerEnv(env: Record<string, string>): Array<{ key: str
   return Object.keys(env)
     .sort()
     .map((key) => ({ key, value: SECRET_ENV_PATTERN.test(key) ? redactSecret(env[key]) : String(env[key]) }))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2：统一 LLM 网关租约（容器零密钥暴露）
+// ---------------------------------------------------------------------------
+
+/** CLI 视角的网关接入信息（**只有 `pf_gw_` 令牌，没有真实上游 key**） */
+export interface RunnerGatewayLease {
+  /** CLI 要写的 `base_url`（`in_container` 时是 `host.docker.internal`） */
+  base_url: string
+  /** CLI 要写的 `api_key` / `ANTHROPIC_AUTH_TOKEN`（= `pf_gw_...`） */
+  api_key: string
+  token: string
+  /** 网关累计计量（turn 结束后合并进 `AgentStepResult.usage`） */
+  usage: () => GatewayUsage
+  /** 吊销令牌（幂等，`finally` 调用） */
+  revoke: () => void
+}
+
+/**
+ * 为一次 step / turn 申请网关租约。
+ * 网关未启动（离线单测 / 未接线）时返回 `null`，Runner 继续走「直连端点」老路径。
+ */
+export function leaseRunnerGateway(args: {
+  cfg: LlmCallConfig
+  inContainer: boolean
+  sessionId?: string | null
+  runId?: string | null
+  stepId?: string | null
+  maxTokensBudget?: number | null
+  gateway?: LlmGateway | null
+}): RunnerGatewayLease | null {
+  const gateway = args.gateway ?? getActiveGateway()
+  if (!gateway) return null
+  const baseUrl = String(args.cfg.base_url ?? '').trim()
+  if (!baseUrl) return null
+  let handle: GatewayTokenHandle
+  try {
+    handle = gateway.issueSessionToken({
+      sessionId: args.sessionId ?? null,
+      runId: args.runId ?? null,
+      stepId: args.stepId ?? null,
+      profile: { ...args.cfg, base_url: baseUrl },
+      maxTokensBudget: args.maxTokensBudget ?? null,
+    })
+  } catch {
+    return null
+  }
+  return {
+    base_url: gateway.baseUrl(args.inContainer),
+    api_key: handle.token,
+    token: handle.token,
+    usage: handle.usage,
+    revoke: handle.revoke,
+  }
 }

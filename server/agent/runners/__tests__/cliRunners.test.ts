@@ -167,7 +167,7 @@ test('cliRunners: Codex JSONL 流 → 事件 / tool_calls / usage + result.json 
       onEvent: (event) => events.push(event),
       onToken: (chunk) => tokens.push(chunk),
     })
-    const result = await codexRunner.run(input, { kind: 'codex', binary: mockBinary(script, 'codex') })
+    const result = await codexRunner.run(input, { kind: 'codex', execution_target: 'host_workspace', binary: mockBinary(script, 'codex') })
 
     assert.equal(result.finished, true, `应成功交付（error=${result.error?.message ?? 'none'}）`)
     assert.equal(result.finalPayload?.summary, '来自 mock codex')
@@ -227,7 +227,7 @@ test('cliRunners: 只读角色 → Codex --sandbox read-only / Claude --allowedT
         output_schema: SCHEMA,
       },
     })
-    const result = await codexRunner.run(input, { kind: 'codex', binary: mockBinary(script, 'codex') })
+    const result = await codexRunner.run(input, { kind: 'codex', execution_target: 'host_workspace', binary: mockBinary(script, 'codex') })
     assert.equal(result.finished, true)
     const argv = readArgv(temp)
     assert.equal(argv[argv.indexOf('--sandbox') + 1], 'read-only')
@@ -244,6 +244,7 @@ test('cliRunners: Claude Code stream-json → usage 提取 + 最终文本 + tool
     const input = makeInput(temp, { onEvent: (event) => events.push(event) })
     const result = await claudeCodeRunner.run(input, {
       kind: 'claude_code',
+      execution_target: 'host_workspace',
       binary: mockBinary(script, 'claude'),
     })
 
@@ -287,6 +288,7 @@ test('cliRunners: Custom CLI 命令模板占位符 + 流式 stdout/stderr', asyn
 
     const result = await customCliRunner.run(input, {
       kind: 'custom_cli',
+      execution_target: 'host_workspace',
       command_template: template,
     })
     assert.equal(result.finished, true, `应成功交付（error=${result.error?.message ?? 'none'}）`)
@@ -309,7 +311,7 @@ test('cliRunners: AbortSignal 取消 → 优雅终止并返回 aborted', async (
     const controller = new AbortController()
     const input = makeInput(temp, { signal: controller.signal })
     const started = Date.now()
-    const pending = codexRunner.run(input, { kind: 'codex', binary: mockBinary(script, 'sleep') })
+    const pending = codexRunner.run(input, { kind: 'codex', execution_target: 'host_workspace', binary: mockBinary(script, 'sleep') })
     setTimeout(() => controller.abort(), 200)
     const result = await pending
     const elapsed = Date.now() - started
@@ -337,7 +339,7 @@ test('cliRunners: 墙钟超时 → budget / wall_clock（与内置循环的预�
         goalContinuationMax: 0,
       },
     })
-    const result = await codexRunner.run(input, { kind: 'codex', binary: mockBinary(script, 'sleep') })
+    const result = await codexRunner.run(input, { kind: 'codex', execution_target: 'host_workspace', binary: mockBinary(script, 'sleep') })
     assert.equal(result.finished, false)
     assert.equal(result.error?.kind, 'budget')
     assert.equal(result.error?.budget_stop?.key, 'wall_clock')
@@ -352,6 +354,7 @@ test('cliRunners: 二进制不存在 → 标准失败结果（不抛异常）', 
     const input = makeInput(temp)
     const result = await codexRunner.run(input, {
       kind: 'codex',
+      execution_target: 'host_workspace',
       binary: path.join(temp.root, 'definitely-not-here.sh'),
     })
     assert.equal(result.finished, false)

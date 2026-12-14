@@ -119,6 +119,7 @@ test('vendorRunners: DeepSeek Harness JSONL 事件流 + DEEPSEEK_* 环境注入 
     const input = makeInput(temp, { onEvent: (event) => events.push(event) })
     const result = await dshRunner.run(input, {
       kind: 'dsh',
+      execution_target: 'host_workspace',
       binary: mockBinary(script, 'json'),
     })
 
@@ -155,6 +156,7 @@ test('vendorRunners: Antigravity JSONL + ANTIGRAVITY_* 注入；无 result.json 
     const jsonInput = makeInput(temp)
     const jsonResult = await antigravityRunner.run(jsonInput, {
       kind: 'antigravity',
+      execution_target: 'host_workspace',
       binary: mockBinary(script, 'json'),
     })
     assert.equal(jsonResult.finished, true, `应成功交付（error=${jsonResult.error?.message ?? 'none'}）`)
@@ -170,6 +172,7 @@ test('vendorRunners: Antigravity JSONL + ANTIGRAVITY_* 注入；无 result.json 
     const plainInput = makeInput(temp)
     const plainResult = await antigravityRunner.run(plainInput, {
       kind: 'antigravity',
+      execution_target: 'host_workspace',
       binary: mockBinary(script, 'plain'),
     })
     assert.equal(plainResult.finished, true, `应成功交付（error=${plainResult.error?.message ?? 'none'}）`)
@@ -194,6 +197,7 @@ test('vendorRunners: 有 api_key 时注入真实值（日志/错误消息不外�
     })
     const result = await dshRunner.run(input, {
       kind: 'dsh',
+      execution_target: 'host_workspace',
       binary: mockBinary(script, 'json'),
     })
     assert.equal(result.finished, true)

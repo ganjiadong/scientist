@@ -107,12 +107,21 @@ if [[ "${USE_HOST_NODE}" -eq 1 ]]; then
   HOST_NODE="$(command -v node || true)"
   [[ -n "${HOST_NODE}" ]] || fail "宿主机没有 node：请先安装 Node.js，或去掉 --use-host-node 让脚本下载便携版"
   mkdir -p "${NODE_DIR}/bin"
-  ln -sf "${HOST_NODE}" "${NODE_DIR}/bin/node"
+  # 必须**拷贝真实二进制**：软链指向宿主绝对路径，容器内只读挂载 <TOOLING_DIR> 后必然断链
+  # （宿主机 `/usr/bin/node` 在容器里通常不存在，或指向另一份 node）。
+  HOST_NODE="$(readlink -f "${HOST_NODE}" 2>/dev/null || echo "${HOST_NODE}")"
+  cp -fL "${HOST_NODE}" "${NODE_DIR}/bin/node"
+  chmod +x "${NODE_DIR}/bin/node"
   HOST_NPM="$(command -v npm || true)"
   if [[ -n "${HOST_NPM}" ]]; then
-    ln -sf "${HOST_NPM}" "${NODE_DIR}/bin/npm"
+    HOST_NPM="$(readlink -f "${HOST_NPM}" 2>/dev/null || echo "${HOST_NPM}")"
+    cp -fL "${HOST_NPM}" "${NODE_DIR}/bin/npm"
+    chmod +x "${NODE_DIR}/bin/npm"
   fi
-  log "复用宿主机 node: ${HOST_NODE}${HOST_NPM:+（npm: ${HOST_NPM}）}"
+  log "复用宿主机 node（已拷贝真实二进制）: ${HOST_NODE}${HOST_NPM:+（npm: ${HOST_NPM}）}"
+  log "⚠️  --use-host-node 拷的是宿主机那份 node 二进制：若宿主机与容器镜像的 glibc 差异较大"
+  log "    （例如宿主 Ubuntu 24.04 / 容器 CentOS 7 或 Alpine/musl），容器内可能报 GLIBC_x.y not found。"
+  log "    这种情况请去掉 --use-host-node 重新运行，改用便携版 Node（官方构建，兼容面更宽）。"
 elif [[ -x "${NODE_DIR}/bin/node" ]]; then
   log "便携版 Node 已存在: $("${NODE_DIR}/bin/node" --version 2>/dev/null || echo unknown)"
 else
@@ -190,8 +199,13 @@ if [ ! -e "\${ENTRY}" ]; then
   # 容器内挂载点固定为 /opt/pf-tools
   ENTRY="/opt/pf-tools/npm-global/bin/${name}"
 fi
-if [ -n "\${NODE}" ]; then
-  exec "\${NODE}" "\${ENTRY}" "\$@"
+# 入口判定：只有「#! 文本脚本」才需要我们用便携版 node 去执行；
+# 原生 ELF/PE 二进制直接 exec（否则会把二进制当 JS 喂给 node 而报 SyntaxError）。
+if [ -n "\${NODE}" ] && [ -f "\${ENTRY}" ]; then
+  FIRST_TWO=\$(head -c 2 "\${ENTRY}" 2>/dev/null || true)
+  if [ "\${FIRST_TWO}" = "#!" ]; then
+    exec "\${NODE}" "\${ENTRY}" "\$@"
+  fi
 fi
 exec "\${ENTRY}" "\$@"
 EOF

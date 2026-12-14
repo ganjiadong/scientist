@@ -150,6 +150,66 @@ npm run acceptance:runners -- --smoke --runner claude_code --target host_workspa
 
 断言内容：步骤成功产出结构化结果（非 simulation）且落库、流水线事件里出现 `runner_selected`（记录 `runner_kind` / `runner_source` / `runner_model`），结束后自动删除临时项目与临时脚本（`--keep` 时保留）。真机模式额外打印耗时、token 用量与结果校验状态。
 
+### Phase 2：统一 LLM 网关（容器零密钥暴露）
+
+以前每个 `claude_code` 步骤都要临时起一个随机端口的 OpenAI→Anthropic 桥接，真实上游 `api_key` 还经
+`docker exec -e` 传进容器。现在是**平台级常驻网关**（`server/llm/gateway.ts`，随服务启动，零新增依赖）：
+
+```text
+CLI 子进程 ──(pf_gw_xxx)──▶ 本机网关 ──(真实 api_key)──▶ 上游 vLLM / Ollama / OpenAI / Anthropic
+```
+
+- **双协议入口**：OpenAI `POST /v1/chat/completions`、`/v1/responses`、`GET /v1/models`；
+  Anthropic `POST /v1/messages`（上游是 OpenAI 兼容时自动走协议桥接，上游是 Anthropic 时直接透传）。
+- **零密钥暴露**：容器 / CLI 只拿到一次性 `pf_gw_<random>` 令牌（`Authorization: Bearer` 或 `x-api-key`），
+  真实 `api_key` 只留在宿主进程内存里；令牌在 step / turn 结束时 `revoke()`，之后一律 `401`。
+- **单一真相计量**：token 用量从上游响应的 `usage`（含 SSE 尾块）精确统计，优先于 CLI stdout 估算；
+  配置了 `maxTokensBudget` 时超限直接 `429 budget_exceeded`，跨所有 CLI 统一熔断。
+- **地址**：`host_workspace` → `http://127.0.0.1:<port>`；`in_container` → `http://host.docker.internal:<port>`。
+  端口由 `PAPER_FACTORY_GATEWAY_PORT` 决定（默认 `0` = 自动分配）。
+- **回落**：网关没起来（或离线单测）时，Runner 自动回到「直连端点 / 本步骤独占桥接」的老路径，行为不变。
+
+### Phase 2：有状态 CLI 会话（原生 `resume`）
+
+CLI 不再每个 turn 都冷启动：
+
+- **捕获**：`codex` 从 `thread.started` 取 `thread_id`，`claude` 从 `system` / `result` 取 `session_id`，
+  `dsh` 从输出帧取 `session_id`，都落库到 `agent_sessions.cli_session_id` + `cli_runner_kind`；
+- **续接**：下一 turn 自动追加 `codex exec resume <thread>` / `claude --resume <id>` / `dsh --resume <id>`；
+- **降级**：会话文件丢失（"no such thread" 等）时自动开新会话并打日志，不会卡住；
+- **持久化 CLI Home**：`<workspace>/.pf/sessions/<session_id>/cli_home/<runner_kind>`（`CODEX_HOME` /
+  `CLAUDE_CONFIG_DIR` / `DSH_HOME`），跑完**不删**，容器内即 `/workspace/.pf/sessions/...`；
+  里面只有网关令牌占位，不含真实上游密钥。
+
+### Phase 2：跨 CLI 热切换 + Handoff Digest
+
+```bash
+# 只在会话空闲时允许（running → 409，先 interrupt 或等它跑完）
+curl -X PATCH /api/v1/agent-sessions/<id>/runner \
+  -H 'content-type: application/json' \
+  -d '{"runner_kind":"claude_code","execution_target":"in_container"}'
+```
+
+切换时：清空旧 `cli_session_id` → 生成 **Handoff Digest**（会话目标 + 最近 N 轮摘要 + `git status --short`
+/ `git diff --stat`）→ 写入 transcript（新 CLI 的下一轮 `historySeed` 自带「前情提要」）→ 发布
+`runner_switched` 事件。这样 `codex → claude_code` 不会把已完成的实验重做一遍。
+
+### Phase 2：UCIP 交互事件与优雅中断
+
+各 CLI 的流式输出被归一化成 **UCIP**（`server/agent/runners/ucip.ts`），经 WebSocket `event` 帧下发，
+前端可渲染 CLI 原生块级界面：`cli.turn.started` / `cli.thinking.delta` / `cli.plan.updated` /
+`cli.tool.exec.started|output|finished` / `cli.file.diff` / `cli.approval.requested|resolved` /
+`cli.assistant.delta|completed` / `cli.turn.usage` / `cli.turn.completed`。
+高频增量（thinking / assistant delta / exec output）**只广播、不进断线回放缓冲**，结构化事件保留在环缓冲里，
+`from_seq` 可回放。
+
+```bash
+# 会话级优雅中断：向 CLI 子进程发 SIGINT（宽限 4s 后 SIGTERM），turn 收口回 idle 并保留 cli_session_id
+curl -X POST /api/v1/agent-sessions/<id>/interrupt
+```
+
+和 `stop` 的区别：`interrupt` **不关会话**，用户补一句话就能接着聊（CLI 原生会话仍在）。
+
 ---
 
 ## 安全模型

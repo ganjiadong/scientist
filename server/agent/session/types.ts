@@ -92,6 +92,10 @@ export interface AgentSessionRecord {
   container_id: string | null
   /** Runner 层：本会话绑定的执行引擎（null = 按全局路由解析；默认 codex） */
   runner_config?: AgentRunnerConfig | null
+  /** Phase 2：CLI 原生会话 id（`codex` thread / `claude` session / `dsh` session）；跨 turn 续接用 */
+  cli_session_id?: string | null
+  /** Phase 2：该 `cli_session_id` 归属的 CLI（切引擎后不回填给别的 CLI） */
+  cli_runner_kind?: string | null
   budget: SessionBudget | null
   usage: SessionUsage
   turn_count: number
@@ -150,6 +154,10 @@ export interface AgentSessionEvent {
     | 'session_rejected'
     | 'message_appended'
     | 'error'
+    /** Phase 2：跨 CLI 热切换（`PATCH /:id/runner`），payload 带 handoff 摘要 */
+    | 'runner_switched'
+    /** Phase 2：会话级优雅中断（`POST /:id/interrupt`，向 CLI 子进程发 SIGINT） */
+    | 'session_interrupted'
   session_id: string
   at: string
   payload?: Record<string, unknown>

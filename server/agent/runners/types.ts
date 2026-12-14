@@ -210,7 +210,16 @@ export function normalizeRunnerConfig(
   const kind = normalizeRunnerKind(source.kind) ?? fallbackKind
   const target = source.execution_target
   const sandbox = source.sandbox
-  const config: AgentRunnerConfig = { kind }
+  /**
+   * 缺省 `execution_target` 的口径（Phase 2 统一）：**跟随 fallback 的配置**
+   * （缺省 fallback 就是 `DEFAULT_AGENT_RUNNER_CONFIG`），不再硬编码回落 `host_workspace`。
+   */
+  const fallbackTarget: AgentRunnerExecutionTarget =
+    typeof fallback.execution_target === 'string' &&
+    (AGENT_RUNNER_EXECUTION_TARGETS as readonly string[]).includes(fallback.execution_target)
+      ? fallback.execution_target
+      : (DEFAULT_AGENT_RUNNER_CONFIG.execution_target ?? 'host_workspace')
+  const config: AgentRunnerConfig = { kind, execution_target: fallbackTarget }
   if (
     typeof target === 'string' &&
     (AGENT_RUNNER_EXECUTION_TARGETS as readonly string[]).includes(target)

@@ -225,3 +225,32 @@ test('dockerRuntime: docker run 参数带工具链只读挂载，且不破坏既
     fs.rmSync(tooling, { recursive: true, force: true })
   }
 })
+
+// ---------------------------------------------------------------------------
+// Phase 1 审查修复（setup-tooling.sh 脚本契约）
+// ---------------------------------------------------------------------------
+
+/** 读脚本源码（相对仓库根；测试从 server/agent/runners/__tests__ 出发） */
+function setupToolingScript(): string {
+  const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..', '..')
+  return fs.readFileSync(path.join(repoRoot, 'scripts', 'setup-tooling.sh'), 'utf8')
+}
+
+test('setup-tooling.sh: --use-host-node 拷贝真实二进制（不再用宿主机绝对路径软链）', () => {
+  const script = setupToolingScript()
+  // 软链在容器里会断链：必须是实打实的拷贝，且用 -L 解引用
+  assert.match(script, /cp -fL "\$\{HOST_NODE\}" "\$\{NODE_DIR\}\/bin\/node"/)
+  assert.match(script, /readlink -f/)
+  assert.equal(/ln -sf "\$\{HOST_NODE\}"/.test(script), false, '不得再用软链指向宿主机 node')
+  // 宿主机 / 容器 glibc 差异要给出提示（别让用户默默踩坑）
+  assert.match(script, /glibc/)
+})
+
+test('setup-tooling.sh: npm wrapper 先判 shebang，ELF 入口直接 exec（不硬塞 node）', () => {
+  const script = setupToolingScript()
+  assert.match(script, /FIRST_TWO=/)
+  assert.match(script, /head -c 2/)
+  assert.match(script, /" = "#!"/, 'shebang 判定：只有 #! 文本脚本才用 node 执行')
+  assert.match(script, /exec .*NODE.*ENTRY/, 'shebang 脚本：node 执行入口')
+  assert.match(script, /exec .*ENTRY.*@/, 'ELF 入口：直接 exec 二进制')
+})

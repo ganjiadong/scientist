@@ -23,7 +23,7 @@ import { probeBinaryVersion } from './childProcess'
 import { buildCliStepResult, emptyUsage } from './cliOutcome'
 import { finalizeCliStep } from './cliFinalize'
 import { prepareCliRun } from './cliRun'
-import { createRunnerLocalModelEnv, scrubSecrets } from './localModelEnv'
+import { createRunnerLocalModelEnv, leaseRunnerGateway, scrubSecrets } from './localModelEnv'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
 import type { AgentRunner, AgentRunnerConfig, RunnerProbeResult } from './types'
 import { RUNNER_DISPLAY_NAMES, resolveSandboxModeForRole } from './types'
@@ -158,6 +158,19 @@ export const customCliRunner: AgentRunner = {
       /* ignore */
     }
 
+    // Phase 2：网关已启动时，custom_cli 也只拿到 pf_gw_ 令牌（真实 key 不出宿主）
+    const lease = leaseRunnerGateway({
+      cfg: input.cfg,
+      inContainer: ctx.inContainer,
+      sessionId: input.sessionId,
+      runId: input.run.run_id,
+      stepId: stepKey,
+      maxTokensBudget: input.goal?.token_budget
+        ? Math.max(0, input.goal.token_budget - (input.goal.tokens_used ?? 0))
+        : null,
+    })
+    // 模板里的 {{base_url}} 也要指向网关（否则容器内程序会绕过网关、又没有真实 key 可用）
+    const effectiveBaseUrl = lease?.base_url ?? ctx.effectiveBaseUrl
     const values = (viewPaths: typeof paths) => ({
       prompt_file: viewPaths.promptPath,
       output_file: viewPaths.resultPath,
@@ -165,7 +178,7 @@ export const customCliRunner: AgentRunner = {
       output_file_rel: viewPaths.relativeResultPath,
       cwd: ctx.inContainer ? '/workspace' : ctx.workspaceRoot,
       model: String(input.cfg.model ?? ''),
-      base_url: String(ctx.effectiveBaseUrl ?? ''),
+      base_url: String(effectiveBaseUrl ?? ''),
       provider: String(input.cfg.provider ?? ''),
       role_id: input.role.role_id,
       run_id: input.run.run_id,
@@ -176,7 +189,8 @@ export const customCliRunner: AgentRunner = {
     const localEnv = await createRunnerLocalModelEnv({
       kind: 'custom_cli',
       cfg: input.cfg,
-      baseUrlOverride: ctx.effectiveBaseUrl,
+      baseUrlOverride: effectiveBaseUrl,
+      ...(lease ? { apiKeyOverride: lease.api_key } : {}),
     })
     try {
       const injectedEnv = {
@@ -240,6 +254,8 @@ export const customCliRunner: AgentRunner = {
         secrets: [input.cfg.api_key],
       })
     } finally {
+      // Phase 2：吊销本次 step 的网关令牌（幂等）
+      lease?.revoke()
       await localEnv.cleanup()
       ctx.cleanup()
     }

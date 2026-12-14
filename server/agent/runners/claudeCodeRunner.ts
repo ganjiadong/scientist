@@ -6,9 +6,13 @@
  * - 只读角色 → `--allowedTools Read,Grep,Glob`，且 Prompt 层明确禁止写文件（含 `result.json`）；
  * - 写角色 → `--permission-mode bypassPermissions`（非交互不卡在确认提示上）。
  *
- * 本地模型：Claude 只认 Anthropic Messages 协议。若角色的端点本身就是 Anthropic 兼容
- * （`provider` 含 `anthropic`），直接透传 `ANTHROPIC_BASE_URL`；否则**自动起一个本步骤独占的
- * OpenAI→Anthropic 桥接**（`anthropicBridge.ts`，随机端口 + 一次性 token，`finally` 关闭）。
+ * 协议适配（三级回落）：
+ * 1. **统一网关**已启动 → `ANTHROPIC_BASE_URL` 指向本地网关 + `pf_gw_` 令牌（真实 key 不出宿主）；
+ * 2. 网关未启动且端点是 OpenAI 兼容 → 本步骤独占的 OpenAI→Anthropic 桥接（`anthropicBridge.ts`）；
+ * 3. 端点本身就是 Anthropic 兼容 → 直接透传。
+ *
+ * Phase 2 有状态会话：从 `system` / `result` 帧捕获 `session_id`，下一 turn 追加 `--resume <id>`
+ * （续接失败自动降级为新会话）。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -16,11 +20,29 @@ import type { LlmUsage } from '../../llm/types'
 import type { AgentEvent, AgentStepInput, AgentStepResult, ToolCallRecord } from '../types'
 import { startAnthropicBridge, type AnthropicBridgeHandle } from './anthropicBridge'
 import { probeBinaryVersion, splitBinaryArgs } from './childProcess'
-import { addUsage, buildCliStepResult, emptyUsage, pickUsageFrom } from './cliOutcome'
+import {
+  addUsage,
+  buildCliStepResult,
+  emptyUsage,
+  looksLikeResumeFailure,
+  pickUsageFrom,
+  requestedCliSessionId,
+} from './cliOutcome'
 import { finalizeCliStep } from './cliFinalize'
-import { buildClaudeLocalModelEnv, scrubSecrets } from './localModelEnv'
+import {
+  buildClaudeLocalModelEnv,
+  leaseRunnerGateway,
+  scrubSecrets,
+  type RunnerGatewayLease,
+} from './localModelEnv'
 import { prepareCliRun } from './cliRun'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
+import {
+  UcipChannel,
+  fileDiffFromClaudeTool,
+  planFromClaudeTodoWrite,
+  thinkingFromClaudeBlock,
+} from './ucip'
 import type { AgentRunner, AgentRunnerConfig, RunnerProbeResult } from './types'
 import { RUNNER_DISPLAY_NAMES, resolveSandboxModeForRole } from './types'
 
@@ -32,11 +54,15 @@ export interface ClaudeArgsInput {
   model?: string
   readOnly: boolean
   extraArgs?: string[]
+  /** Phase 2：续接既有会话（`--resume <session_id>`） */
+  resumeSessionId?: string | null
 }
 
 /** `claude -p --output-format stream-json --verbose ...`（导出供测试断言） */
 export function buildClaudeArgs(args: ClaudeArgsInput): string[] {
   const argv = ['-p', '--output-format', 'stream-json', '--verbose']
+  const resume = String(args.resumeSessionId ?? '').trim()
+  if (resume) argv.push('--resume', resume)
   if (args.model) argv.push('--model', args.model)
   if (args.readOnly) {
     argv.push('--allowedTools', CLAUDE_READ_ONLY_TOOLS)
@@ -69,10 +95,29 @@ export interface ClaudeAccumulator {
   toolCalls: ToolCallRecord[]
   /** tool_use id → 名字（`user` 消息里的 tool_result 靠它回填） */
   pendingTools: Map<string, string>
+  /** 已按 shell 处理过的 tool_use id（tool_result 时补 `cli.tool.exec.finished`） */
+  execCallIds: Set<string>
+  /** Phase 2：Claude Code 原生 session id（`--resume <id>` 用） */
+  cliSessionId: string | null
 }
 
 export function createClaudeAccumulator(): ClaudeAccumulator {
-  return { finalText: '', usage: emptyUsage(), turns: 0, toolCalls: [], pendingTools: new Map() }
+  return {
+    finalText: '',
+    usage: emptyUsage(),
+    turns: 0,
+    toolCalls: [],
+    pendingTools: new Map(),
+    execCallIds: new Set(),
+    cliSessionId: null,
+  }
+}
+
+/** 逐行消费的接线（全部可选：老调用点只传 `onEvent`/`onToken`） */
+export interface ClaudeConsumeHooks {
+  onEvent?: (event: AgentEvent) => void
+  onToken?: (text: string) => void
+  ucip?: UcipChannel
 }
 
 let claudeCallSeq = 0
@@ -88,21 +133,49 @@ function contentBlocks(message: unknown): Array<Record<string, unknown>> {
   return content.filter((block): block is Record<string, unknown> => Boolean(block) && typeof block === 'object')
 }
 
+function asText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    return value
+      .map((part) => {
+        if (typeof part === 'string') return part
+        if (part && typeof part === 'object') {
+          const text = (part as { text?: unknown }).text
+          if (typeof text === 'string') return text
+        }
+        return ''
+      })
+      .filter((part) => part.length > 0)
+      .join('\n')
+  }
+  return ''
+}
+
+/** `Bash` 工具的 shell 命令（`{ command }`） */
+function shellCommandOf(input: unknown): string {
+  if (!input || typeof input !== 'object') return ''
+  const args = input as Record<string, unknown>
+  return asText(args.command) || asText(args.cmd) || ''
+}
+
 /**
  * 逐行消费 Claude Code 的 `stream-json`（导出供离线测试）：
- * - `assistant` 的 text 块 → `onToken` / finalText；`tool_use` 块 → `tool_call_started`；
- * - `user` 的 `tool_result` → `tool_call_finished`；
+ * - `system` / `result` → 捕获 `session_id`；
+ * - `assistant` 的 text/thinking 块 → `onToken` / UCIP delta / thinking；
+ *   `tool_use` → `tool_call_started` + UCIP（Bash → exec，TodoWrite → plan，Edit/Write → diff）；
+ * - `user` 的 `tool_result` → `tool_call_finished` + UCIP exec finished；
  * - `result` → 最终文本 + usage（`total_cost_usd` 等字段忽略，成本由宿主按 token 计）。
  */
 export function consumeClaudeJsonLine(
   line: string,
   acc: ClaudeAccumulator,
-  hooks: { onEvent?: (event: AgentEvent) => void; onToken?: (text: string) => void },
+  hooks: ClaudeConsumeHooks,
 ): void {
   const trimmed = String(line ?? '').trim()
   if (!trimmed) return
   if (!trimmed.startsWith('{')) {
     hooks.onToken?.(trimmed + '\n')
+    hooks.ucip?.assistantDelta(trimmed + '\n')
     return
   }
   let parsed: unknown
@@ -110,11 +183,16 @@ export function consumeClaudeJsonLine(
     parsed = JSON.parse(trimmed)
   } catch {
     hooks.onToken?.(trimmed + '\n')
+    hooks.ucip?.assistantDelta(trimmed + '\n')
     return
   }
   if (!parsed || typeof parsed !== 'object') return
   const event = parsed as Record<string, unknown>
   const type = String(event.type ?? '')
+
+  // Phase 2：会话 id（`system` / `result` / 任意帧上的 session_id 都认）
+  const frameSessionId = String(event.session_id ?? '').trim()
+  if (frameSessionId) acc.cliSessionId = frameSessionId
 
   if (type === 'system') return
 
@@ -129,6 +207,12 @@ export function consumeClaudeJsonLine(
       if (blockType === 'text' && typeof block.text === 'string' && block.text.trim()) {
         acc.finalText = block.text
         hooks.onToken?.(block.text)
+        hooks.ucip?.assistantDelta(block.text)
+        continue
+      }
+      if (blockType === 'thinking' || blockType === 'redacted_thinking') {
+        const thinking = thinkingFromClaudeBlock(block)
+        if (thinking) hooks.ucip?.thinking(thinking)
         continue
       }
       if (blockType === 'tool_use') {
@@ -141,6 +225,19 @@ export function consumeClaudeJsonLine(
           name,
           args_preview: JSON.stringify(block.input ?? {}).slice(0, 200),
         })
+        if (name === 'TodoWrite') {
+          const plan = planFromClaudeTodoWrite(block.input)
+          if (plan) hooks.ucip?.plan(plan)
+        }
+        const diff = fileDiffFromClaudeTool(name, block.input)
+        if (diff) {
+          hooks.ucip?.fileDiff({ callId, path: diff.path, action: diff.action, diff: diff.diff ?? null })
+        }
+        if (name === 'Bash' || name === 'BashOutput') {
+          acc.execCallIds.add(callId)
+          const command = shellCommandOf(block.input)
+          if (command) hooks.ucip?.execStarted({ callId, command })
+        }
       }
     }
     return
@@ -152,6 +249,12 @@ export function consumeClaudeJsonLine(
       const callId = String(block.tool_use_id ?? nextCallId())
       const name = acc.pendingTools.get(callId) ?? 'tool'
       const isError = Boolean(block.is_error)
+      const output = asText(block.content)
+      if (acc.execCallIds.has(callId)) {
+        if (output) hooks.ucip?.execOutput({ callId, stream: 'stdout', chunk: output })
+        hooks.ucip?.execFinished({ callId, exitCode: isError ? 1 : 0, ok: !isError })
+        acc.execCallIds.delete(callId)
+      }
       hooks.onEvent?.({
         type: 'tool_call_finished',
         call_id: callId,
@@ -190,6 +293,7 @@ export function consumeClaudeJsonLine(
   if (typeof event.text === 'string' && event.text.trim()) {
     acc.finalText = event.text
     hooks.onToken?.(event.text)
+    hooks.ucip?.assistantDelta(event.text)
   }
 }
 
@@ -198,6 +302,27 @@ function containerBinaryName(binary: string | undefined, fallback: string): stri
   const first = splitBinaryArgs(binary, fallback)[0] ?? fallback
   const base = path.basename(first.replace(/\\/g, '/'))
   return base || fallback
+}
+
+/** 网关精确计量优先于 CLI stdout 估算 */
+function mergeUsage(cliUsage: LlmUsage, lease: RunnerGatewayLease | null): {
+  usage: LlmUsage
+  source: 'gateway' | 'cli'
+  cached: number
+} {
+  const gatewayUsage = lease?.usage()
+  if (gatewayUsage && gatewayUsage.requests_count > 0) {
+    return {
+      usage: {
+        input_tokens: gatewayUsage.input_tokens,
+        output_tokens: gatewayUsage.output_tokens,
+        cached_input_tokens: gatewayUsage.cached_input_tokens,
+      },
+      source: 'gateway',
+      cached: gatewayUsage.cached_input_tokens,
+    }
+  }
+  return { usage: cliUsage, source: 'cli', cached: cliUsage.cached_input_tokens ?? 0 }
 }
 
 export const claudeCodeRunner: AgentRunner = {
@@ -213,7 +338,7 @@ export const claudeCodeRunner: AgentRunner = {
       binary: probed.binary,
       version: probed.version,
       message: probed.available
-        ? '已安装：支持 stream-json、--allowedTools / --permission-mode；OpenAI 兼容端点会自动起本地协议桥接'
+        ? '已安装：支持 stream-json、--resume、--allowedTools / --permission-mode；OpenAI 兼容端点自动经统一网关桥接'
         : (probed.message ?? `未找到 ${binary}：请安装 Claude Code CLI 或配置 binary 路径`),
       features: {
         host_workspace: true,
@@ -235,6 +360,14 @@ export const claudeCodeRunner: AgentRunner = {
     })
     const ctx = prepareCliRun(input, runnerConfig, stepKey)
     const readOnly = resolveSandboxModeForRole(input.role.role_id, runnerConfig) === 'read_only'
+    const ucip = new UcipChannel(input.onUcipEvent)
+    const resumeSessionId = requestedCliSessionId(input, 'claude_code')
+    ucip.turnStarted({
+      turn: 1,
+      runnerKind: 'claude_code',
+      model: input.cfg.model,
+      cliSessionId: resumeSessionId,
+    })
 
     const { paths, prompt } = writeCliPrompt(input, {
       workspaceRoot: ctx.workspaceRoot,
@@ -244,7 +377,7 @@ export const claudeCodeRunner: AgentRunner = {
       options: {
         runnerKind: 'claude_code',
         model: input.cfg.model,
-        // 注意：这里给的是「上游端点」，桥接地址在下面按需覆盖
+        // 注意：这里给的是「上游端点」，网关 / 桥接地址在下面按需覆盖
         baseUrl: ctx.effectiveBaseUrl,
         readOnly,
       },
@@ -255,13 +388,36 @@ export const claudeCodeRunner: AgentRunner = {
       /* ignore */
     }
 
-    const bridgeNeeded = shouldUseAnthropicBridge(input.cfg.provider)
+    const notes: string[] = [readOnly ? 'permission=read-only(Read,Grep,Glob)' : 'permission=bypassPermissions']
+    notes.push(`target=${ctx.target}`)
+    const sessionHome = ctx.sessionHome('claude_code')
+    if (sessionHome) notes.push('cli_home=persistent')
+    const lease = leaseRunnerGateway({
+      cfg: input.cfg,
+      inContainer: ctx.inContainer,
+      sessionId: input.sessionId,
+      runId: input.run.run_id,
+      stepId: stepKey,
+      maxTokensBudget: input.goal?.token_budget
+        ? Math.max(0, input.goal.token_budget - (input.goal.tokens_used ?? 0))
+        : null,
+    })
+
     let bridge: AnthropicBridgeHandle | null = null
-    const notes: string[] = []
+    const hooks: ClaudeConsumeHooks = {
+      ...(input.onEvent ? { onEvent: input.onEvent } : {}),
+      ...(input.onToken ? { onToken: input.onToken } : {}),
+      ...(ucip.enabled ? { ucip } : {}),
+    }
     try {
+      // 1) 统一网关（零密钥暴露）→ 2) 本步骤独占桥接 → 3) 原生 Anthropic 端点
       let anthropicBaseUrl: string
       let authToken: string
-      if (bridgeNeeded) {
+      if (lease) {
+        anthropicBaseUrl = lease.base_url
+        authToken = lease.api_key
+        notes.push(`gateway=${lease.base_url}`)
+      } else if (shouldUseAnthropicBridge(input.cfg.provider)) {
         bridge = await startAnthropicBridge({
           // 桥接进程运行在宿主机：上游必须是宿主机可达的原始地址（容器视图的 host.docker.internal 在 Linux 宿主无法解析）
           baseUrl: input.cfg.base_url,
@@ -279,40 +435,75 @@ export const claudeCodeRunner: AgentRunner = {
         notes.push('bridge=none(native anthropic endpoint)')
       }
 
-      const localEnv = buildClaudeLocalModelEnv({
-        provider: input.cfg.provider,
-        base_url: anthropicBaseUrl,
-        api_key: authToken,
-        model: input.cfg.model,
-      })
-      const args = buildClaudeArgs({
-        ...(input.cfg.model ? { model: input.cfg.model } : {}),
-        readOnly,
-        ...(runnerConfig.extra_args ? { extraArgs: runnerConfig.extra_args } : {}),
-      })
-      const hostArgv = [...splitBinaryArgs(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...args]
-      const containerArgv = [containerBinaryName(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...args]
-      const acc = createClaudeAccumulator()
+      const localEnv = buildClaudeLocalModelEnv(
+        {
+          provider: input.cfg.provider,
+          base_url: anthropicBaseUrl,
+          api_key: authToken,
+          model: input.cfg.model,
+        },
+        { cliHome: sessionHome?.cliDir ?? null },
+      )
       const secrets = [input.cfg.api_key, authToken]
 
-      const child = await ctx.run({
-        hostArgv,
-        containerArgv,
-        injectedEnv: { ...localEnv.env, ...(runnerConfig.env_overrides ?? {}) },
-        stdin: prompt,
-        onStdoutLine: (line) =>
-          consumeClaudeJsonLine(line, acc, {
-            ...(input.onEvent ? { onEvent: input.onEvent } : {}),
-            ...(input.onToken ? { onToken: input.onToken } : {}),
-          }),
-        onStderrLine: (line) => {
-          input.onToken?.(`[claude:stderr] ${scrubSecrets(line, secrets)}\n`)
-        },
-      })
+      const runOnce = async (sessionId: string | null) => {
+        const acc = createClaudeAccumulator()
+        const args = buildClaudeArgs({
+          ...(input.cfg.model ? { model: input.cfg.model } : {}),
+          readOnly,
+          ...(runnerConfig.extra_args ? { extraArgs: runnerConfig.extra_args } : {}),
+          ...(sessionId ? { resumeSessionId: sessionId } : {}),
+        })
+        const hostArgv = [...splitBinaryArgs(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...args]
+        const containerArgv = [containerBinaryName(runnerConfig.binary, DEFAULT_CLAUDE_BINARY), ...args]
+        const child = await ctx.run({
+          hostArgv,
+          containerArgv,
+          injectedEnv: { ...localEnv.env, ...(runnerConfig.env_overrides ?? {}) },
+          stdin: prompt,
+          onStdoutLine: (line) => consumeClaudeJsonLine(line, acc, hooks),
+          onStderrLine: (line) => {
+            const clean = scrubSecrets(line, secrets)
+            input.onToken?.(`[claude:stderr] ${clean}\n`)
+            ucip.execOutput({ callId: 'cli:stderr', stream: 'stderr', chunk: clean + '\n' })
+          },
+        })
+        return { acc, child }
+      }
+
+      let attempt = await runOnce(resumeSessionId)
+      let resumedWith = resumeSessionId
+      if (resumeSessionId && !attempt.child.ok) {
+        const evidence = `${attempt.child.stderr}\n${attempt.child.stdout}\n${attempt.acc.finalText}`
+        if (looksLikeResumeFailure(evidence)) {
+          input.onToken?.(`[claude] resume ${resumeSessionId} 失败，已降级为新会话\n`)
+          notes.push('resume=failed(reset)')
+          attempt = await runOnce(null)
+          resumedWith = null
+        }
+      } else if (resumeSessionId) {
+        notes.push(`resume=${resumeSessionId}`)
+      }
+      const { acc, child } = attempt
+      const cliSessionId = acc.cliSessionId ?? resumedWith
       const extraction = extractAndValidateCliResult({
         resultFilePath: paths.resultPath,
         rawFinalText: acc.finalText || child.stdout,
         role: input.role,
+      })
+      const merged = mergeUsage(acc.usage, lease)
+      ucip.usage({
+        inputTokens: merged.usage.input_tokens,
+        outputTokens: merged.usage.output_tokens,
+        cachedInputTokens: merged.cached,
+        source: merged.source,
+      })
+      if (acc.finalText) ucip.assistantCompleted(acc.finalText)
+      ucip.completed({
+        ok: child.ok && !child.interrupted,
+        cliSessionId,
+        durationMs: child.duration_ms,
+        ...(child.interrupted ? { error: 'interrupted' } : child.error ? { error: child.error } : {}),
       })
       const finalized = await finalizeCliStep({
         input,
@@ -322,13 +513,8 @@ export const claudeCodeRunner: AgentRunner = {
         resultFilePath: paths.resultPath,
         readOnly,
         violations: ctx.readOnlyViolations,
-        notes: [
-          readOnly ? 'permission=read-only(Read,Grep,Glob)' : 'permission=bypassPermissions',
-          `target=${ctx.target}`,
-          ...notes,
-          ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : []),
-        ],
-        usage: acc.usage,
+        notes: [...notes, ...(readOnly ? ['delivery=stdout-json(只读角色不写文件)'] : [])],
+        usage: merged.usage,
         ...(input.onToken ? { onToken: input.onToken } : {}),
       })
       return buildCliStepResult({
@@ -341,8 +527,11 @@ export const claudeCodeRunner: AgentRunner = {
         toolCalls: acc.toolCalls,
         turns: acc.turns,
         secrets,
+        cliSessionId,
+        cliRunnerKind: 'claude_code',
       })
     } finally {
+      lease?.revoke()
       if (bridge) {
         try {
           await bridge.close()

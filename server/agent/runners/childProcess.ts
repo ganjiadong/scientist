@@ -18,6 +18,10 @@ export interface ChildRunOptions {
   cwd: string
   env: NodeJS.ProcessEnv
   signal?: AbortSignal
+  /** 会话级中断登记键（= 会话 id）：`POST /interrupt` 据此找到子进程 */
+  interruptKey?: string
+  /** 中断时 SIGINT → SIGTERM 的宽限期（默认 4s） */
+  interruptGraceMs?: number
   /** 墙钟上限（毫秒）；超时 → SIGTERM → SIGKILL */
   timeoutMs?: number
   /** SIGTERM 到 SIGKILL 的宽限期（默认 5s） */
@@ -43,6 +47,8 @@ export interface ChildRunResult {
   /** spawn 本身失败（ENOENT 等）时的错误消息 */
   error?: string
   duration_ms: number
+  /** 被会话级中断（SIGINT）打断：Runner 据此把 turn 收口成 interrupted */
+  interrupted?: boolean
 }
 
 const DEFAULT_MAX_CAPTURE = 4 * 1024 * 1024
@@ -102,6 +108,7 @@ export function runChildProcess(options: ChildRunOptions): Promise<ChildRunResul
   const started = Date.now()
   const maxCapture = options.maxCaptureBytes ?? DEFAULT_MAX_CAPTURE
   const killGraceMs = options.killGraceMs ?? 5000
+  const interruptGraceMs = options.interruptGraceMs ?? 4000
 
   return new Promise<ChildRunResult>((resolve) => {
     let stdout = ''
@@ -109,9 +116,11 @@ export function runChildProcess(options: ChildRunOptions): Promise<ChildRunResul
     let settled = false
     let timedOut = false
     let aborted = false
+    let interrupted = false
     let spawnError: string | undefined
     let killTimer: ReturnType<typeof setTimeout> | null = null
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+    let interruptTimer: ReturnType<typeof setTimeout> | null = null
 
     const stdoutLines = options.onStdoutLine ? lineSplitter(options.onStdoutLine) : null
     const stderrLines = options.onStderrLine ? lineSplitter(options.onStderrLine) : null
@@ -149,9 +158,12 @@ export function runChildProcess(options: ChildRunOptions): Promise<ChildRunResul
     const cleanup = () => {
       if (timeoutTimer) clearTimeout(timeoutTimer)
       if (killTimer) clearTimeout(killTimer)
+      if (interruptTimer) clearTimeout(interruptTimer)
       timeoutTimer = null
       killTimer = null
+      interruptTimer = null
       options.signal?.removeEventListener('abort', onAbort)
+      if (options.interruptKey) unregisterInterruptible(options.interruptKey)
     }
 
     const finish = (result: Omit<ChildRunResult, 'duration_ms'>) => {
@@ -163,9 +175,10 @@ export function runChildProcess(options: ChildRunOptions): Promise<ChildRunResul
       resolve({ ...result, duration_ms: Date.now() - started })
     }
 
-    const terminate = (reason: 'abort' | 'timeout') => {
+    const terminate = (reason: 'abort' | 'timeout' | 'interrupt') => {
       if (reason === 'abort') aborted = true
-      else timedOut = true
+      else if (reason === 'timeout') timedOut = true
+      else interrupted = true
       if (settled) return
       try {
         child.kill('SIGTERM')
@@ -181,6 +194,21 @@ export function runChildProcess(options: ChildRunOptions): Promise<ChildRunResul
     }
 
     const onAbort = () => terminate('abort')
+
+    /** 会话级优雅中断（Phase 2）：先 SIGINT 让 CLI 自己收口，宽限期后再 SIGTERM → 强杀 */
+    const onInterrupt = () => {
+      if (settled) return
+      interrupted = true
+      try {
+        child.kill('SIGINT')
+      } catch {
+        /* 已退出 */
+      }
+      if (interruptTimer) return
+      interruptTimer = setTimeout(() => terminate('interrupt'), interruptGraceMs)
+      ;(interruptTimer as unknown as { unref?: () => void }).unref?.()
+    }
+    if (options.interruptKey) registerInterruptible(options.interruptKey, onInterrupt)
 
     if (options.signal) {
       if (options.signal.aborted) {
@@ -220,19 +248,21 @@ export function runChildProcess(options: ChildRunOptions): Promise<ChildRunResul
         stderr,
         timed_out: timedOut,
         aborted,
+        ...(interrupted ? { interrupted: true } : {}),
         error: spawnError,
       })
     })
 
     child.on('close', (code, signal) => {
       finish({
-        ok: !spawnError && code === 0 && !timedOut && !aborted,
+        ok: !spawnError && code === 0 && !timedOut && !aborted && !interrupted,
         exit_code: code ?? null,
         signal: (signal as NodeJS.Signals | null) ?? null,
         stdout,
         stderr,
         timed_out: timedOut,
         aborted,
+        ...(interrupted ? { interrupted: true } : {}),
         ...(spawnError ? { error: spawnError } : {}),
       })
     })
@@ -327,4 +357,45 @@ export function splitBinaryArgs(binary: string | null | undefined, fallback: str
   }
   if (touched || current.length > 0) out.push(current)
   return out.length > 0 ? out : [raw]
+}
+
+// ---------------------------------------------------------------------------
+// 会话级优雅中断注册表（Phase 2）
+// ---------------------------------------------------------------------------
+
+/**
+ * 正在运行的 CLI 子进程（key = 会话 id）。
+ * `AgentSessionManager.interruptSession()` → `interruptChild(sessionId)` → SIGINT（宽限后 SIGTERM）。
+ */
+const interruptibles = new Map<string, () => void>()
+
+export function registerInterruptible(key: string, handler: () => void): void {
+  const normalized = String(key ?? '').trim()
+  if (!normalized) return
+  interruptibles.set(normalized, handler)
+}
+
+export function unregisterInterruptible(key: string): void {
+  interruptibles.delete(String(key ?? '').trim())
+}
+
+export function hasInterruptible(key: string): boolean {
+  return interruptibles.has(String(key ?? '').trim())
+}
+
+/** 给登记过的子进程发 SIGINT；返回是否命中（没在跑 = false） */
+export function interruptChild(key: string): boolean {
+  const handler = interruptibles.get(String(key ?? '').trim())
+  if (!handler) return false
+  try {
+    handler()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 当前登记的键（诊断 / 测试用） */
+export function listInterruptibles(): string[] {
+  return [...interruptibles.keys()]
 }

@@ -84,6 +84,8 @@ export function sessionRecordOf(row: AgentSessionDbRow): AgentSessionRecord {
     workspace_path: row.workspace_path ?? null,
     container_id: row.container_id ?? null,
     runner_config: parseJson<AgentRunnerConfig | null>(row.runner_config_json ?? null, null),
+    cli_session_id: row.cli_session_id ?? null,
+    cli_runner_kind: row.cli_runner_kind ?? null,
     budget: parseJson<SessionBudget | null>(row.budget_json, null),
     usage: usageOf(row.usage_json),
     turn_count: Number(row.turn_count ?? 0) || 0,
@@ -112,6 +114,8 @@ export function sessionRowOf(record: AgentSessionRecord): AgentSessionDbRow {
     workspace_path: record.workspace_path ?? null,
     container_id: record.container_id ?? null,
     runner_config_json: record.runner_config ? JSON.stringify(record.runner_config) : null,
+    cli_session_id: record.cli_session_id ?? null,
+    cli_runner_kind: record.cli_runner_kind ?? null,
     budget_json: record.budget ? JSON.stringify(record.budget) : null,
     usage_json: JSON.stringify(record.usage ?? EMPTY_SESSION_USAGE),
     turn_count: record.turn_count,
@@ -209,6 +213,8 @@ export class AgentSessionRegistry {
       workspace_path: input.workspacePath ?? null,
       container_id: input.containerId ?? null,
       runner_config: input.runnerConfig ?? null,
+      cli_session_id: null,
+      cli_runner_kind: null,
       budget: input.budget ?? null,
       usage: { ...EMPTY_SESSION_USAGE },
       turn_count: 0,
@@ -307,6 +313,49 @@ export class AgentSessionRegistry {
     return next
   }
 
+  /**
+   * Phase 2：记录 / 清空 CLI 原生会话 id（`codex` thread / `claude` session / `dsh` session）。
+   * `cliSessionId` 传空 = 清空（跨 CLI 切换时必须先清，否则会给新 CLI 塞别人的会话 id）。
+   */
+  setCliSession(
+    id: string,
+    patch: { cliSessionId?: string | null; cliRunnerKind?: string | null },
+  ): AgentSessionRecord | null {
+    const current = this.load(id)
+    if (!current) return null
+    const cliSessionId = String(patch.cliSessionId ?? '').trim() || null
+    const cliRunnerKind = cliSessionId ? (String(patch.cliRunnerKind ?? '').trim() || null) : null
+    if ((current.cli_session_id ?? null) === cliSessionId && (current.cli_runner_kind ?? null) === cliRunnerKind) {
+      return current
+    }
+    const next: AgentSessionRecord = {
+      ...current,
+      cli_session_id: cliSessionId,
+      cli_runner_kind: cliRunnerKind,
+      updated_at: this.now(),
+    }
+    this.db.updateAgentSession(sessionRowOf(next))
+    return next
+  }
+
+  /** Phase 2：热切换执行引擎（`runner_config`）+ 清空旧 CLI 会话 id */
+  setRunnerConfig(
+    id: string,
+    runnerConfig: AgentRunnerConfig | null,
+    options: { clearCliSession?: boolean } = {},
+  ): AgentSessionRecord | null {
+    const current = this.load(id)
+    if (!current) return null
+    const clear = options.clearCliSession !== false
+    const next: AgentSessionRecord = {
+      ...current,
+      runner_config: runnerConfig ?? null,
+      ...(clear ? { cli_session_id: null, cli_runner_kind: null } : {}),
+      updated_at: this.now(),
+    }
+    this.db.updateAgentSession(sessionRowOf(next))
+    return next
+  }
   updateUsage(id: string, delta: Partial<SessionUsage> | null | undefined): AgentSessionRecord | null {
     const current = this.load(id)
     if (!current) return null

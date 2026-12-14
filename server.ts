@@ -26,6 +26,7 @@ import {
 import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
 import { probeAllRunners, probeRunnersInContainer } from './server/agent/runners/registry'
 import type { AgentRunnerConfig, AgentRunnerKind } from './server/agent/runners/types'
+import { ensureLlmGateway, shutdownLlmGateway } from './server/llm/gateway'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
 const frontendDir = path.resolve(rootDir, 'frontend')
@@ -1252,6 +1253,8 @@ async function startServer(): Promise<void> {
     shuttingDown = true
     console.log(`[Paper Factory] Received ${signal} (pid=${process.pid}), shutting down...`)
     // R2：关闭时统一 terminate 所有终端 exec（温和 exit\n → 关流，不触碰容器）
+    // Phase 2：关闭常驻 LLM 网关（吊销所有 pf_gw_ 令牌）
+    void shutdownLlmGateway()
     try {
       terminalRegistry.shutdownAll('server_shutdown')
     } catch (err) {
@@ -1306,6 +1309,18 @@ async function startServer(): Promise<void> {
         ? `[Paper Factory] 交互终端: 已启用（${TERMINAL_ENABLED_ENV}=${process.env[TERMINAL_ENABLED_ENV] ?? '1'}, dockerSocket=${terminalDocker.socketPath}）`
         : `[Paper Factory] 交互终端: 已关闭（${TERMINAL_ENABLED_ENV}=0，/api/v1/sessions/:id/terminal/ws 返回 404）`,
     )
+    // Phase 2：常驻统一 LLM 网关（容器零密钥暴露 + 单一真相 token 计量）。
+    // 起不来不影响服务启动：Runner 会自动回落到「直连端点 / 临时桥接」的老路径。
+    void ensureLlmGateway()
+      .then((gateway) => {
+        console.log(
+          `[Paper Factory] LLM 网关: http://${gateway.host}:${gateway.port}` +
+            `（容器内 http://host.docker.internal:${gateway.port}，CLI 只持有 pf_gw_ 临时令牌）`,
+        )
+      })
+      .catch((err) => {
+        console.error('[Paper Factory] LLM 网关启动失败（CLI 回落到直连端点）:', err)
+      })
   })
 }
 

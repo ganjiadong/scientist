@@ -287,6 +287,63 @@ export function createAgentSessionsRouter(manager: AgentSessionManager): express
   })
 
   // ---------------------------------------------------------------------------
+  // Phase 2 · 会话级优雅中断（SIGINT）与跨 CLI 热切换
+  // ---------------------------------------------------------------------------
+
+  /**
+   * `POST /:id/interrupt`：向正在执行的 CLI 子进程发 `SIGINT`（宽限后 SIGTERM），
+   * 当前 turn 干净收口回 `idle` 并**保留** `cli_session_id`（不是 `stop`，会话不关）。
+   */
+  router.post('/:id/interrupt', (req, res, next) => {
+    try {
+      const result = manager.interruptSession(req.params.id)
+      res.status(202).json({
+        session: result.session,
+        interrupted: result.interrupted,
+        action: 'interrupt',
+      })
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  /**
+   * `PATCH /:id/runner`：热切换执行引擎（只在空闲时允许）。
+   * 体：`{runner_kind?, execution_target?, sandbox?, model?, binary?, handoff?}`；
+   * 返回切后的会话视图 + 交接摘要（`handoff.digest`，已写入 transcript）。
+   */
+  router.patch('/:id/runner', (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const result = manager.switchRunner(req.params.id, {
+        ...(optionalString(body.runner_kind) ? { runnerKind: optionalString(body.runner_kind) } : {}),
+        ...(optionalString(body.execution_target)
+          ? { executionTarget: optionalString(body.execution_target) }
+          : {}),
+        ...(optionalString(body.sandbox) ? { sandbox: optionalString(body.sandbox) } : {}),
+        ...('model' in body ? { model: body.model === null ? null : String(body.model).trim() } : {}),
+        ...('binary' in body ? { binary: body.binary === null ? null : String(body.binary).trim() } : {}),
+        ...(typeof body.handoff === 'boolean' ? { handoff: body.handoff } : {}),
+      })
+      res.status(200).json({
+        session: result.session,
+        previous_runner_kind: result.previous_runner_kind,
+        handoff: result.handoff
+          ? {
+              digest: result.handoff.digest,
+              goal: result.handoff.goal,
+              recent_count: result.handoff.recent_count,
+              git_status: result.handoff.git_status,
+              git_diff_stat: result.handoff.git_diff_stat,
+            }
+          : null,
+      })
+    } catch (err) {
+      sendError(res, err, next)
+    }
+  })
+
+  // ---------------------------------------------------------------------------
   // 控制面动作
   // ---------------------------------------------------------------------------
 

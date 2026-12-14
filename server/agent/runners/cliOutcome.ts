@@ -100,6 +100,10 @@ export interface BuildCliStepResultArgs {
   secrets?: Array<string | null | undefined>
   /** 额外诊断（如 CLI 版本、sandbox 档位）；只进 message，不进 payload */
   notes?: string[]
+  /** Phase 2：本步捕获 / 续接的 CLI 原生会话 id（落库到 agent_sessions / pipeline_steps） */
+  cliSessionId?: string | null
+  /** Phase 2：该会话 id 归属的 CLI（切 CLI 后不复用别的 CLI 的会话文件） */
+  cliRunnerKind?: string | null
 }
 
 const MAX_TRANSCRIPT_CHARS = 8000
@@ -165,6 +169,9 @@ export function buildCliStepResult(args: BuildCliStepResultArgs): AgentStepResul
     usageDelta,
     last_text: clip(finalText, MAX_LAST_TEXT_CHARS),
     plan: [] as AgentStepResult['plan'],
+    // Phase 2：CLI 原生会话 id（下一 turn 用它 resume）+ 归属 CLI
+    cli_session_id: String(args.cliSessionId ?? '').trim() || null,
+    cli_runner_kind: args.cliSessionId ? (args.cliRunnerKind ?? null) : null,
     // Runner 层：本步落盘的任务包路径（相对工作区）——供「查看 CLI 任务包」与脱敏复现命令使用
     cli_artifacts: {
       step_key: args.paths.relativeDir.split('/').pop() ?? '',
@@ -202,6 +209,16 @@ export function buildCliStepResult(args: BuildCliStepResultArgs): AgentStepResul
       },
     }
   }
+  // Phase 2：会话级优雅中断（SIGINT）—— 干净收口回 `idle`，保留 cli_session_id 以便用户接着说
+  if (child.interrupted) {
+    return {
+      ...base,
+      finished: true,
+      finalPayload: null,
+      finish_reason: 'self_stop',
+      nextState: 'idle',
+    }
+  }
   if (args.extraction.ok && args.extraction.payload) {
     return {
       ...base,
@@ -233,4 +250,39 @@ export function buildCliStepResult(args: BuildCliStepResultArgs): AgentStepResul
     nextState: 'failed',
     error: { kind, message: errors.join(' · ') || '未拿到结构化结果' },
   }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2：有状态 CLI 会话（resume）公共工具
+// ---------------------------------------------------------------------------
+
+// 本步要续接的原生会话 id：只有 cli_runner_kind 与当前 Runner 一致时才复用
+// （codex 的 thread id 拿给 claude 用只会 404）
+export function requestedCliSessionId(
+  input: { cli_session_id?: string | null; cli_runner_kind?: string | null },
+  kind: string,
+): string | null {
+  const id = String(input?.cli_session_id ?? '').trim()
+  if (!id) return null
+  const owner = String(input?.cli_runner_kind ?? '').trim()
+  if (owner && owner !== kind) return null
+  return id
+}
+
+// CLI「续接失败」的特征（会话文件丢失 / id 无效）：据此自动降级为新会话
+const RESUME_FAILURE_PATTERNS: RegExp[] = [
+  /no (?:such|saved) (?:thread|session|conversation)/i,
+  /(?:thread|session|conversation)[^\n]{0,40}not found/i,
+  /no conversation found/i,
+  /(?:failed|cannot|unable) to resume/i,
+  /resume[^\n]{0,40}(?:failed|error)/i,
+  /invalid (?:session|thread)[ _]?id/i,
+  /unknown (?:session|thread)/i,
+  /session (?:file )?(?:does not exist|missing)/i,
+]
+
+export function looksLikeResumeFailure(text: string | null | undefined): boolean {
+  const value = String(text ?? '')
+  if (!value.trim()) return false
+  return RESUME_FAILURE_PATTERNS.some((pattern) => pattern.test(value))
 }

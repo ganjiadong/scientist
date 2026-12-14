@@ -16,6 +16,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { runChildProcess, type ChildRunResult } from './childProcess'
 import { toContainerPath, CONTAINER_WORKSPACE_ROOT } from './promptContract'
+import { DEFAULT_AGENT_RUNNER_CONFIG } from './types'
 import type { AgentRunnerExecutionTarget, RunnerContainerRef } from './types'
 import {
   CONTAINER_TOOLING_BIN,
@@ -125,6 +126,8 @@ export interface ContainerExecRequest extends DockerExecArgsInput {
   signal?: AbortSignal
   timeoutMs?: number
   killGraceMs?: number
+  /** 会话级中断登记键（= 会话 id）：`docker exec` 子进程也走 SIGINT */
+  interruptKey?: string
   maxCaptureBytes?: number
   onStdoutChunk?: (chunk: string) => void
   onStderrChunk?: (chunk: string) => void
@@ -167,6 +170,7 @@ export const dockerExecBackend: ContainerExecBackend = {
       ...(request.signal ? { signal: request.signal } : {}),
       ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}),
       ...(request.killGraceMs ? { killGraceMs: request.killGraceMs } : {}),
+      ...(request.interruptKey ? { interruptKey: request.interruptKey } : {}),
       ...(request.maxCaptureBytes ? { maxCaptureBytes: request.maxCaptureBytes } : {}),
       ...(request.onStdoutChunk ? { onStdoutChunk: request.onStdoutChunk } : {}),
       ...(request.onStderrChunk ? { onStderrChunk: request.onStderrChunk } : {}),
@@ -201,12 +205,16 @@ export function failedChildResult(message: string, durationMs = 0): ChildRunResu
     duration_ms: durationMs,
   }
 }
-
-/** 解析执行位置（缺省 = 宿主机工作区） */
+/**
+ * 解析执行位置：**显式值优先**，缺省统一跟随全局默认配置
+ * （`DEFAULT_AGENT_RUNNER_CONFIG.execution_target`，不再硬编码回落 `host_workspace`）。
+ */
 export function resolveExecTarget(
   config: { execution_target?: AgentRunnerExecutionTarget } | null | undefined,
 ): AgentRunnerExecutionTarget {
-  return config?.execution_target === 'in_container' ? 'in_container' : 'host_workspace'
+  const explicit = config?.execution_target
+  if (explicit === 'in_container' || explicit === 'host_workspace') return explicit
+  return DEFAULT_AGENT_RUNNER_CONFIG.execution_target ?? 'host_workspace'
 }
 
 /** shell 包装：`custom_cli` 的命令模板需要 shell 语义（管道 / && / 引号） */
@@ -240,6 +248,8 @@ export interface CliProcessRequest {
   onStderrLine?: (line: string) => void
   /** 容器是否在运行的探活（默认走后端；测试可关掉） */
   verifyContainer?: boolean
+  /** 会话级中断登记键（= 会话 id） */
+  interruptKey?: string
 }
 
 /**
@@ -259,6 +269,7 @@ export async function runCliProcess(request: CliProcessRequest): Promise<ChildRu
       ...(request.onStderrChunk ? { onStderrChunk: request.onStderrChunk } : {}),
       ...(request.onStdoutLine ? { onStdoutLine: request.onStdoutLine } : {}),
       ...(request.onStderrLine ? { onStderrLine: request.onStderrLine } : {}),
+      ...(request.interruptKey ? { interruptKey: request.interruptKey } : {}),
     })
   }
 
@@ -295,6 +306,7 @@ export async function runCliProcess(request: CliProcessRequest): Promise<ChildRu
     ...(request.onStderrChunk ? { onStderrChunk: request.onStderrChunk } : {}),
     ...(request.onStdoutLine ? { onStdoutLine: request.onStdoutLine } : {}),
     ...(request.onStderrLine ? { onStderrLine: request.onStderrLine } : {}),
+    ...(request.interruptKey ? { interruptKey: request.interruptKey } : {}),
   })
 }
 

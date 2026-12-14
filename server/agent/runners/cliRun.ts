@@ -12,6 +12,7 @@ import {
   CONTAINER_WORKSPACE,
   resolveExecTarget,
   rewriteBaseUrlForContainer,
+  toContainerWorkspacePath,
   runCliProcess,
   stepTempDir,
 } from './containerExec'
@@ -42,6 +43,8 @@ export interface CliRunOptions {
   onStderrLine?: (line: string) => void
   onStdoutChunk?: (chunk: string) => void
   onStderrChunk?: (chunk: string) => void
+  /** 会话级中断登记键（默认取 `input.sessionId`） */
+  interruptKey?: string
   /** 关掉容器探活（离线测试用） */
   verifyContainer?: boolean
 }
@@ -65,7 +68,9 @@ export interface CliRunContext {
   /** 只读角色违反约定新写入的工作区文件（已排除 `.pf/`；可读可写，`run()` 内累积） */
   readOnlyViolations: string[]
   /** 在工作区内开一个 CLI 可见的临时目录（`in_container` 时返回容器路径） */
+  /** 会话级持久化 CLI Home（Phase 2：跨 turn 保留 CLI 原生会话文件；无 session_id 时返回 null） */
   tempDir: (name: string) => { hostDir: string; cliDir: string }
+  sessionHome: (kind: string) => { hostDir: string; cliDir: string } | null
   run: (options: CliRunOptions) => Promise<ChildRunResult>
   /** 清理本步骤在工作区内的临时目录（`finally` 调用） */
   cleanup: () => void
@@ -121,9 +126,24 @@ export function prepareCliRun(
       created.push(dir.hostDir)
       return { hostDir: dir.hostDir, cliDir: inContainer ? dir.containerDir : dir.hostDir }
     },
+    sessionHome(kind: string) {
+      const raw = String(input.sessionId ?? '').trim()
+      if (!raw) return null
+      const safeSession = raw.replace(/[^\w.-]+/g, '_').slice(0, 80) || 'session'
+      const safeKind = String(kind ?? '').replace(/[^\w.-]+/g, '_') || 'cli'
+      const hostDir = path.join(workspaceRoot, '.pf', 'sessions', safeSession, 'cli_home', safeKind)
+      try {
+        fs.mkdirSync(hostDir, { recursive: true })
+      } catch {
+        return null
+      }
+      return { hostDir, cliDir: inContainer ? toContainerWorkspacePath(workspaceRoot, hostDir) : hostDir }
+    },
     async run(options: CliRunOptions) {
       // 只读角色：先取基线，跑完比对——只报「本次新引入」的改动（排除 .pf/）
       const auditBefore = auditReadOnly ? snapshotGitStatus(workspaceRoot) : null
+      // 会话级中断：默认用会话 id 作为登记键（`POST /interrupt` 据此找到子进程）
+      const interruptKey = options.interruptKey ?? String(input.sessionId ?? '').trim()
       const result = await runCliProcess({
         target,
         container,
@@ -146,6 +166,7 @@ export function prepareCliRun(
         ...(options.onStdoutChunk ? { onStdoutChunk: options.onStdoutChunk } : {}),
         ...(options.onStderrChunk ? { onStderrChunk: options.onStderrChunk } : {}),
         ...(options.verifyContainer !== undefined ? { verifyContainer: options.verifyContainer } : {}),
+        ...(interruptKey ? { interruptKey } : {}),
       })
       if (auditReadOnly) {
         const fresh = newAuditViolations(auditBefore, snapshotGitStatus(workspaceRoot))
