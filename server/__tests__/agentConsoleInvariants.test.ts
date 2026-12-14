@@ -81,13 +81,54 @@ test('AgentConsole：列表 1.2s 轮询摘要（不建 WS）', () => {
   }
 })
 
-test('AgentConsole：详情五个页签', () => {
+test('AgentConsole：详情 = CLI 原生视口（不再有五页签）', () => {
   const src = readComponent('SessionDetail.tsx')
-  for (const label of ["'对话'", "'工具'", "'上下文'", "'终端'", "'事件'"]) {
-    assert.equal(src.includes(label), true, `SessionDetail 应有 ${label} 页签`)
+  assert.equal(src.includes('CliAgentViewport'), true, '详情主体应为 <CliAgentViewport />')
+  assert.match(src, /<CliAgentViewport\s+sessionId=/, '视口应接收 sessionId')
+  // Phase 3：割裂的「对话 / 工具 / 上下文 / 终端 / 事件」页签已被块级流取代
+  for (const label of ["'对话'", "'工具'", "'事件'"]) {
+    assert.equal(src.includes(label), false, `Phase 3 起不再保留 ${label} 页签`)
   }
-  assert.equal(src.includes('SessionTerminal'), true, '终端页签应复用 SessionTerminal')
+  assert.equal(src.includes('SessionTerminal'), false, '不再有独立的容器 bash 页签')
+  assert.equal(src.includes('上下文与诊断'), true, '上下文与原始事件应保留为折叠抽屉（不占主视野）')
   assert.equal(src.includes('fetchAgentSessionApprovals'), true, '应拉取 GET /:id/approvals')
+})
+
+test('CliViewport：组件套件齐全（结构化流 / 原生 TUI / 状态条 / 归约）', () => {
+  const viewportDir = new URL('../../frontend/src/components/CliViewport/', import.meta.url)
+  for (const name of [
+    'CliAgentViewport.tsx',
+    'CliStreamTimeline.tsx',
+    'CliComposer.tsx',
+    'CliStatusBar.tsx',
+    'CliRawTuiTerminal.tsx',
+  ]) {
+    const path = new URL(name, viewportDir)
+    assert.equal(existsSync(path), true, `${name} 应存在`)
+    assert.match(read(path), /export default [A-Z]/, `${name} 应有 export default 组件`)
+  }
+  // 归约逻辑必须留在框架无关的纯函数里（server/** 单测才能直接跑）
+  const reducer = read(new URL('ucipReducer.ts', viewportDir))
+  assert.equal(reducer.includes('react'), false, 'ucipReducer 不得 import React')
+  assert.equal(reducer.includes('applyUcipEvent'), true, '应有 applyUcipEvent 归约入口')
+
+  // Composer：`/` Slash 命令与 `@` 文件补全 + Esc 中断
+  const composer = read(new URL('CliComposer.tsx', viewportDir))
+  for (const command of ['/runner', '/sandbox', '/interrupt', '/tui', '/restart', '/help']) {
+    assert.equal(composer.includes(command), true, `Composer 应支持 ${command}`)
+  }
+  assert.equal(composer.includes('detectTrigger'), true, '应识别 `/` 与 `@` 触发补全')
+  assert.equal(composer.includes("'Escape'"), true, 'Esc 应触发中断')
+
+  // 原生 TUI 视图连的是 Phase 3 新增的 WebSocket 通道
+  const tui = read(new URL('CliRawTuiTerminal.tsx', viewportDir))
+  assert.equal(tui.includes('agentSessionTuiSocketUrl'), true, '原生 TUI 应走 /:id/tui/ws')
+  assert.equal(tui.includes('FitAddon'), true, '应支持自适应 resize')
+
+  // 双视图切换
+  const viewport = read(new URL('CliAgentViewport.tsx', viewportDir))
+  assert.equal(viewport.includes('结构化流'), true, '应有「结构化流」视图')
+  assert.equal(viewport.includes('原生终端 TUI'), true, '应有「原生终端 TUI」视图')
 })
 
 test('AgentConsole：流式不重渲染 + 只渲染最近 200 条', () => {

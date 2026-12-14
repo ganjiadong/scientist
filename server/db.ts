@@ -1607,6 +1607,10 @@ export class PaperFactoryDb {
         completion_tokens: Number(r.completion_tokens ?? 0),
         cached_tokens: Number(r.cached_tokens ?? 0),
         cost_usd: Number(r.cost_usd ?? 0),
+        // Phase 3：外部 CLI 原生会话 id（续接 / TUI 接管都要用它）
+        ...(typeof r.cli_session_id === 'string' && r.cli_session_id
+          ? { cli_session_id: r.cli_session_id }
+          : {}),
       })
       stepsByPipe.set(pid, list)
     }

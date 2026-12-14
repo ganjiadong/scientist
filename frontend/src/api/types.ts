@@ -698,6 +698,8 @@ export interface PipelineStepArtifact {
   compactions?: number
   /** Runner 层：本步外部 CLI 诊断元数据（只增字段） */
   runner_meta?: PipelineRunnerMetaView
+  /** Phase 2/3：本步外部 CLI 的原生会话 id（`codex` thread / `claude` session / `dsh` session） */
+  cli_session_id?: string | null
 }
 
 /**
@@ -1424,6 +1426,10 @@ export interface AgentSessionView {
   container_id: string | null
   /** Runner 层：本会话生效的执行引擎（CLI-Only，缺省 `codex`） */
   runner_kind?: string | null
+  /** Phase 2/3：CLI 原生会话 id（`codex` thread / `claude` session / `dsh` session） */
+  cli_session_id?: string | null
+  /** Phase 2/3：该 `cli_session_id` 归属的 CLI（切引擎后不回填给别的 CLI） */
+  cli_runner_kind?: string | null
   /** Runner 层：执行位置（`host_workspace` / `in_container`） */
   execution_target?: string | null
   budget: AgentSessionBudget | null
@@ -1608,3 +1614,203 @@ export type AgentSessionServerFrame =
 export type AgentSessionClientFrame =
   | { type: 'ping' }
   | { type: 'subscribe'; from_seq: number }
+
+// ---------------------------------------------------------------------------
+// Phase 3 · UCIP（Unified CLI Interaction Protocol）事件类型
+//
+// 与 `server/agent/runners/ucip.ts` 的 13 类 `cli.*` 帧**严格一致**：后端把它们经
+// `AgentSessionEventBus`（WS `event` 帧）下发，前端 `ucipReducer.ts` 归约成块级视图。
+// 高频增量（thinking / assistant delta / exec output）只广播、不进断线回放缓冲。
+// ---------------------------------------------------------------------------
+export type UcipPlanStatus = 'pending' | 'in_progress' | 'completed'
+export type UcipDiffAction = 'create' | 'modify' | 'delete'
+export type UcipApprovalKind = 'shell' | 'file'
+export type UcipApprovalDecision = 'allow_once' | 'allow_session' | 'deny'
+export type UcipUsageSource = 'gateway' | 'cli'
+
+export interface UcipPlanItem {
+  id: string
+  text: string
+  status: UcipPlanStatus
+}
+
+export interface UcipTurnStartedEvent {
+  type: 'cli.turn.started'
+  turn: number
+  runner_kind: string
+  model: string | null
+  cli_session_id: string | null
+}
+
+export interface UcipThinkingDeltaEvent {
+  type: 'cli.thinking.delta'
+  delta: string
+  elapsed_ms?: number
+}
+
+export interface UcipPlanUpdatedEvent {
+  type: 'cli.plan.updated'
+  items: UcipPlanItem[]
+}
+
+export interface UcipExecStartedEvent {
+  type: 'cli.tool.exec.started'
+  call_id: string
+  command: string
+  cwd?: string
+}
+
+export interface UcipExecOutputEvent {
+  type: 'cli.tool.exec.output'
+  call_id: string
+  stream: 'stdout' | 'stderr'
+  chunk: string
+}
+
+export interface UcipExecFinishedEvent {
+  type: 'cli.tool.exec.finished'
+  call_id: string
+  exit_code: number | null
+  ok: boolean
+  duration_ms: number
+}
+
+export interface UcipFileDiffEvent {
+  type: 'cli.file.diff'
+  call_id: string
+  path: string
+  action: UcipDiffAction
+  diff?: string
+}
+
+export interface UcipApprovalRequestedEvent {
+  type: 'cli.approval.requested'
+  approval_id: string
+  kind: UcipApprovalKind
+  summary: string
+  detail?: string
+}
+
+export interface UcipApprovalResolvedEvent {
+  type: 'cli.approval.resolved'
+  approval_id: string
+  kind: UcipApprovalKind
+  summary: string
+  decision?: UcipApprovalDecision
+  feedback?: string
+}
+
+export interface UcipAssistantDeltaEvent {
+  type: 'cli.assistant.delta'
+  text: string
+}
+
+export interface UcipAssistantCompletedEvent {
+  type: 'cli.assistant.completed'
+  text: string
+}
+
+export interface UcipTurnUsageEvent {
+  type: 'cli.turn.usage'
+  input_tokens: number
+  output_tokens: number
+  cached_input_tokens?: number
+  context_window?: number
+  source: UcipUsageSource
+}
+
+export interface UcipTurnCompletedEvent {
+  type: 'cli.turn.completed'
+  ok: boolean
+  cli_session_id: string | null
+  duration_ms: number
+  error?: string
+}
+
+export type UcipEvent =
+  | UcipTurnStartedEvent
+  | UcipThinkingDeltaEvent
+  | UcipPlanUpdatedEvent
+  | UcipExecStartedEvent
+  | UcipExecOutputEvent
+  | UcipExecFinishedEvent
+  | UcipFileDiffEvent
+  | UcipApprovalRequestedEvent
+  | UcipApprovalResolvedEvent
+  | UcipAssistantDeltaEvent
+  | UcipAssistantCompletedEvent
+  | UcipTurnUsageEvent
+  | UcipTurnCompletedEvent
+
+export type UcipEventType = UcipEvent['type']
+
+/** 高频增量：只广播、不进断线回放缓冲（与后端 `UCIP_TRANSIENT_TYPES` 一致） */
+export const UCIP_TRANSIENT_TYPES: ReadonlySet<string> = new Set<string>([
+  'cli.assistant.delta',
+  'cli.thinking.delta',
+  'cli.tool.exec.output',
+])
+
+/** `PATCH /api/v1/agent-sessions/:id/runner` 的返回（含已写入 transcript 的交接摘要） */
+export interface AgentSessionRunnerSwitchResponse {
+  session: AgentSessionView
+  previous_runner_kind: string
+  handoff: {
+    digest: string
+    goal: string
+    recent_count: number
+    git_status: string
+    git_diff_stat: string
+  } | null
+}
+
+/** `POST /api/v1/agent-sessions/:id/interrupt` 的返回（不销毁会话） */
+export interface AgentSessionInterruptResponse {
+  session: AgentSessionView
+  interrupted: boolean
+  action: 'interrupt'
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 · CLI 原生 TUI 接管 WS（`GET /api/v1/agent-sessions/:id/tui/ws`）
+// 帧协议与容器终端一致（下行 ready / data / exit / error / heartbeat，上行 input / resize / ping）
+// ---------------------------------------------------------------------------
+export interface AgentTuiReadyFrame {
+  type: 'ready'
+  term_id: string
+  shell: string
+  cols: number
+  rows: number
+  tty: boolean
+  kind?: string
+  label?: string
+  resume?: boolean
+  cli_session_id?: string | null
+}
+
+export interface AgentTuiDataFrame {
+  type: 'data'
+  data: string
+}
+
+export interface AgentTuiExitFrame {
+  type: 'exit'
+  code: number | null
+}
+
+export interface AgentTuiErrorFrame {
+  type: 'error'
+  message: string
+}
+
+export interface AgentTuiHeartbeatFrame {
+  type: 'heartbeat'
+  ts: number
+}
+
+export type AgentTuiServerFrame =
+  | AgentTuiReadyFrame
+  | AgentTuiDataFrame
+  | AgentTuiExitFrame
+  | AgentTuiErrorFrame
+  | AgentTuiHeartbeatFrame

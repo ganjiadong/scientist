@@ -85,6 +85,13 @@ export interface TerminalRegistryDeps {
 }
 
 export interface OpenTerminalInput {
+  /**
+   * 自定义 argv（Phase 3 · CLI 原生 TUI 接管）：给了就用它，不再探测登录 shell。
+   * 例：`['sh','-c','export PATH=...; exec codex resume thr_1']`
+   */
+  cmd?: string[]
+  /** 附加容器环境（`KEY=VALUE`；TUI 接管用来注入 CLI Home 与网关令牌） */
+  env?: string[]
   sessionId: string
   containerId: string
   cols?: number
@@ -253,11 +260,19 @@ export class TerminalRegistry {
 
     const cols = clampDim(input.cols, DEFAULT_COLS)
     const rows = clampDim(input.rows, DEFAULT_ROWS)
-    const shell = await this.resolveShell(containerId)
+    // Phase 3：给了 cmd 就是「接管某个 CLI 的原生 TUI」，不再探测登录 shell
+    const customCmd = Array.isArray(input.cmd) && input.cmd.length > 0 ? input.cmd.map(String) : null
+    const shell = customCmd ? customCmd[0]! : await this.resolveShell(containerId)
+    const cmd = customCmd ?? [shell, '-l']
 
     let execId = ''
     try {
-      execId = await this.docker.createExec(containerId, { cmd: [shell, '-l'], cols, rows })
+      execId = await this.docker.createExec(containerId, {
+        cmd,
+        cols,
+        rows,
+        ...(input.env && input.env.length > 0 ? { env: input.env } : {}),
+      })
     } catch (err) {
       throw new TerminalError('OPEN_FAILED', `创建终端进程失败：${errorText(err)}`, { cause: err })
     }

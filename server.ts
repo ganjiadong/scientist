@@ -17,6 +17,9 @@ import { DockerSocketClient } from './server/terminal/dockerSocket'
 import type { OpenTerminalResult, TerminalError } from './server/terminal/session'
 import { clampDim, TerminalRegistry } from './server/terminal/session'
 import { handleTerminalUpgrade, isTerminalEnabled, TERMINAL_ENABLED_ENV } from './server/terminal/upgrade'
+import { buildCliTuiPlan, handleCliTuiUpgrade } from './server/terminal/cliTui'
+import { containerRefFromMountSession } from './server/pipeline/runnerIntegration'
+import { resolveSandboxModeForRole } from './server/agent/runners/types'
 import { AGENT_SESSIONS_MOUNT_PATH, createAgentSessionsRouter } from './server/routes/agentSessions'
 import {
   handleAgentSessionEventsSocket,
@@ -26,6 +29,8 @@ import {
 import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
 import { probeAllRunners, probeRunnersInContainer } from './server/agent/runners/registry'
 import type { AgentRunnerConfig, AgentRunnerKind } from './server/agent/runners/types'
+import { getActiveGateway } from './server/llm/gateway'
+import type { LlmCallConfig } from './server/llm/types'
 import { ensureLlmGateway, shutdownLlmGateway } from './server/llm/gateway'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
@@ -1205,6 +1210,21 @@ async function startServer(): Promise<void> {
       })
       return
     }
+    // Phase 3：Agent 会话的 CLI 原生 TUI 接管（容器 PTY 里跑真实 codex / claude / dsh）
+    const cliTuiHandled = handleCliTuiUpgrade({
+      pathname: url.pathname,
+      enabled: isTerminalEnabled(),
+      socket,
+      resolveTarget: (agentSessionId) => agentSessionTuiContainerRef(agentSessionId),
+      accept: (agentSessionId, containerRef) => {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          handleAgentSessionTuiSocket(ws, agentSessionId, containerRef, url, ipFilter.resolveClientIp(req))
+        })
+      },
+      log: (message) => console.log(message),
+    })
+    if (cliTuiHandled) return
+
     // R2（§5.2）：容器内交互式终端；开关关闭时该路径一律 404 + destroy（不泄露端点存在）
     const terminalHandled = handleTerminalUpgrade({
       pathname: url.pathname,
@@ -1480,6 +1500,264 @@ function handleTerminalSocket(
     } catch (err) {
       console.error('[Paper Factory] 终端会话初始化失败:', err)
       fail('终端会话初始化失败')
+      teardown('init_failed')
+    }
+  })()
+}
+/**
+ * Phase 3 · Agent 会话 → 真实容器引用。
+ *
+ * 坑：`agent_sessions.container_id` 存的是 Paper Factory 的挂载会话 id（`sess_...`），
+ * 真实 Docker 引用在挂载会话的 `container_id` / `effective_config.container_name` 上
+ * （解析逻辑复用 `pipeline/runnerIntegration.containerRefFromMountSession`）。
+ */
+function agentSessionTuiContainerRef(agentSessionId: string): string | null {
+  try {
+    const record = store.agentSessions.requireSession(agentSessionId)
+    const mountId = String(record.container_id ?? '').trim()
+    if (!mountId) return null
+    const ref = containerRefFromMountSession(store.sessions.get(mountId))
+    if (!ref) return null
+    return ref.container_id || ref.ref
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Phase 3 · CLI 原生 TUI 接管 socket（`GET /api/v1/agent-sessions/:id/tui/ws`）。
+ *
+ * 与 `handleTerminalSocket` 的差异只有三点：
+ * 1. 启动命令来自 `buildCliTuiPlan()`（`codex resume` / `claude --resume` / `dsh --resume`）；
+ * 2. 环境里只有本连接专属的 `pf_gw_<random>` 令牌（真实上游 key 不出宿主）；
+ * 3. 连接结束 → `revoke()` 令牌，并把网关统计的本次 token 用量累加回会话 `usage`。
+ *
+ * 帧协议与终端完全一致：下行 `ready` / `data` / `exit` / `error` / `heartbeat`，
+ * 上行 `input` / `resize` / `ping`（前端 `CliRawTuiTerminal` 复用 xterm 组件）。
+ */
+function handleAgentSessionTuiSocket(
+  ws: WebSocket,
+  agentSessionId: string,
+  containerRef: string,
+  url: URL,
+  clientIp: string,
+): void {
+  const cols = clampDim(url.searchParams.get('cols'), 80)
+  const rows = clampDim(url.searchParams.get('rows'), 24)
+  const decoder = new StringDecoder('utf8')
+  let termId: string | null = null
+  let stream: Duplex | null = null
+  let closed = false
+  let token: { revoke: () => void; usage: () => { input_tokens: number; output_tokens: number } } | null = null
+
+  const send = (payload: Record<string, unknown>): void => {
+    if (ws.readyState !== WebSocket.OPEN) return
+    try {
+      ws.send(JSON.stringify(payload))
+    } catch {
+      /* ignore send on closing socket */
+    }
+  }
+
+  const fail = (message: string, closeCode = 4400): void => {
+    send({ type: 'error', message })
+    try {
+      ws.close(closeCode, message.slice(0, 100))
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** 收尾：吊销网关令牌 → 记 usage → 关 exec（**绝不停容器**） */
+  const settle = (reason: string): void => {
+    const active = token
+    token = null
+    if (active) {
+      try {
+        const usage = active.usage()
+        if (usage.input_tokens > 0 || usage.output_tokens > 0) {
+          store.agentSessions.registry.updateUsage(agentSessionId, {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+          })
+        }
+      } catch (err) {
+        console.error('[cli-tui] TUI 用量回写失败（忽略）:', err)
+      }
+      try {
+        active.revoke()
+      } catch {
+        /* 幂等 */
+      }
+    }
+    const current = termId
+    termId = null
+    stream = null
+    if (current) terminalRegistry.close(current, reason)
+  }
+
+  const heartbeat = setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) send({ type: 'heartbeat', ts: Date.now() })
+  }, 15000)
+
+  const teardown = (reason: string): void => {
+    if (closed) return
+    closed = true
+    clearInterval(heartbeat)
+    settle(reason)
+  }
+
+  ws.on('close', () => teardown('client_closed'))
+  ws.on('error', () => teardown('client_error'))
+
+  ws.on('message', (raw) => {
+    const current = termId
+    if (!current) return
+    let frame: { type?: string; data?: string; cols?: number; rows?: number }
+    try {
+      frame = JSON.parse(String(raw)) as typeof frame
+    } catch {
+      return
+    }
+    if (frame.type === 'input') {
+      const data = typeof frame.data === 'string' ? frame.data : ''
+      const active = stream
+      if (!data || !active) return
+      terminalRegistry.noteInput(current, Buffer.byteLength(data))
+      try {
+        active.write(Buffer.from(data, 'utf8'))
+      } catch {
+        /* ignore write on closed exec stream */
+      }
+      return
+    }
+    if (frame.type === 'resize') {
+      void terminalRegistry.resize(current, Number(frame.cols), Number(frame.rows))
+      return
+    }
+    if (frame.type === 'ping') {
+      terminalRegistry.touch(current)
+      send({ type: 'heartbeat', ts: Date.now() })
+    }
+  })
+
+  void (async () => {
+    try {
+      const alive = await store.dockerRuntime.isContainerRunning(containerRef)
+      if (!alive) {
+        fail(`底层容器未运行（${containerRef}），请先启动项目容器`, 4409)
+        teardown('container_not_running')
+        return
+      }
+
+      const record = store.agentSessions.requireSession(agentSessionId)
+      const runnerConfig = store.agentSessions.effectiveRunnerConfig(record)
+      let llmConfig: LlmCallConfig | null = null
+      try {
+        llmConfig = store.resolveRoleExecution(record.role_id, {}, {}).llmConfig
+      } catch (err) {
+        console.error('[cli-tui] 解析角色 LLM 端点失败（TUI 将用占位 key）:', err)
+      }
+
+      // 统一网关：给本次 TUI 连接签发一次性 `pf_gw_` 令牌（容器零真实密钥）
+      let gateway = getActiveGateway()
+      if (!gateway) {
+        gateway = await ensureLlmGateway().catch(() => null)
+      }
+      const lease =
+        gateway && llmConfig
+          ? gateway.issueSessionToken({
+              sessionId: agentSessionId,
+              runId: record.pipeline_id ?? null,
+              stepId: 'tui',
+              profile: llmConfig,
+            })
+          : null
+      token = lease ? { revoke: lease.revoke, usage: lease.usage } : null
+
+      const plan = buildCliTuiPlan({
+        session: {
+          agentSessionId,
+          runnerKind: runnerConfig.kind,
+          cliSessionId: record.cli_session_id ?? null,
+          model: llmConfig?.model ?? null,
+          provider: llmConfig?.provider ?? null,
+          sandbox: resolveSandboxModeForRole(record.role_id, runnerConfig),
+        },
+        gatewayBaseUrl: gateway ? gateway.baseUrl(true) : null,
+        token: lease?.token ?? null,
+        ...(runnerConfig.env_overrides ? { extraEnv: runnerConfig.env_overrides } : {}),
+      })
+      if (!plan) {
+        fail('该会话的执行引擎不支持原生 TUI 接管（仅 codex / claude_code / dsh）')
+        teardown('runner_unsupported')
+        return
+      }
+
+      let opened: OpenTerminalResult
+      try {
+        opened = await terminalRegistry.open({
+          sessionId: agentSessionId,
+          containerId: containerRef,
+          cols,
+          rows,
+          clientIp,
+          cmd: plan.cmd,
+          env: Object.entries(plan.env).map(([key, value]) => `${key}=${value}`),
+        })
+      } catch (err) {
+        const typed = err as TerminalError
+        fail(typed?.message ?? '打开 CLI TUI 失败')
+        teardown('open_failed')
+        return
+      }
+      if (closed || ws.readyState !== WebSocket.OPEN) {
+        terminalRegistry.close(opened.termId, 'client_gone')
+        return
+      }
+
+      termId = opened.termId
+      stream = opened.stream
+      send({
+        type: 'ready',
+        term_id: opened.termId,
+        shell: opened.shell,
+        cols: opened.cols,
+        rows: opened.rows,
+        tty: true,
+        kind: plan.kind,
+        label: plan.label,
+        resume: plan.resume,
+        cli_session_id: record.cli_session_id ?? null,
+      })
+
+      opened.stream.on('data', (chunk: Buffer | string) => {
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+        if (termId) terminalRegistry.noteOutput(termId, buf.length)
+        const text = decoder.write(buf)
+        if (text) send({ type: 'data', data: text })
+      })
+      opened.stream.on('error', (err: Error) => {
+        send({ type: 'error', message: `CLI TUI 流错误：${err.message}` })
+      })
+      opened.stream.on('close', () => {
+        const current = termId
+        void (async () => {
+          const code = current ? await terminalRegistry.exitCode(current) : null
+          const tail = decoder.end()
+          if (tail) send({ type: 'data', data: tail })
+          send({ type: 'exit', code })
+          teardown('cli_exit')
+          try {
+            ws.close(1000, 'cli exited')
+          } catch {
+            /* ignore */
+          }
+        })()
+      })
+    } catch (err) {
+      console.error('[Paper Factory] CLI TUI 会话初始化失败:', err)
+      fail('CLI TUI 会话初始化失败')
       teardown('init_failed')
     }
   })()

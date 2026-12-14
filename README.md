@@ -210,6 +210,64 @@ curl -X POST /api/v1/agent-sessions/<id>/interrupt
 
 和 `stop` 的区别：`interrupt` **不关会话**，用户补一句话就能接着聊（CLI 原生会话仍在）。
 
+### Phase 3：`<CliAgentViewport />`（CLI 原生交互界面）
+
+Agent Console 与会话详情不再是「对话 / 工具 / 上下文 / 终端 / 事件」五个互不相干的 Tab，而是统一成
+`frontend/src/components/CliViewport/` 一套组件，视觉密度与交互节奏对齐 `codex` / `claude code` / `dsh`：
+
+| 组件 | 职责 |
+| --- | --- |
+| `CliAgentViewport.tsx` | 主容器：紧凑头部（CLI 徽标 + 执行位置 + `cli_session_id` 短 ID）+ `[结构化流 \| 原生终端 TUI]` 双视图切换 + 折叠的「上下文与诊断」抽屉 |
+| `CliStreamTimeline.tsx` | 块级流：Plan 吸附进度条 / Thinking 折叠块 / Shell 执行卡片 / 内联 File Diff / 行内审批栏 / Assistant 流式回复 / `runner_switched` 交接分割线 |
+| `CliComposer.tsx` | `/` Slash 命令补全、`@` 工作区文件补全、`Esc` / `Ctrl+C` 优雅中断 |
+| `CliStatusBar.tsx` | 单行等宽状态条：`codex (in_container) │ <model> │ sandbox: workspace-write │ ctx: 38.2k / 128k (30%) │ session: thr_9a2f...` |
+| `CliRawTuiTerminal.tsx` | xterm.js 直连原生 TUI（见下节） |
+| `ucipReducer.ts` | **框架无关纯函数**：13 类 `cli.*` 事件 + 会话帧 → 块级状态（高频 delta 在归约层合并，组件再 100ms 节流刷新） |
+
+`/` Slash 命令（在输入框敲 `/` 弹出，`↑` `↓` 选择、`Enter` 执行）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `/runner <codex\|claude_code\|dsh\|antigravity\|custom_cli>` | 热切换 CLI（`PATCH /:id/runner`，会话 running 时会提示先中断） |
+| `/sandbox <read_only\|workspace_write\|danger_full_access>` | 切换本会话沙箱档位 |
+| `/interrupt` | 优雅中断当前 turn（等同 `Esc` / `Ctrl+C`） |
+| `/tui` | 一键切到原生终端 TUI 视图 |
+| `/restart` | 重置会话 |
+| `/help` | 内置命令说明 |
+
+### Phase 3：原生终端 TUI 接管（`/api/v1/agent-sessions/:id/tui/ws`）
+
+结构化流之外，还可以**直接在容器 PTY 里接管真实交互式 CLI**（复用 `server/terminal/` 的 Docker exec
+PTY + WebSocket 通道，`server/terminal/cliTui.ts` 负责构造命令与环境）：
+
+```bash
+# 前端 `CliRawTuiTerminal.tsx` 用的就是这个地址（cols/rows 透传给 PTY 做自适应）
+ws://<host>/api/v1/agent-sessions/<id>/tui/ws?cols=120&rows=32
+
+# 开关（未设置即为关闭；关闭时 upgrade 直接 404，不暴露端点存在）
+.env.example: PAPER_FACTORY_TERMINAL_ENABLED=1
+```
+
+- **有会话就 `resume`**：`codex resume <cli_session_id>` / `claude --resume <id>` / `dsh --resume <id>`；
+  没有会话 id 时启动全新交互式 CLI（`codex` / `claude` / `dsh`）；
+- **同样的隔离环境**：`CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `DSH_HOME` 指向持久化
+  `/workspace/.pf/sessions/<id>/cli_home/<runner>`，`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` 指向统一网关，
+  密钥仍然是本次连接临时签发的 `pf_gw_*`；
+- **断开即回收**：连接关闭时 `revoke()` 令牌、释放 exec 流、把本次 TUI 的 token 用量累加回会话 `usage`，
+  **绝不停止容器**（`pipeline_steps` / `agent_sessions` 里的 CLI 会话仍可继续用）；
+- **只支持 `codex` / `claude_code` / `dsh`**：其他 Runner（`antigravity` / `custom_cli`）没有稳定的交互式
+  TUI，服务端直接以 close code `4400` 拒绝，前端自动回落到结构化流。
+
+### Phase 3：流水线的 CLI 视图统一
+
+- `pipeline_steps.cli_session_id` 落库：上一步捕获的原生会话 id 会**透传**给同一 `run` + 同角色的下一步
+  （`pipelineEngine.stepRunnerFor` 包装层负责携带与记录），所以流水线重试也是「续接」而不是冷启动；
+- UCIP 事件桥进流水线事件流（`cli.tool.exec.*` / `cli.file.diff` / `cli.plan.updated` / `cli.turn.usage` …，
+  高频 delta 按 `UCIP_TRANSIENT_TYPES` 过滤，不写 `pipeline_events`）；
+- `pages/pipeline/AgentChatTab.tsx` 在步骤能匹配到 `AgentSession`（`role_id` + `scope_key` + `attempt_no`）时
+  直接嵌入同一个 `<CliAgentViewport compact />`；只有流水线事件时复用 `CliStreamTimeline` 的块级风格，
+  两套 UI 不再割裂。
+
 ---
 
 ## 安全模型

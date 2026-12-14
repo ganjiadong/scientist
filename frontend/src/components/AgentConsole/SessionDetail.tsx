@@ -1,13 +1,18 @@
+/**
+ * 会话详情（Phase 3 起 = **CLI 原生视口**）
+ *
+ * 旧版是「对话 / 工具 / 上下文 / 终端 / 事件」五个割裂页签；现在主体统一为
+ * `<CliAgentViewport />`（结构化 CLI 块级流 + 原生终端 TUI 双视图 + `/` 命令 + Esc 中断 +
+ * 底部状态条），只有真正需要调试的信息收进可折叠的「上下文与诊断」抽屉，不再占主视野。
+ *
+ * 数据来源：
+ * - `session`：先 `GET /:id`，之后 WS `snapshot` / `session_status` / `turn_finished` 触发重新拉取
+ *   （永远以后端为准，前端不做乐观状态改写）；
+ * - 事件流与消息：交给 `CliAgentViewport`（内部用 `sessionEventHub` 多路复用 + `ucipReducer` 归约）；
+ * - 审批：`GET /:id/approvals`；人工门控走 `POST /:id/approve` / `POST /:id/reject`（`ApprovalControls`）。
+ */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  Activity,
-  Hourglass,
-  Loader2,
-  MessageSquare,
-  RefreshCw,
-  Terminal as TerminalIcon,
-  Wrench,
-} from 'lucide-react'
+import { Activity, ChevronDown, ChevronRight, Hourglass, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
 
 import { fetchAgentSessionApprovals, getAgentSession } from '../../api/agentSessions'
 import { errorText } from '../../api/client'
@@ -18,18 +23,15 @@ import type {
   AgentSessionRejectResponse,
   AgentSessionView,
 } from '../../api/types'
-import { cx, formatTime } from '../../lib/format'
+import { formatTime } from '../../lib/format'
+import CliAgentViewport from '../CliViewport/CliAgentViewport'
 import ApprovalControls from './ApprovalControls'
-import Composer from './Composer'
-import SessionTerminal from './SessionTerminal'
 import SessionToolbar from './SessionToolbar'
-import RunnerBadge from './RunnerBadge'
-import Transcript, { type OptimisticUserMessage } from './Transcript'
-import { peekAgentSessionLastSeq, subscribeAgentSessionEvents } from './sessionEventHub'
+import { subscribeAgentSessionEvents } from './sessionEventHub'
 
 export interface SessionDetailProps {
   sessionId: string
-  /** 已知的容器会话 id（工作台传），终端页签省一次查表 */
+  /** 已知的容器会话 id（工作台传；Phase 3 起 TUI 由视口自己解析，保留以兼容调用方） */
   containerSessionId?: string | null
   /** 「通过并继续」成功：容器层按 `next_session` 切会话 + toast */
   onApproved?: (result: AgentSessionApproveResponse) => void
@@ -37,17 +39,7 @@ export interface SessionDetailProps {
   onRejected?: (result: AgentSessionRejectResponse) => void
 }
 
-type DetailTab = 'transcript' | 'tools' | 'context' | 'terminal' | 'events'
-
-const TABS: Array<{ key: DetailTab; label: string; icon: typeof MessageSquare }> = [
-  { key: 'transcript', label: '对话', icon: MessageSquare },
-  { key: 'tools', label: '工具', icon: Wrench },
-  { key: 'context', label: '上下文', icon: Activity },
-  { key: 'terminal', label: '终端', icon: TerminalIcon },
-  { key: 'events', label: '事件', icon: Activity },
-]
-
-/** 事件页签保留的条数（只放低频事件；`assistant_delta` 走 DOM，不进这里） */
+/** 诊断抽屉里保留的事件条数（只放低频事件；高频 delta 不进这里） */
 const EVENT_LOG_LIMIT = 200
 
 function ContextRow({ label, value }: { label: string; value: string | number | null | undefined }) {
@@ -61,29 +53,13 @@ function ContextRow({ label, value }: { label: string; value: string | number | 
   )
 }
 
-/**
- * 会话详情：`对话 / 工具 / 上下文 / 终端 / 事件` 五个页签。
- *
- * 数据来源：
- * - `session`：先 `GET /:id`，之后 WS `snapshot` / `session_status` / `turn_finished` 触发**重新拉取**
- *   （永远以后端为准，前端不做乐观状态改写）；
- * - 消息：交给 `Transcript`（首次 REST + WS 增量 + `assistant_delta` 直写 DOM）；
- * - 审批：`GET /:id/approvals`；门控动作走 `POST /:id/approve` / `POST /:id/reject`
- *   （见 `ApprovalControls`，本组件只负责顶部横幅与把结果回传给容器层）。
- */
-export function SessionDetail({
-  sessionId,
-  containerSessionId,
-  onApproved,
-  onRejected,
-}: SessionDetailProps) {
+export function SessionDetail({ sessionId, onApproved, onRejected }: SessionDetailProps) {
   const [session, setSession] = useState<AgentSessionView | null>(null)
-  const [tab, setTab] = useState<DetailTab>('transcript')
   const [events, setEvents] = useState<AgentSessionEventFrame[]>([])
   const [approvals, setApprovals] = useState<AgentSessionApprovalsResponse | null>(null)
-  const [optimistic, setOptimistic] = useState<OptimisticUserMessage[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState(false)
 
   const refreshTimerRef = useRef<number | null>(null)
 
@@ -119,7 +95,6 @@ export function SessionDetail({
     setSession(null)
     setEvents([])
     setApprovals(null)
-    setOptimistic([])
     setError(null)
     setLoading(true)
 
@@ -135,8 +110,8 @@ export function SessionDetail({
       },
       onFrame: (frame) => {
         if (disposed) return
-        // `assistant_delta` 由 Transcript 直写 DOM，这里不记录，避免高频 setState
-        if (frame.event_type !== 'assistant_delta') {
+        // 高频增量由 CliAgentViewport 直接消费，这里只留低频诊断事件
+        if (!frame.event_type.endsWith('.delta') && frame.event_type !== 'cli.tool.exec.output') {
           setEvents((current) => [...current, frame].slice(-EVENT_LOG_LIMIT))
         }
         if (
@@ -144,7 +119,8 @@ export function SessionDetail({
           frame.event_type === 'turn_finished' ||
           frame.event_type === 'turn_started' ||
           frame.event_type === 'session_restarted' ||
-          frame.event_type === 'session_created'
+          frame.event_type === 'session_created' ||
+          frame.event_type === 'runner_switched'
         ) {
           scheduleRefresh()
         }
@@ -163,21 +139,6 @@ export function SessionDetail({
       }
     }
   }, [loadApprovals, loadDetail, scheduleRefresh, sessionId])
-
-  const addOptimistic = (text: string) => {
-    const entry: OptimisticUserMessage = {
-      local_id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      text,
-      // 以插入瞬间的 WS 游标为基准：真实消息 seq 更大且正文一致才算「已落库」
-      afterSeq: peekAgentSessionLastSeq(sessionId),
-      at: new Date().toLocaleTimeString(),
-    }
-    setOptimistic((current) => [...current.slice(-19), entry])
-  }
-
-  const resolveOptimistic = useCallback((localIds: string[]) => {
-    setOptimistic((current) => current.filter((item) => !localIds.includes(item.local_id)))
-  }, [])
 
   if (loading && !session) {
     return (
@@ -209,7 +170,6 @@ export function SessionDetail({
         <span className="chip border-line bg-surface font-mono text-[10px] text-ink-500">
           {session.session_id.slice(0, 10)}
         </span>
-        <RunnerBadge kind={session.runner_kind} target={session.execution_target} />
         <button
           type="button"
           className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
@@ -222,9 +182,17 @@ export function SessionDetail({
           <RefreshCw className="h-3 w-3" />
           刷新
         </button>
-        <span className="ml-auto text-[10px] text-ink-500">
-          更新于 {formatTime(session.updated_at)}
-        </span>
+        <button
+          type="button"
+          className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+          onClick={() => setDrawerOpen((value) => !value)}
+          title="上下文与原始事件（调试用）"
+        >
+          {drawerOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+          <Activity className="h-3 w-3" />
+          上下文与诊断
+        </button>
+        <span className="ml-auto text-[10px] text-ink-500">更新于 {formatTime(session.updated_at)}</span>
       </div>
 
       {/* 待审批横幅：只要选中会话在 awaiting_input 就顶在最上面，避免用户找不到审批入口 */}
@@ -261,40 +229,20 @@ export function SessionDetail({
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-panel p-1">
-        {TABS.map((item) => {
-          const Icon = item.icon
-          return (
-            <button
-              key={item.key}
-              type="button"
-              className={cx('tab !py-1', tab === item.key && 'tab-active')}
-              onClick={() => setTab(item.key)}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {item.label}
-            </button>
-          )
-        })}
-      </div>
+      {/* 主体：CLI 原生视口（结构化块级流 / 原生终端 TUI 双视图） */}
+      <CliAgentViewport
+        sessionId={session.session_id}
+        session={session}
+        onSessionUpdated={setSession}
+        onSent={scheduleRefresh}
+      />
 
-      {tab === 'transcript' && (
-        <>
-          <Transcript
-            sessionId={session.session_id}
-            optimistic={optimistic}
-            onOptimisticResolved={resolveOptimistic}
-          />
-          <div className="rounded-md border border-line bg-panel p-2">
-            <Composer session={session} onOptimistic={addOptimistic} onSent={scheduleRefresh} />
+      {drawerOpen && (
+        <div className="max-h-64 shrink-0 overflow-auto rounded-md border border-line bg-panel px-2.5 py-2">
+          <div className="mb-1 flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-ink-500">
+            <ShieldAlert className="h-3 w-3" />
+            上下文与原始事件（低频；高频 delta 在视口里流式渲染）
           </div>
-        </>
-      )}
-
-      {tab === 'tools' && <Transcript sessionId={session.session_id} view="tools" />}
-
-      {tab === 'context' && (
-        <div className="min-h-0 flex-1 overflow-auto rounded-md border border-line bg-panel px-2.5 py-2">
           <ContextRow label="status" value={session.status} />
           <ContextRow label="mode" value={session.mode} />
           <ContextRow label="allowed" value={session.allowed_actions.join(' / ')} />
@@ -304,6 +252,10 @@ export function SessionDetail({
           <ContextRow label="attempt" value={session.attempt_no} />
           <ContextRow label="execution_mode" value={session.execution_mode} />
           <ContextRow label="runtime_profile" value={session.runtime_profile} />
+          <ContextRow label="runner_kind" value={session.runner_kind ?? null} />
+          <ContextRow label="execution_target" value={session.execution_target ?? null} />
+          <ContextRow label="cli_session_id" value={session.cli_session_id ?? null} />
+          <ContextRow label="cli_runner_kind" value={session.cli_runner_kind ?? null} />
           <ContextRow label="workspace" value={session.workspace_path} />
           <ContextRow label="container" value={session.container_id} />
           <ContextRow label="turn_count" value={session.turn_count} />
@@ -321,36 +273,29 @@ export function SessionDetail({
           />
           <ContextRow label="last_event_seq" value={session.last_event_seq} />
           <ContextRow label="created" value={formatTime(session.created_at)} />
-          <ContextRow label="updated" value={formatTime(session.updated_at)} />
           <ContextRow label="closed" value={session.closed_at ? formatTime(session.closed_at) : null} />
-        </div>
-      )}
 
-      {tab === 'terminal' && (
-        <SessionTerminal session={session} containerSessionId={containerSessionId} />
-      )}
-
-      {tab === 'events' && (
-        <div className="min-h-0 flex-1 overflow-auto rounded-md border border-line bg-console-bg p-1.5 font-mono text-[10px]">
-          {events.length === 0 && (
-            <div className="p-1.5 text-ink-500">
-              还没有事件帧（连接建立后先收到 `snapshot`，之后是 `turn_started` / `turn_finished` 等低频事件；
-              高频 `assistant_delta` 不在此列表，直接写对话区 DOM）。
-            </div>
-          )}
-          {events.map((frame) => (
-            <div
-              key={`${frame.seq}-${frame.at}`}
-              className="flex items-start gap-1.5 border-b border-line/40 py-0.5 last:border-0"
-            >
-              <span className="w-8 shrink-0 tabular-nums text-ink-300">#{frame.seq}</span>
-              <span className="w-28 shrink-0 truncate text-sky-300">{frame.event_type}</span>
-              <span className="min-w-0 flex-1 break-all text-ink-500">
-                {JSON.stringify(frame.payload)}
-              </span>
-              <span className="shrink-0 text-ink-300">{frame.at.slice(11, 19)}</span>
-            </div>
-          ))}
+          <div className="mt-2 rounded-md border border-line bg-console-bg p-1.5 font-mono text-[10px]">
+            {events.length === 0 && (
+              <div className="p-1.5 text-ink-500">
+                还没有事件帧（连接建立后先收到 `snapshot`，之后是 `turn_started` / `cli.*` / `turn_finished` 等；
+                高频 `cli.*.delta` 不进此列表，直接在视口里流式渲染）。
+              </div>
+            )}
+            {events.map((frame) => (
+              <div
+                key={`${frame.seq}-${frame.at}`}
+                className="flex items-start gap-1.5 border-b border-line/40 py-0.5 last:border-0"
+              >
+                <span className="w-8 shrink-0 tabular-nums text-ink-300">#{frame.seq}</span>
+                <span className="w-32 shrink-0 truncate text-sky-300">{frame.event_type}</span>
+                <span className="min-w-0 flex-1 break-all text-ink-500">
+                  {JSON.stringify(frame.payload)}
+                </span>
+                <span className="shrink-0 text-ink-300">{frame.at.slice(11, 19)}</span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </div>

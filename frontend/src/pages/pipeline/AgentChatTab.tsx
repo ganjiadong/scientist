@@ -7,11 +7,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Bot, Check, Loader2, Send, Sparkles, Terminal as TerminalIcon, User } from 'lucide-react'
 
+import { listAgentSessions } from '../../api/agentSessions'
 import type {
   AgentRunnerConfigStateView,
+  AgentSessionView,
   PipelineDetailResponse,
   PipelineStepArtifact,
 } from '../../api/types'
+import CliAgentViewport from '../../components/CliViewport/CliAgentViewport'
+import CliStreamTimeline from '../../components/CliViewport/CliStreamTimeline'
+import type { CliBlock, CliUsageState } from '../../components/CliViewport/ucipReducer'
 import { cx, formatTime } from '../../lib/format'
 import ContextCostCard from './ContextCostCard'
 import StepEvidencePanel from './EvidencePanel'
@@ -47,6 +52,54 @@ export function previewToolArgs(args: Record<string, unknown> | undefined, maxCh
   }
 }
 
+/**
+ * Phase 3：把已产出的 step 折成 CLI 块（没有关联 AgentSession 时用 `CliStreamTimeline` 渲染，
+ * 与 Agent 控制台保持同一套块级视觉）。
+ */
+export function stepBlocksOf(step: PipelineStepArtifact | null): CliBlock[] {
+  if (!step) return []
+  const blocks: CliBlock[] = []
+  ;(step.conversation ?? []).forEach((message, index) => {
+    if (String(message.role) === 'system') return
+    blocks.push({
+      kind: 'history',
+      id: `step_hist_${index}`,
+      role: message.role === 'user' ? 'user' : 'assistant',
+      text: String(message.content ?? ''),
+      messageKind: null,
+      seq: index,
+      at: String(message.created_at ?? step.updated_at),
+    })
+  })
+  ;(step.tool_calls ?? []).forEach((call, index) => {
+    const args = (call.arguments ?? {}) as Record<string, unknown>
+    const command = String(args.command ?? args.path ?? call.name ?? 'tool')
+    blocks.push({
+      kind: 'exec',
+      id: `step_exec_${index}`,
+      callId: String(call.call_id ?? `step_${index}`),
+      command,
+      stdout: '',
+      stderr: '',
+      exitCode: typeof call.exit_code === 'number' ? call.exit_code : null,
+      ok: call.ok ?? null,
+      durationMs: typeof call.duration_ms === 'number' ? call.duration_ms : null,
+    })
+  })
+  return blocks
+}
+
+/** Phase 3：step 的 token 用量 → CLI 状态条形状 */
+export function stepUsageOf(step: PipelineStepArtifact | null): CliUsageState {
+  const usage = step?.usage ?? null
+  return {
+    inputTokens: Number(usage?.input_tokens ?? 0),
+    outputTokens: Number(usage?.output_tokens ?? 0),
+    cachedInputTokens: Number(usage?.cached_input_tokens ?? 0),
+    contextWindow: null,
+    source: null,
+  }
+}
 /** 追问快捷提示词 */
 const QUICK_PROMPTS = [
   '解释关键假设与理论依据',
@@ -82,6 +135,8 @@ export default function AgentChatTab({
   const [draftMsg, setDraftMsg] = useState('')
   const [reviseOutput, setReviseOutput] = useState(true)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  // Phase 3：本流水线的 Agent 会话（用于把「已关联会话」的步骤直接嵌进 `<CliAgentViewport />`）
+  const [stepSessions, setStepSessions] = useState<AgentSessionView[]>([])
 
   const activeStep: PipelineStepArtifact | null = useMemo(() => {
     if (detail.steps.length === 0) return null
@@ -95,6 +150,37 @@ export default function AgentChatTab({
     }
     return detail.steps[detail.steps.length - 1]
   }, [detail.steps, detail.awaiting_step_id, selectedStepId])
+  // Phase 3：拉一次本流水线的 Agent 会话表（步骤 ↔ 会话按 role/scope/attempt 对齐）
+  useEffect(() => {
+    let disposed = false
+    void (async () => {
+      try {
+        const list = await listAgentSessions({ pipelineId: detail.id, limit: 200 })
+        if (!disposed) setStepSessions(list.items)
+      } catch {
+        if (!disposed) setStepSessions([])
+      }
+    })()
+    return () => {
+      disposed = true
+    }
+  }, [detail.id, detail.steps.length, detail.status])
+
+  /** 当前 step 对应的 Agent 会话（同 role + scope 的最新一条） */
+  const stepSession: AgentSessionView | null = useMemo(() => {
+    if (!activeStep) return null
+    const matched = stepSessions.filter(
+      (item) =>
+        item.role_id === activeStep.role_id &&
+        (item.scope_key ?? '') === (activeStep.scope_key ?? '') &&
+        (activeStep.attempt_no === undefined || item.attempt_no === null
+          ? true
+          : item.attempt_no === activeStep.attempt_no),
+    )
+    if (matched.length === 0) return null
+    return matched.sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))[0] ?? null
+  }, [activeStep, stepSessions])
+
 
   useEffect(() => {
     const el = scrollRef.current
@@ -160,6 +246,53 @@ export default function AgentChatTab({
         旧对话页签：只对「已产出的 step」追问，不是实时会话。请改用右侧「Agent 控制台」
         （流式对话 / 工具调用 / 生命周期按钮 / 容器内交互终端，支持运行中插话）。
       </div>
+      {/* Phase 3：实时 CLI 视图 —— 已关联 AgentSession 的直接嵌 `<CliAgentViewport />`，
+          只有 step 产物的复用 `CliStreamTimeline` 的块级视觉（Plan / Exec / Diff / Usage 一套代码） */}
+      {activeStep ? (
+        <div className="flex min-h-0 flex-col" style={{ minHeight: '18rem', maxHeight: '52vh' }}>
+          {stepSession ? (
+            <CliAgentViewport
+              sessionId={stepSession.session_id}
+              session={stepSession}
+              compact
+              onSessionUpdated={(next) =>
+                setStepSessions((current) =>
+                  current.map((item) => (item.session_id === next.session_id ? next : item)),
+                )
+              }
+              extraHeader={
+                onInspectCli && activeStep.runner_meta ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+                    onClick={() => onInspectCli(activeStep.step_id)}
+                  >
+                    <TerminalIcon className="h-3 w-3" />
+                    查看 CLI 任务包
+                  </button>
+                ) : null
+              }
+            />
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel">
+              <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1 font-mono text-[10px] text-ink-500">
+                <Sparkles className="h-3 w-3" />
+                结构化 CLI 块（本步骤无关联 Agent 会话，展示落库产物）
+                {activeStep.cli_session_id ? (
+                  <span className="chip border-line bg-surface !px-1 !py-0 text-[10px]">
+                    {String(activeStep.cli_session_id).slice(0, 10)}
+                  </span>
+                ) : null}
+                <span className="ml-auto">
+                  in {stepUsageOf(activeStep).inputTokens} · out {stepUsageOf(activeStep).outputTokens}
+                </span>
+              </div>
+              <CliStreamTimeline blocks={stepBlocksOf(activeStep)} plan={[]} running={false} />
+            </div>
+          )}
+        </div>
+      ) : null}
+
       {/* 步骤选择器 */}
       <div className="card flex items-center gap-1.5 overflow-x-auto px-2 py-1.5">
         <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-ink-500">

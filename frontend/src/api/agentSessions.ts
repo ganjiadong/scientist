@@ -18,10 +18,14 @@ import type {
   AgentSessionInputResponse,
   AgentSessionListResponse,
   AgentSessionMessagesResponse,
+  AgentSessionInterruptResponse,
+  AgentSessionRunnerSwitchResponse,
   AgentSessionRejectResponse,
   AgentSessionRestartResponse,
   AgentSessionStopResponse,
   AgentSessionView,
+  ApprovalDecisionChoice,
+  ApprovalView,
 } from './types'
 
 export const AGENT_SESSIONS_BASE = '/api/v1/agent-sessions'
@@ -224,3 +228,95 @@ export function agentSessionEventsSocketUrl(
 }
 
 export default listAgentSessions
+
+// ---------------------------------------------------------------------------
+// Phase 3 · 原生 TUI 接管 / 引擎热切换 / 优雅中断
+// ---------------------------------------------------------------------------
+
+/**
+ * `PATCH /api/v1/agent-sessions/:id/runner` —— 跨 CLI 热切换（只在会话空闲时允许）。
+ *
+ * 切换会清空旧 `cli_session_id` 并把 **Handoff Digest** 写进 transcript（新引擎的下一轮
+ * `historySeed` 自带「前情提要」）。`running` 时会返回 409 `session_busy`。
+ */
+export function patchAgentSessionRunner(
+  sessionId: string,
+  patch: {
+    runnerKind?: string | null
+    executionTarget?: string | null
+    sandbox?: string | null
+    model?: string | null
+    binary?: string | null
+    /** 关掉自动交接摘要（默认生成） */
+    handoff?: boolean
+  },
+): Promise<AgentSessionRunnerSwitchResponse> {
+  return request<AgentSessionRunnerSwitchResponse>(
+    `${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/runner`,
+    {
+      method: 'PATCH',
+      json: {
+        ...(patch.runnerKind ? { runner_kind: patch.runnerKind } : {}),
+        ...(patch.executionTarget ? { execution_target: patch.executionTarget } : {}),
+        ...(patch.sandbox ? { sandbox: patch.sandbox } : {}),
+        ...(patch.model !== undefined ? { model: patch.model } : {}),
+        ...(patch.binary !== undefined ? { binary: patch.binary } : {}),
+        ...(patch.handoff !== undefined ? { handoff: patch.handoff } : {}),
+      },
+    },
+  )
+}
+
+/**
+ * `POST /api/v1/agent-sessions/:id/interrupt` —— 会话级优雅中断（SIGINT）。
+ *
+ * 与 `stop` 的区别：**不销毁会话**，当前 turn 收口回 `idle`，`cli_session_id` 保留，
+ * 补一句话就能接着聊。
+ */
+export function interruptAgentSession(sessionId: string): Promise<AgentSessionInterruptResponse> {
+  return request<AgentSessionInterruptResponse>(
+    `${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/interrupt`,
+    { method: 'POST' },
+  )
+}
+
+/**
+ * `ws(s)://<host>/api/v1/agent-sessions/:id/tui/ws?cols=&rows=`
+ *
+ * 容器 PTY 里直接跑该会话的真实交互式 CLI（`codex resume` / `claude --resume` / `dsh --resume`），
+ * 由后端注入 `pf_gw_` 临时令牌与持久化 CLI Home（容器内零真实密钥）。
+ */
+export function agentSessionTuiSocketUrl(
+  sessionId: string,
+  options: { cols?: number; rows?: number } = {},
+): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  const cols = Math.max(1, Math.trunc(Number(options.cols ?? 100)) || 100)
+  const rows = Math.max(1, Math.trunc(Number(options.rows ?? 30)) || 30)
+  return `${protocol}://${window.location.host}${AGENT_SESSIONS_BASE}/${encodeURIComponent(
+    sessionId,
+  )}/tui/ws?cols=${cols}&rows=${rows}`
+}
+
+/**
+ * `POST /api/v1/agent-sessions/:id/approvals/:approvalId/decision` —— 内联审批栏的落点
+ * （`choice` ∈ `allow_once | allow_for_run | allow_rule | deny`，语义同 run 级审批）。
+ */
+export function decideAgentSessionApproval(
+  sessionId: string,
+  approvalId: string,
+  payload: { choice: ApprovalDecisionChoice; note?: string },
+): Promise<{ ok: boolean; approval: ApprovalView }> {
+  return request<{ ok: boolean; approval: ApprovalView }>(
+    `${AGENT_SESSIONS_BASE}/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(
+      approvalId,
+    )}/decision`,
+    {
+      method: 'POST',
+      json: {
+        choice: payload.choice,
+        ...(payload.note ? { note: payload.note } : {}),
+      },
+    },
+  )
+}

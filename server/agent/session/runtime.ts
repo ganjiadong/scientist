@@ -190,12 +190,25 @@ export class AgentSessionRuntime {
       const built = await turn.build({ session: running, historySeed, pendingInput: queue })
       // Phase 2：把会话记录里的 CLI 原生会话 id 注入本步（Runner 据此 `resume`），
       // 并把 UCIP 事件通道接到会话事件总线（高频增量只广播、不进回放缓冲）。
+      // Phase 3：调用方（`pipelineEngine`）可能已经挂了 onUcipEvent（桥到流水线事件流），
+      // 这里**串联**而不是覆盖：两个订阅方都要收到（后者的异常不影响前者与 CLI 执行）。
+      const upstreamUcip = built.onUcipEvent
+      const busUcip = this.onUcipEvent
       const stepInput: AgentStepInput = {
         ...built,
         ...(running.cli_session_id ? { cli_session_id: running.cli_session_id } : {}),
         ...(running.cli_runner_kind ? { cli_runner_kind: running.cli_runner_kind } : {}),
-        ...(this.onUcipEvent
-          ? { onUcipEvent: (event: UcipEvent) => this.onUcipEvent?.(sessionId, event) }
+        ...(upstreamUcip || busUcip
+          ? {
+              onUcipEvent: (event: UcipEvent) => {
+                try {
+                  upstreamUcip?.(event)
+                } catch {
+                  /* 订阅方异常不能影响 CLI 执行 */
+                }
+                busUcip?.(sessionId, event)
+              },
+            }
           : {}),
       }
       // Runner 层：turn 级执行内核覆盖（外部 CLI）；缺省 = 构造时注入的 runStep（旧行为）

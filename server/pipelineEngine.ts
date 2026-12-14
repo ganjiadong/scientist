@@ -37,6 +37,8 @@ import type { RunnerRoute, RunnerScopeConfig } from './agent/runners/routing'
 import { resolveExecTarget } from './agent/runners/containerExec'
 import { buildRunnerStepMeta } from './pipeline/cliArtifacts'
 import { resolveSandboxModeForRole, type AgentRunnerConfig } from './agent/runners/types'
+// Phase 3：UCIP 细粒度交互事件（`cli.*`）→ 流水线事件流（过滤高频 delta，不撑爆 pipeline_events）
+import { ucipIsTransient, ucipPayload, type UcipEvent } from './agent/runners/ucip'
 // Runner 层集成（视图脱敏 / 路由解析 / 容器引用 / runner_selected 负载）已抽到 pipeline/：
 // 本文件只保留「取 hooks → 调这里 → 写日志与事件」的胶水。
 import {
@@ -586,6 +588,8 @@ const ROLE_OUTPUT_TYPE: Record<string, string> = {
 export class PipelineEngine {
   private runs = new Map<string, PipelineRecord>()
   private hooks: PipelineEngineHooks
+  /** Phase 3：`run|roleId|stage` → 外部 CLI 原生会话 id（跨 turn 续接；进程内缓存） */
+  private readonly cliSessions = new Map<string, string>()
   /** R2B：运行档位（PAPER_FACTORY_RUNTIME_PROFILE；默认 yolo = never + danger_full_access） */
   private runtime: RuntimeProfile
   /** R2B：工具策略接缝（默认按档位判定；legacy 档退回 allowAll） */
@@ -758,7 +762,83 @@ export class PipelineEngine {
       formatRunnerSelectedEvent({ stage, roleId, route, model }),
     )
     const executor: RunnerStepExecutor = this.hooks.runStepWithRunner ?? runStepWithRunner
-    return (input: AgentStepInput) => executor(input, config)
+    return async (input: AgentStepInput): Promise<AgentStepResult> => {
+      // Phase 3：① 透传 `cli_session_id`（上一 attempt / 上一 turn 捕获的原生会话 id，可续接）；
+      //          ② 把 UCIP 细粒度事件桥进流水线事件流（会话路径的转发由 runtime 负责串联）。
+      const carried = input.cli_session_id ? null : this.cliSessionIdOf(run, roleId, stage)
+      const downstream = input.onUcipEvent
+      const withPhase3: AgentStepInput = {
+        ...input,
+        ...(carried ? { cli_session_id: carried, cli_runner_kind: config.kind } : {}),
+        onUcipEvent: (event: UcipEvent) => {
+          try {
+            downstream?.(event)
+          } catch {
+            /* 订阅方异常不能影响 CLI 执行 */
+          }
+          this.forwardUcipToPipeline(run, stage, roleId, event)
+        },
+      }
+      const result = await executor(withPhase3, config)
+      this.rememberCliSessionId(run, roleId, stage, result?.cli_session_id ?? null)
+      return result
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3 · 外部 CLI 原生会话 id 的「透传 / 回写」
+  // ---------------------------------------------------------------------------
+
+  /** 内存 + 历史步骤两级查找：重启 / 重试后仍能续接上一次的 CLI 会话 */
+  private cliSessionIdOf(run: PipelineRecord, roleId: string, stage: number): string | null {
+    const key = `${run.id}|${roleId}|${stage}`
+    const cached = this.cliSessions.get(key)
+    if (cached) return cached
+    for (let index = run.steps.length - 1; index >= 0; index -= 1) {
+      const step = run.steps[index]
+      if (!step || step.role_id !== roleId) continue
+      if (Number(step.stage) !== Number(stage)) continue
+      const value = String(step.cli_session_id ?? '').trim()
+      if (value) return value
+    }
+    return null
+  }
+
+  private rememberCliSessionId(
+    run: PipelineRecord,
+    roleId: string,
+    stage: number,
+    cliSessionId: string | null | undefined,
+  ): void {
+    const value = String(cliSessionId ?? '').trim()
+    if (!value) return
+    this.cliSessions.set(`${run.id}|${roleId}|${stage}`, value)
+  }
+
+  /**
+   * UCIP → 流水线事件流。
+   *
+   * 高频增量（`cli.assistant.delta` / `cli.thinking.delta` / `cli.tool.exec.output`）**不进**
+   * `pipeline_events`（一次 CLI turn 能有上千帧，写库会把表撑爆）；结构化事件
+   * （exec started/finished、file.diff、plan、usage、turn.completed）照常落库，流水线视图据此
+   * 渲染 Plan / Exec / Diff / Usage 块。
+   */
+  private forwardUcipToPipeline(
+    run: PipelineRecord,
+    stage: number,
+    roleId: string,
+    event: UcipEvent,
+  ): void {
+    if (ucipIsTransient(event.type)) return
+    try {
+      this.pushEvent(run, event.type, {
+        stage,
+        role_id: roleId,
+        ...ucipPayload(event),
+      })
+    } catch {
+      /* 事件推送失败不能影响 CLI 执行 */
+    }
   }
 
   /**
@@ -4523,6 +4603,10 @@ export class PipelineEngine {
         turns: stepRes.turns,
         ...this.stepCostColumns(stepRes),
         ...(stepRes.runnerMeta ? { runner_meta: stepRes.runnerMeta } : {}),
+        // Phase 3：外部 CLI 原生会话 id（下一 attempt 续接 / TUI 接管都用它）
+        ...(this.cliSessionIdOf(run, roleId, stage)
+          ? { cli_session_id: this.cliSessionIdOf(run, roleId, stage) }
+          : {}),
       }
 
       run.steps.push(stepArtifact)
@@ -5037,6 +5121,10 @@ export class PipelineEngine {
           // R4：作用域与 attempt 序号（只增字段）
           scope_key: ready.scope_key,
           attempt_no: attemptSlot.current?.attempt_no ?? 1,
+          // Phase 3：外部 CLI 原生会话 id（下一 attempt 续接 / TUI 接管都用它）
+          ...(this.cliSessionIdOf(run, ready.node_id, stage)
+            ? { cli_session_id: this.cliSessionIdOf(run, ready.node_id, stage) }
+            : {}),
         }
         run.steps.push(stepArtifact)
         run.state.total_agent_calls += 1
