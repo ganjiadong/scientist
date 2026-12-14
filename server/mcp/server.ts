@@ -36,8 +36,10 @@ export const MCP_TOOL_NAMES = [
   'pf_get_stage_context',
   'pf_share_pull',
   'pf_report_blocked',
+  'pf_request_approval',
 ] as const
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number]
+
 
 export function isMcpToolName(value: unknown): value is McpToolName {
   return typeof value === 'string' && (MCP_TOOL_NAMES as readonly string[]).includes(value)
@@ -121,6 +123,15 @@ export interface McpToolOutcome {
  * `pf_report_blocked` 都要碰流水线状态、共享目录、事件流，那些都在 `store` / `pipelineEngine`
  * 里；MCP 层只负责**协议 + 校验 + 鉴权上下文**，业务动作由宿主注入（单测也能整体替换）。
  */
+/** `pf_request_approval` 的入参（协议层容错解析后传给宿主钩子） */
+export interface RequestApprovalArgs {
+  kind: 'shell' | 'file'
+  summary: string
+  detail: string | null
+  command: string | null
+  path: string | null
+}
+
 export interface McpHostHooks {
   stageContext: (context: McpContext, args: { section: string }) => Promise<McpToolOutcome> | McpToolOutcome
   sharePull: (
@@ -130,6 +141,16 @@ export interface McpHostHooks {
   reportBlocked: (
     context: McpContext,
     args: { reason: string; category: string | null; suggestedAction: string | null },
+  ) => Promise<McpToolOutcome> | McpToolOutcome
+  /**
+   * Phase 6 · `pf_request_approval`：**挂起**当前 CLI 请求，等前端行内审批栏的人工结论。
+   *
+   * 宿主钩子负责：yolo / 已放行缓存 → 秒回；否则落库 pending + 发 `cli.approval.requested`
+   * → 等用户点击 → 回 `{approved, decision, feedback?}` 唤醒 CLI。
+   */
+  requestApproval?: (
+    context: McpContext,
+    args: RequestApprovalArgs,
   ) => Promise<McpToolOutcome> | McpToolOutcome
   /** 结果已通过校验并落盘（宿主用它发事件 / 记账；抛错不影响工具返回） */
   onResultSubmitted?: (
@@ -232,6 +253,29 @@ export const MCP_TOOL_SPECS: readonly McpToolSpec[] = [
       ['reason'],
     ),
   },
+  {
+    name: 'pf_request_approval',
+    title: '请求人工审批（挂起等待放行）',
+    description:
+      '在人工审批档位下，发起一次高危操作前用它征求放行：宿主会**挂起这次工具调用**，' +
+      '把请求推到界面的行内审批栏，等用户点 `[Y] 允许一次` / `[A] 本会话放行` / `[N] 拒绝并反馈` 后' +
+      '把结论回给你（`approved` / `decision` / `feedback`）。yolo 档位（默认）会秒回放行，不会打断。' +
+      '被拒绝时请改用别的方案，不要重复提交同一操作。',
+    inputSchema: OBJECT_ARG(
+      {
+        kind: {
+          type: 'string',
+          enum: ['shell', 'file'],
+          description: '操作类型：shell（命令）/ file（写文件）',
+        },
+        summary: { type: 'string', description: '一句话说明要做什么（会显示在审批栏上）' },
+        detail: { type: 'string', description: '补充说明：为什么需要这一步、影响范围' },
+        command: { type: 'string', description: 'kind=shell 时的完整命令' },
+        path: { type: 'string', description: 'kind=file 时的目标路径（相对工作区）' },
+      },
+      ['kind', 'summary'],
+    ),
+  },
 ]
 
 // ---------------------------------------------------------------------------
@@ -271,7 +315,7 @@ export interface SubmitResultArgs {
 export function submitRoleResult(
   context: McpContext,
   args: SubmitResultArgs,
-  hooks: McpHostHooks = {} as McpHostHooks,
+  hooks: Partial<McpHostHooks> = {},
 ): McpToolOutcome {
   const validation = validateRolePayloadDetailed(args.payload, context.outputSchema ?? null)
   if (!validation.ok) {
@@ -340,7 +384,7 @@ export async function callMcpTool(
   name: string,
   rawArgs: Record<string, unknown>,
   context: McpContext,
-  hooks: McpHostHooks = {} as McpHostHooks,
+  hooks: Partial<McpHostHooks> = {},
 ): Promise<McpToolOutcome> {
   switch (name) {
     case 'pf_submit_result': {
@@ -383,6 +427,21 @@ export async function callMcpTool(
         return { ok: false, text: 'pf_report_blocked 在当前部署里不可用（宿主未接线）。' }
       }
       return await hooks.reportBlocked(context, { reason, category, suggestedAction })
+    }
+    case 'pf_request_approval': {
+      const summary = asString(rawArgs.summary)
+      if (!summary) {
+        return { ok: false, text: 'pf_request_approval 需要参数 `summary`（一句话说明要做什么、为什么）。' }
+      }
+      const command = asString(rawArgs.command) || null
+      const targetPath = asString(rawArgs.path) || null
+      const kindRaw = asString(rawArgs.kind).toLowerCase()
+      const kind: 'shell' | 'file' = kindRaw === 'file' || (!kindRaw && Boolean(targetPath)) ? 'file' : 'shell'
+      const detail = asString(rawArgs.detail) || null
+      if (!hooks.requestApproval) {
+        return { ok: false, text: 'pf_request_approval 在当前部署里不可用（宿主未接线）。' }
+      }
+      return await hooks.requestApproval(context, { kind, summary, detail, command, path: targetPath })
     }
     default:
       return { ok: false, text: `未知工具：${name}` }
@@ -431,7 +490,9 @@ export async function handleJsonRpcRequest(
         instructions:
           'Paper Factory 平台工具：用 pf_submit_result 交付结构化结果（比写 result.json 更可靠）；' +
           '需要上下文时用 pf_get_stage_context，需要共享资产时用 pf_share_pull，' +
-          '卡住时用 pf_report_blocked 登记（不要编造结果）。',
+          '卡住时用 pf_report_blocked 登记（不要编造结果）。' +
+          '人工审批档位下，高危操作前先调 pf_request_approval（会挂起等用户点击，别自己猜结论）；' +
+          '被拒绝就换方案，不要重复提交同一操作。',
       })
     }
     case 'notifications/initialized':

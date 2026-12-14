@@ -313,6 +313,47 @@ export function CliAgentViewport({
     }
   }
 
+  // Phase 6 · 行内审批栏的键盘快捷键：有 pending 审批且焦点不在输入框时，[Y]/[A]/[N] 直接生效
+  const pendingApproval = useMemo(
+    () =>
+      stream.blocks.find(
+        (block): block is CliApprovalBlock => block.kind === 'approval' && !block.decision,
+      ) ?? null,
+    [stream.blocks],
+  )
+  const pendingApprovalRef = useRef<CliApprovalBlock | null>(pendingApproval)
+  pendingApprovalRef.current = pendingApproval
+  const decideRef = useRef(decide)
+  decideRef.current = decide
+  const composerRef = useRef<HTMLDivElement | null>(null)
+
+  const focusComposer = useCallback(() => {
+    const scope = composerRef.current
+    if (!scope) return
+    const field = scope.querySelector('textarea, input')
+    if (field instanceof HTMLElement) field.focus()
+  }, [])
+
+  useEffect(() => {
+    if (view !== 'stream') return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (target) {
+        const tag = target.tagName
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return
+      }
+      const block = pendingApprovalRef.current
+      if (!block) return
+      const key = event.key.toLowerCase()
+      if (key !== 'y' && key !== 'a' && key !== 'n') return
+      event.preventDefault()
+      void decideRef.current(block, key === 'y' ? 'allow_once' : key === 'a' ? 'allow_session' : 'deny')
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [view])
+
   const search = useMemo(() => {
     if (searchFiles) return searchFiles
     const containerSessionId = session?.container_id ?? null
@@ -464,6 +505,8 @@ export function CliAgentViewport({
           plan={stream.plan}
           running={running}
           onApprovalDecision={(block, decision, feedback) => void decide(block, decision, feedback)}
+          onComposerFocus={focusComposer}
+          onOpenTui={() => setView('tui')}
         />
       ) : (
         <div className="flex flex-1 items-center justify-center gap-1.5 text-[11px] text-ink-500">
@@ -474,17 +517,19 @@ export function CliAgentViewport({
 
       {/* -------------------------------------------------------------- 输入区 */}
       {compact ? null : (
-        <CliComposer
-          session={session}
-          busy={busy}
-          running={running}
-          onSend={send}
-          onInterrupt={interrupt}
-          onSlash={slash}
-          {...(search ? { onSearchFiles: search } : {})}
-          notice={notice}
-          error={null}
-        />
+        <div ref={composerRef}>
+          <CliComposer
+            session={session}
+            busy={busy}
+            running={running}
+            onSend={send}
+            onInterrupt={interrupt}
+            onSlash={slash}
+            {...(search ? { onSearchFiles: search } : {})}
+            notice={notice}
+            error={null}
+          />
+        </div>
       )}
 
       <CliStatusBar

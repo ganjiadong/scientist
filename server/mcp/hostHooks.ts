@@ -17,7 +17,14 @@ import type { EvidenceRecord, MetricRecord } from '../evidence/types'
 import type { PipelineGoal } from '../pipeline/goal'
 import type { PipelineRecord } from '../pipelineEngine'
 import { normalizeRelativePath, pullFromShare } from '../shareTransfer'
-import type { McpContext, McpHostHooks, McpToolOutcome } from './server'
+import { RUNTIME_PROFILE_ENV, RUNTIME_PROFILE_PRESETS } from '../agent/runtime/policy'
+import {
+  requiresHumanApproval,
+  type ApprovalChoice,
+  type ApprovalRequest,
+  type ApprovalResolution,
+} from '../policy/approvals'
+import type { McpContext, McpHostHooks, McpToolOutcome, RequestApprovalArgs } from './server'
 
 /** 需要的 store 能力（结构化声明，便于单测用假 store；不 import 整个 ScientistStore） */
 export interface HostMcpStore {
@@ -42,7 +49,11 @@ export interface HostMcpStore {
   agentSessions?: {
     /** 会话事件流广播（`cli.blocked` → 前端 ActionNeededBanner） */
     notifyBlocked?(sessionId: string, payload: Record<string, unknown>): void
+    /** Phase 6：MCP 审批事件广播（`cli.approval.requested|resolved` → 行内审批栏） */
+    notifyCliApproval?(sessionId: string, phase: 'requested' | 'resolved', payload: Record<string, unknown>): void
   }
+  /** 审批落库 / 等待者 / 会话级放行缓存（`store.approvals` = `ApprovalStore`） */
+  approvals?: HostApprovalPort
 }
 
 export interface HostMcpHookOptions {
@@ -54,7 +65,41 @@ export interface HostMcpHookOptions {
   maxUpstreamSteps?: number
   /** 单段摘要字符上限（默认 400） */
   maxSummaryChars?: number
+  /**
+   * 当前部署的人工审批档位（`never` / `granular` / `untrusted` / `on_request`）。
+   *
+   * 缺省从 `PAPER_FACTORY_RUNTIME_PROFILE` 解析；只有 `untrusted` / `on_request`
+   * 才真的挂起 `pf_request_approval`。
+   */
+  approvalPolicy?: () => string | null
+  /** 等待人工决策的超时（毫秒，默认 10 分钟；超时自动 deny） */
+  approvalTimeoutMs?: number
   log?: (message: string) => void
+}
+
+/**
+ * 审批能力（`store.approvals` 注入；此处只声明用到的那部分，
+ * 单测可以直接给一个内存实现，不必拉起整个 store）。
+ */
+export interface HostApprovalPort {
+  /** 会话级放行缓存查询（`allow_for_run` / `allow_rule`） */
+  lookup(input: { run_id?: string; signature?: string | null; rule?: string | null }): ApprovalChoice | null
+  /** 发起审批并**等待**结论（落库 + `onPending` 回调 + 超时自动 deny） */
+  request(
+    input: {
+      run_id?: string
+      pipeline_id?: string
+      node_id?: string
+      step_id?: string | null
+      tool_call_id: string
+      kind: 'exec' | 'network' | 'write_outside_profile' | 'long_running'
+      payload: { cmd?: string; domain?: string; path?: string; estimated_duration_ms?: number }
+      justification: string
+      signature?: string
+      matched_rule?: string | null
+    },
+    hooks?: { onPending?: (request: ApprovalRequest) => void },
+  ): Promise<ApprovalResolution>
 }
 
 const SECTIONS = ['all', 'goal', 'upstream', 'coe', 'constraints', 'evidence'] as const
@@ -332,17 +377,227 @@ export function reportBlocked(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 6 · `pf_request_approval`（MCP 交互式审批双向闭环）
+// ---------------------------------------------------------------------------
+
+/** 默认等待人工决策的时间（默认 10 分钟）：超时自动 `deny`，避免连接被永久挂住 */
+export const MCP_APPROVAL_TIMEOUT_MS = 10 * 60 * 1000
+
 /**
- * 构造 `LlmGatewayOptions['mcp']`：三个工具 + 提交回执日志。
+ * 当前部署的人工审批档位。
+ *
+ * 只在 `untrusted` / `on_request`（`strict` 档）下挂起；`yolo`（默认）/ `granular`
+ * 一律秒回，避免默认路径上多出「等用户点同意」这一步（与策略层语义保持一致）。
+ */
+function approvalPolicyOf(options: HostMcpHookOptions): string {
+  if (options.approvalPolicy) {
+    try {
+      return options.approvalPolicy() ?? 'never'
+    } catch {
+      return 'never'
+    }
+  }
+  const preset = String(process.env[RUNTIME_PROFILE_ENV] ?? '')
+    .trim()
+    .toLowerCase()
+  return RUNTIME_PROFILE_PRESETS[preset]?.approval_policy ?? 'never'
+}
+
+/** 审批签名：`allow_session`（= `allow_for_run`）按它复用，粒度是「同会话同类操作」 */
+export function approvalSignatureOf(args: RequestApprovalArgs): string {
+  const subject = (args.command ?? args.path ?? args.summary).replace(/\s+/g, ' ').trim()
+  return `${args.kind}:${subject}`.slice(0, 400)
+}
+
+function decisionOfScope(scope: ApprovalChoice): 'allow_once' | 'allow_session' | 'deny' {
+  if (scope === 'deny') return 'deny'
+  return scope === 'allow_for_run' || scope === 'allow_rule' ? 'allow_session' : 'allow_once'
+}
+
+/**
+ * `pf_request_approval`：在人工审批档位下**挂起**这次工具调用，等前端行内审批栏的结论。
+ *
+ * 流程（与 `ApprovalStore` + `POST /agent-sessions/:id/approvals/:id/decision` 对接）：
+ * 1. `yolo` / `granular` 档 → 秒回放行（`bypass: 'policy'`）；
+ * 2. 会话内已有同类放行（`allow_for_run` / `allow_rule`）→ 秒回放行（`bypass: 'session_cache'`）；
+ * 3. 否则 `ApprovalStore.request()`：落 `approvals` 表 pending 行 + 发 `cli.approval.requested`
+ *    → 用户点 `[Y]/[A]/[N]` 时 `ApprovalStore.approve()` 唤醒等待者
+ *    → 这里发 `cli.approval.resolved` 并把 `{approved, decision, feedback?}` 回给 CLI；
+ * 4. 超时（默认 10 分钟）→ 自动 `deny`，绝不让 CLI 永久挂在一次请求上。
+ */
+export async function requestApproval(
+  store: HostMcpStore,
+  context: McpContext,
+  args: RequestApprovalArgs,
+  options: HostMcpHookOptions,
+): Promise<McpToolOutcome> {
+  const summary = clip(args.summary, 500) || '（未提供摘要）'
+  const detail = clip(args.detail ?? args.command ?? args.path ?? '', 2000) || null
+  const signature = approvalSignatureOf(args)
+  const policy = approvalPolicyOf(options)
+
+  // 1) 非人工档位：不挂起
+  if (!requiresHumanApproval(policy)) {
+    return {
+      ok: true,
+      text: `已直接放行（当前档位 approval_policy=${policy} 不做人工审批）：${summary}`,
+      structured: { approved: true, decision: 'allow_session', bypass: 'policy', policy, signature },
+    }
+  }
+
+  const port = store.approvals
+  if (!port) {
+    return {
+      ok: false,
+      text: 'pf_request_approval 在当前部署里不可用（宿主未接线审批存储）。',
+      structured: { approved: false, decision: 'deny', signature },
+    }
+  }
+
+  // 2) 本会话同类操作已放行
+  try {
+    const cached = port.lookup({ ...(context.runId ? { run_id: context.runId } : {}), signature })
+    if (cached === 'allow_for_run' || cached === 'allow_rule') {
+      return {
+        ok: true,
+        text: `本会话已放行同类操作（${cached}），无需再次审批：${summary}`,
+        structured: { approved: true, decision: 'allow_session', bypass: 'session_cache', signature },
+      }
+    }
+  } catch (err) {
+    options.log?.(`[mcp] 审批缓存查询失败（按未放行处理）：${(err as Error)?.message ?? String(err)}`)
+  }
+
+  const emit = (phase: 'requested' | 'resolved', payload: Record<string, unknown>): void => {
+    if (context.sessionId) {
+      try {
+        store.agentSessions?.notifyCliApproval?.(context.sessionId, phase, payload)
+      } catch (err) {
+        options.log?.(`[mcp] cli.approval.${phase} 广播失败（已忽略）：${(err as Error)?.message ?? String(err)}`)
+      }
+    }
+    if (context.runId) {
+      try {
+        store.events.append({
+          pipeline_id: context.runId,
+          type: phase === 'requested' ? 'cli_approval_requested' : 'cli_approval_resolved',
+          payload,
+        })
+      } catch {
+        /* 事件写入失败不影响审批结论 */
+      }
+    }
+  }
+
+  const envTimeoutMs = Number(process.env.PAPER_FACTORY_MCP_APPROVAL_TIMEOUT_MS ?? '')
+  const timeoutMs = Math.max(
+    1_000,
+    options.approvalTimeoutMs ??
+      (Number.isFinite(envTimeoutMs) && envTimeoutMs > 0 ? envTimeoutMs : MCP_APPROVAL_TIMEOUT_MS),
+  )
+  let approvalId = ''
+  let pending: Promise<ApprovalResolution>
+  try {
+    pending = port.request(
+      {
+        ...(context.runId ? { pipeline_id: context.runId } : {}),
+        node_id: context.stepId ?? '',
+        step_id: context.stepId ?? null,
+        tool_call_id: `mcp_${Date.now().toString(36)}`,
+        kind: args.kind === 'file' ? 'write_outside_profile' : 'exec',
+        payload: {
+          ...(args.command ? { cmd: args.command } : {}),
+          ...(args.path ? { path: args.path } : {}),
+        },
+        justification: summary,
+        signature,
+      },
+      {
+        onPending: (request) => {
+          approvalId = request.approval_id
+          emit('requested', {
+            approval_id: request.approval_id,
+            kind: args.kind,
+            summary,
+            ...(detail ? { detail } : {}),
+            signature,
+            expires_at: request.expires_at,
+          })
+        },
+      },
+    )
+  } catch (err) {
+    return {
+      ok: false,
+      text: `pf_request_approval 发起失败：${(err as Error)?.message ?? String(err)}`,
+      structured: { approved: false, decision: 'deny', signature },
+    }
+  }
+
+  const TIMEOUT = Symbol('pf_approval_timeout')
+  const raceTimer = new Promise<typeof TIMEOUT>((resolve) => {
+    const timer = setTimeout(() => resolve(TIMEOUT), timeoutMs)
+    timer.unref?.()
+  })
+  const outcome = await Promise.race([pending, raceTimer])
+
+  if (outcome === TIMEOUT) {
+    const feedback = `等待人工审批超时（${Math.round(timeoutMs / 1000)}s），已自动拒绝`
+    emit('resolved', { approval_id: approvalId, kind: args.kind, summary, decision: 'deny', feedback })
+    return {
+      ok: true,
+      text: `${feedback}：${summary}\n请换一个不需要人工放行的方案，或先用 pf_report_blocked 把情况登记给人工。`,
+      structured: { approved: false, decision: 'deny', feedback, approval_id: approvalId, signature },
+    }
+  }
+
+  const resolution = outcome as ApprovalResolution
+  const decision = decisionOfScope(resolution.scope)
+  const feedback = resolution.decided_by === 'timeout' ? '等待人工审批超时（自动拒绝）' : undefined
+  emit('resolved', {
+    approval_id: approvalId,
+    kind: args.kind,
+    summary,
+    decision,
+    ...(feedback ? { feedback } : {}),
+  })
+  if (decision === 'deny') {
+    return {
+      ok: true,
+      text:
+        `人工已拒绝：${summary}${feedback ? `（${feedback}）` : ''}\n` +
+        '请改用别的方案，不要重复提交同一操作；需要人工补数据 / 修环境时用 pf_report_blocked 登记。',
+      structured: {
+        approved: false,
+        decision,
+        approval_id: approvalId,
+        signature,
+        ...(feedback ? { feedback } : {}),
+      },
+    }
+  }
+  return {
+    ok: true,
+    text: `人工已放行（${decision}）：${summary}\n可以继续执行这一步。`,
+    structured: { approved: true, decision, approval_id: approvalId, signature },
+  }
+}
+
+/**
+ * 构造 `LlmGatewayOptions['mcp']`：五个工具 + 提交回执日志。
  *
  * `pf_submit_result` 的落盘/内存确认由协议层完成，这里只记一行日志（网关侧还有
- * `submittedResult` 的租约闭环，见 `gateway.ts` 的 `/mcp` 分支）。
+ * `submittedResult` 的租约闭环，见 `gateway.ts` 的 `/mcp` 分支）；
+ * `pf_request_approval` 复用 `ApprovalStore`（落库 + 等待者 + 会话级放行缓存），
+ * 决策由既有 `POST /api/v1/agent-sessions/:id/approvals/:approvalId/decision` 唤醒。
  */
 export function createHostMcpHooks(store: HostMcpStore, options: HostMcpHookOptions): Partial<McpHostHooks> {
   return {
     stageContext: (context, args) => getStageContext(store, context, args, options),
     sharePull: (context, args) => sharePull(store, context, args, options),
     reportBlocked: (context, args) => reportBlocked(store, context, args, options),
+    requestApproval: (context, args) => requestApproval(store, context, args, options),
     onResultSubmitted: (context, _payload, meta) => {
       options.log?.(
         `[mcp] 结构化结果已提交（run=${context.runId ?? '-'} step=${context.stepId ?? '-'} stored=${meta.stored}）`,

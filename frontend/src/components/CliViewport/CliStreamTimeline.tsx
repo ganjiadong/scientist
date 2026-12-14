@@ -35,6 +35,7 @@ import {
   type CliApprovalBlock,
   type CliAssistantBlock,
   type CliBlock,
+  type CliBlockedBlock,
   type CliDiffBlock,
   type CliDividerBlock,
   type CliExecBlock,
@@ -54,6 +55,9 @@ export interface CliStreamTimelineProps {
   ) => void
   /** 是否还有 in-flight turn（决定是否显示「等待中」尾巴） */
   running?: boolean
+  /** `cli.blocked` 卡片上的两个快捷入口（不传就只显示文字提示） */
+  onComposerFocus?: () => void
+  onOpenTui?: () => void
   emptyHint?: string
 }
 
@@ -304,6 +308,67 @@ function ApprovalBar({
   )
 }
 
+/** Phase 6 · `cli.blocked`：CLI 显式上报阻塞 → 琥珀色告警卡片 + 两个排障入口 */
+function BlockedBlockView({
+  block,
+  onComposerFocus,
+  onOpenTui,
+}: {
+  block: CliBlockedBlock
+  onComposerFocus?: () => void
+  onOpenTui?: () => void
+}) {
+  return (
+    <div className="rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-1.5">
+      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+        <span className="font-medium text-amber-200">CLI 报告阻塞 · 需要人工介入</span>
+        {block.category ? (
+          <span className="chip !px-1 !py-0 border-amber-500/40 bg-amber-500/15 font-mono text-[10px] text-amber-200">
+            {block.category}
+          </span>
+        ) : null}
+        {block.stage !== null ? (
+          <span className="chip !px-1 !py-0 border-line bg-surface font-mono text-[10px] text-ink-500">
+            S{block.stage}
+            {block.roleId ? ` · ${block.roleId}` : ''}
+          </span>
+        ) : null}
+        <span className="ml-auto font-mono text-[10px] text-ink-300">{formatTime(block.at)}</span>
+      </div>
+      <div className="mt-1 whitespace-pre-wrap break-words font-sans text-[11.5px] leading-[1.5] text-amber-100">
+        {block.reason}
+      </div>
+      {block.suggestedAction ? (
+        <div className="mt-1 rounded bg-amber-950/30 px-2 py-1 text-[11px] leading-[1.45] text-amber-200/90">
+          <span className="font-mono text-[10px] text-amber-300/80">建议：</span>
+          {block.suggestedAction}
+        </div>
+      ) : null}
+      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+        <button
+          type="button"
+          className="btn !py-0.5 !text-[10px]"
+          onClick={onComposerFocus}
+          disabled={!onComposerFocus}
+          title="把焦点放到下面的输入框，补充信息后让 CLI 接着跑"
+        >
+          在下方补充指令
+        </button>
+        <button
+          type="button"
+          className="btn !py-0.5 !text-[10px]"
+          onClick={onOpenTui}
+          disabled={!onOpenTui}
+          title="切到原生终端 TUI 直接接管这个会话排障"
+        >
+          切到原生终端排障
+        </button>
+      </div>
+    </div>
+  )
+}
+
 function HistoryBlockView({ block }: { block: CliHistoryBlock }) {
   const isUser = block.role === 'user'
   return (
@@ -359,9 +424,13 @@ function DividerBlockView({ block }: { block: CliDividerBlock }) {
 const BlockView = memo(function BlockView({
   block,
   onDecision,
+  onComposerFocus,
+  onOpenTui,
 }: {
   block: CliBlock
   onDecision?: CliStreamTimelineProps['onApprovalDecision']
+  onComposerFocus?: () => void
+  onOpenTui?: () => void
 }) {
   switch (block.kind) {
     case 'history':
@@ -378,6 +447,8 @@ const BlockView = memo(function BlockView({
       return <ApprovalBar block={block} onDecision={onDecision} />
     case 'divider':
       return <DividerBlockView block={block} />
+    case 'blocked':
+      return <BlockedBlockView block={block} onComposerFocus={onComposerFocus} onOpenTui={onOpenTui} />
     default:
       return null
   }
@@ -387,6 +458,8 @@ export function CliStreamTimeline({
   blocks,
   plan,
   onApprovalDecision,
+  onComposerFocus,
+  onOpenTui,
   running = false,
   emptyHint,
 }: CliStreamTimelineProps) {
@@ -413,7 +486,13 @@ export function CliStreamTimeline({
       <PlanBar plan={plan} />
       <div className="min-h-0 flex-1 space-y-1.5 overflow-auto px-2 py-2">
         {blocks.map((block) => (
-          <BlockView key={block.id} block={block} onDecision={onApprovalDecision} />
+          <BlockView
+            key={block.id}
+            block={block}
+            onDecision={onApprovalDecision}
+            onComposerFocus={onComposerFocus}
+            onOpenTui={onOpenTui}
+          />
         ))}
         {tail === 'waiting' ? (
           <div className="flex items-center gap-1.5 px-1 py-1 font-mono text-[10px] text-ink-500">

@@ -1720,6 +1720,17 @@ export interface UcipApprovalResolvedEvent {
   feedback?: string
 }
 
+/** Phase 6 · `pf_report_blocked` 的会话侧回执（前端渲染阻塞卡片） */
+export interface UcipBlockedEvent {
+  type: 'cli.blocked'
+  reason: string
+  category?: string
+  suggested_action?: string | null
+  role_id?: string | null
+  stage?: number | null
+  at?: string
+}
+
 export interface UcipAssistantDeltaEvent {
   type: 'cli.assistant.delta'
   text: string
@@ -1757,6 +1768,7 @@ export type UcipEvent =
   | UcipFileDiffEvent
   | UcipApprovalRequestedEvent
   | UcipApprovalResolvedEvent
+  | UcipBlockedEvent
   | UcipAssistantDeltaEvent
   | UcipAssistantCompletedEvent
   | UcipTurnUsageEvent

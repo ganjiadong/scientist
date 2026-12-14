@@ -1397,6 +1397,8 @@ async function startServer(): Promise<void> {
     //
     // Phase 5：同时注入 MCP 宿主钩子 —— `pf_get_stage_context` / `pf_share_pull` /
     // `pf_report_blocked` 从这里真正接上 store（流水线 goal / 步骤 / 证据台账、共享目录、事件流）。
+    // Phase 6：`pf_request_approval` 挂起等人工 —— 复用 `store.approvals`（落库 + 等待者 +
+    // 会话级放行缓存），决策入口仍是 `POST /api/v1/agent-sessions/:id/approvals/:id/decision`。
     const mcpHooks = createHostMcpHooks(store, {
       shareRoot: store.getStorageLayoutView().shared_root,
       log: (message) => console.log(message),
@@ -1408,7 +1410,8 @@ async function startServer(): Promise<void> {
             `（容器内 http://host.docker.internal:${gateway.port}，CLI 只持有 pf_gw_ 临时令牌）`,
         )
         console.log(
-          `[Paper Factory] MCP: enabled (/mcp，4 工具：pf_submit_result / pf_get_stage_context / pf_share_pull / pf_report_blocked)`,
+          `[Paper Factory] MCP: enabled (/mcp，5 工具：pf_submit_result / pf_get_stage_context /` +
+            ' pf_share_pull / pf_report_blocked / pf_request_approval）',
         )
       })
       .catch((err) => {

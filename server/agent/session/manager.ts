@@ -920,6 +920,24 @@ export class AgentSessionManager {
     }
   }
 
+  /**
+   * Phase 6：MCP `pf_request_approval` 的会话侧回执 —— 广播 `cli.approval.requested|resolved`。
+   *
+   * 前端 `ucipReducer` 把 requested 归约成行内审批栏（`[Y]/[A]/[N]`），resolved 就地回填决定；
+   * 用户的点击走既有 `POST /:id/approvals/:approvalId/decision`，由 `ApprovalStore` 唤醒挂起的 MCP 请求。
+   */
+  notifyCliApproval(
+    sessionId: string,
+    phase: 'requested' | 'resolved',
+    payload: Record<string, unknown>,
+  ): void {
+    try {
+      this.events.publish(sessionId, `cli.approval.${phase}`, payload)
+    } catch (err) {
+      this.log('[agent-session] 审批事件广播失败（忽略）', err)
+    }
+  }
+
   /** `stop`：abort 当前 turn → `stopped`；幂等 */
   async stopSession(
     id: string,

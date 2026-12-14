@@ -38,6 +38,7 @@ export const UCIP_EVENT_TYPES: ReadonlySet<string> = new Set<string>([
   'cli.file.diff',
   'cli.approval.requested',
   'cli.approval.resolved',
+  'cli.blocked',
   'cli.assistant.delta',
   'cli.assistant.completed',
   'cli.turn.usage',
@@ -111,6 +112,18 @@ export interface CliApprovalBlock {
   feedback?: string
 }
 
+/** Phase 6 · `cli.blocked`：CLI 显式上报阻塞（前端出琥珀色卡片，引导人工介入） */
+export interface CliBlockedBlock {
+  kind: 'blocked'
+  id: string
+  reason: string
+  category: string | null
+  suggestedAction: string | null
+  roleId: string | null
+  stage: number | null
+  at: string
+}
+
 export interface CliDividerBlock {
   kind: 'divider'
   id: string
@@ -125,6 +138,7 @@ export type CliBlock =
   | CliDiffBlock
   | CliApprovalBlock
   | CliDividerBlock
+  | CliBlockedBlock
 
 export interface CliUsageState {
   inputTokens: number
@@ -442,6 +456,27 @@ export function applyUcipEvent(state: CliStreamState, event: UcipEvent): CliStre
         status: event.ok ? 'completed' : 'failed',
         cliSessionId: event.cli_session_id ?? state.cliSessionId,
       }
+    }
+
+    case 'cli.blocked': {
+      // 同一条阻塞可能被重复上报（CLI 重试 / 断线重放）：连续重复只保留一条
+      const reason = String((event as { reason?: unknown }).reason ?? '').trim()
+      const category = asString((event as { category?: unknown }).category) || null
+      const last = state.blocks[state.blocks.length - 1]
+      if (last && last.kind === 'blocked' && last.reason === reason && last.category === category) {
+        return state
+      }
+      const block: CliBlockedBlock = {
+        kind: 'blocked',
+        id: nextId(state, 'blocked'),
+        reason: reason || '（CLI 报告阻塞，但没给原因）',
+        category,
+        suggestedAction: asString((event as { suggested_action?: unknown }).suggested_action) || null,
+        roleId: asString((event as { role_id?: unknown }).role_id) || null,
+        stage: asNumber((event as { stage?: unknown }).stage),
+        at: asString((event as { at?: unknown }).at) || new Date().toISOString(),
+      }
+      return { ...state, blocks: pushBlocks(state, [block]), seq: state.seq + 1 }
     }
 
     default:

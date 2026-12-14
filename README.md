@@ -313,6 +313,7 @@ ws://<host>/api/v1/agent-sessions/<id>/tui/ws?cols=120&rows=32
 | `pf_get_stage_context` | 按需拉取 Goal / 上游摘要 / CoE 证据要求 / 约束（`section` 可选），减少首轮 Prompt 膨胀 |
 | `pf_share_pull` | 受控从只读 `/share` 拉取权重 / 数据集到工作区并记事件（宿主钩子实现） |
 | `pf_report_blocked` | 显式登记阻塞原因（`category` / `suggested_action`），触发前端人工介入提示 |
+| `pf_request_approval` | 在人工审批档位下**挂起**本次工具调用，等前端行内审批栏的 `[Y]/[A]/[N]`；yolo 档秒回放行（Phase 6） |
 
 **令牌即身份**：CLI 不传、也不能传任何内部 ID —— `sessionId` / `runId` / `stepId` /
 `roleId` / 工作区与交付物路径全部由网关从令牌租约（`GatewayLease`）解析，模型既伪造不了别人的
@@ -432,6 +433,62 @@ npm run acceptance:fullstack -- --offline --verbose
 | D. Agent Session | 创建会话 → `PATCH /:id/runner` 热切换 `codex → claude_code → dsh` + Handoff Digest → `POST /:id/interrupt` 优雅中断（中断不销毁会话） |
 
 退出码 `0` = 全绿；非 `0` 打印失败明细（`✖ 名称 — 原因`），可直接挂进 CI。
+
+### Phase 6：MCP 交互式审批双向闭环（`pf_request_approval`）
+
+Phase 5 的审批只是「前端有按钮、后端有表」，外部 CLI 没有任何**运行中挂起等人工**的通道。
+Phase 6 补上第 5 个 MCP 工具，把这条双向通道打通：
+
+| 场景 | 行为 |
+| --- | --- |
+| `yolo` / `granular`（默认档） | 秒回 `{approved: true, decision: 'allow_session', bypass: 'policy'}`，不打断 |
+| 本会话已放行同类操作 | 秒回（`bypass: 'session_cache'`，命中 `ApprovalStore` 的 `allow_for_run`） |
+| `strict`(`on_request`) / `untrusted` | 落 `approvals` 表 pending 行 → 广播 `cli.approval.requested` → **挂起** → 用户点 `[Y]/[A]/[N]` → `cli.approval.resolved` → `{approved, decision, feedback?}` 回给 CLI |
+| 超时（默认 10 分钟，`PAPER_FACTORY_MCP_APPROVAL_TIMEOUT_MS` 可调） | 自动 `deny` + `feedback=超时`，绝不让 CLI 永久挂住 |
+
+三段接线：
+
+1. `server/mcp/server.ts` 第 5 个工具（`kind: shell|file` / `summary` / `detail?` / `command?` / `path?`）；
+2. `server/mcp/hostHooks.ts` 的 `requestApproval()` 复用**真实** `ApprovalStore`（等待者 + 会话级放行缓存 +
+   落库），`onPending` 里广播 `cli.approval.requested` 并写 `cli_approval_requested` 时间线事件；
+3. 用户点击走既有 `POST /api/v1/agent-sessions/:id/approvals/:approvalId/decision`
+   → `ApprovalStore.approve()` 唤醒挂起的 Promise（`manager.notifyCliApproval()` 负责发 `cli.approval.*`）。
+
+前端（`ucipReducer` + `CliStreamTimeline`）：
+
+- `cli.approval.requested` → 行内审批栏，`resolved` 就地回填为已决议态；
+- `[Y] 允许一次` / `[A] 本会话放行`（= `allow_for_run`）/ `[N] 拒绝并反馈`；
+- **键盘快捷键**：存在 pending 审批且焦点不在输入框时，`Y` / `A` / `N` 直接生效；
+- `cli.blocked` → 琥珀色**阻塞卡片**（原因 / 分类 / 建议 + 「在下方补充指令」「切到原生终端排障」两个入口），
+  之前这类事件只写后端、前端 `default` 分支直接丢弃。
+
+### Phase 6：真机冒烟 `npm run acceptance:fullstack -- --live`
+
+离线那 14 项（A–D）在任意机器上零依赖跑通；`--live` 追加真机验收（GPU 工作站 / 已部署实例）：
+
+```bash
+npm run acceptance:fullstack -- --live \
+  --base-url http://127.0.0.1:3000 \
+  --project-id <项目 id> \
+  --runner codex \
+  --timeout 180000
+```
+
+| 检查 | 说明 |
+| --- | --- |
+| `GET /api/v1/health` | 服务在线 + docker / GPU 概览 |
+| `GET /projects/:id/runners/probe` | 项目 1:1 容器内 `/opt/pf-tools/bin/<runner>` 已挂载且可执行（容器未运行 → `skipped`，不算失败） |
+| 只读探活回合 | 建临时 standalone 会话 → 发「只回复 PONG」→ 轮询 transcript 等到 assistant 回复 → 断言 `usage.input_tokens > 0`（证明 CLI 走的是统一网关而不是直连） |
+| `/tui/ws` 握手 | 连上后等 `ready` 帧即干净关闭；未开 `PAPER_FACTORY_TERMINAL_ENABLED` / 容器未就绪 → `skipped` |
+| 清理 | `POST /:id/stop` 收掉临时会话（不删数据） |
+
+任一项失败退出码非 0，可直接当部署后的冒烟门禁。
+
+### Phase 6：两处细节修复
+
+- `workspaceSnapshot.ts` 的 `restoredPaths` 改成在 `git checkout` **之前**取 diff —— 之前先 checkout 再算，
+  工作区已与快照一致、diff 为空，于是「回滚明明生效却报恢复 0 个文件」；
+- `cli.blocked` 现在有独立块 + 卡片，并**双写**流水线事件（`cli_blocked`）与会话事件流（`cli.blocked`）。
 
 ---
 

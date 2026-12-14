@@ -30,6 +30,7 @@ import {
   planProgress,
   withHistory,
   type CliApprovalBlock,
+  type CliBlockedBlock,
   type CliAssistantBlock,
   type CliDiffBlock,
   type CliExecBlock,
@@ -67,11 +68,11 @@ function message(seq: number, role: string, content: string): AgentSessionMessag
 }
 
 // ---------------------------------------------------------------------------
-// 事件类型清单与 13 类覆盖面
+// 事件类型清单与 14 类覆盖面（Phase 6 新增 `cli.blocked`）
 // ---------------------------------------------------------------------------
 
-test('ucipReducer: 事件清单与 13 类 cli.* 一致', () => {
-  assert.equal(UCIP_EVENT_TYPES.size, 13)
+test('ucipReducer: 事件清单与 14 类 cli.* 一致', () => {
+  assert.equal(UCIP_EVENT_TYPES.size, 14)
   assert.equal(isUcipEventType('cli.tool.exec.output'), true)
   assert.equal(isUcipEventType('turn_finished'), false)
 })
@@ -247,6 +248,54 @@ test('ucipReducer: 审批 requested/resolved 就地回填决定', () => {
     decision: 'allow_once',
   })
   assert.equal(orphan, resolved)
+})
+
+// ---------------------------------------------------------------------------
+// Phase 6 · cli.blocked（阻塞卡片）
+// ---------------------------------------------------------------------------
+
+test('ucipReducer: cli.blocked 归约为阻塞块（原因 / 分类 / 建议 / 时间戳），重复上报去重', () => {
+  // 会话 WS 帧进来（不走 UCIP 的 type 字段，而是靠 event_type 路由）
+  const state = applySessionFrame(emptyCliStreamState(), {
+    type: 'event',
+    seq: 7,
+    event_type: 'cli.blocked',
+    payload: {
+      reason: '缺少 val split 的标注文件',
+      category: 'missing_input',
+      suggested_action: '把 annotations/val.jsonl 放进 /workspace/data',
+      role_id: 'data_steward',
+      stage: 2,
+    },
+    at: '2026-01-01T00:00:00.000Z',
+  })
+  const blocked = state.blocks.filter((block): block is CliBlockedBlock => block.kind === 'blocked')
+  assert.equal(blocked.length, 1)
+  assert.equal(blocked[0]?.reason, '缺少 val split 的标注文件')
+  assert.equal(blocked[0]?.category, 'missing_input')
+  assert.equal(blocked[0]?.suggestedAction, '把 annotations/val.jsonl 放进 /workspace/data')
+  assert.equal(blocked[0]?.roleId, 'data_steward')
+  assert.equal(blocked[0]?.stage, 2)
+  assert.ok(blocked[0]?.at, '阻塞块必须带时间戳（卡片右上角要显示）')
+
+  // 同一条阻塞重复上报（CLI 重试 / 断线重放）只保留一条
+  const repeated = applyUcipEvent(state, {
+    type: 'cli.blocked',
+    reason: '缺少 val split 的标注文件',
+    category: 'missing_input',
+  } as UcipEvent)
+  assert.equal(repeated, state, '连续重复的阻塞事件不改状态')
+
+  // 不同原因的阻塞是新块（保留上下文里的排查历史）
+  const second = applyUcipEvent(state, {
+    type: 'cli.blocked',
+    reason: 'torch 版本与容器不符',
+    category: 'environment',
+  } as UcipEvent)
+  assert.equal(
+    second.blocks.filter((block): block is CliBlockedBlock => block.kind === 'blocked').length,
+    2,
+  )
 })
 
 // ---------------------------------------------------------------------------

@@ -195,15 +195,22 @@ export function rollbackWorkspaceToSnapshot(
     }
   }
 
-  // 2) 恢复快照里的已跟踪文件（排除 .pf/）
+  // 2) **先算清单**再 checkout：`git checkout <ref> -- .` 之后工作区已与 ref 一致，
+  //    那时再取 diff 会得到空集 —— `restoredPaths` 就会「明明恢复了文件却报空」。
+  const restored = splitPaths(
+    git(root, ['diff', '--name-only', '--diff-filter=MD', ref, '--', '.', PF_EXCLUDE], timeoutMs).stdout,
+  )
+  const added = splitPaths(
+    git(root, ['diff', '--name-only', '--diff-filter=A', ref, '--', '.', PF_EXCLUDE], timeoutMs).stdout,
+  )
+
+  // 3) 恢复快照里的已跟踪文件（排除 .pf/）
   const checkout = git(root, ['checkout', ref, '--', '.', PF_EXCLUDE], timeoutMs)
   if (!checkout.ok) {
     return { ok: false, safetyRef, restoredPaths: [], removedPaths: [], error: checkout.stderr || 'checkout_failed' }
   }
 
-  // 3) 删掉快照之后新增的已跟踪文件（否则「回滚」会留下一堆不该在的文件）
-  const restored = splitPaths(git(root, ['diff', '--name-only', '--diff-filter=MD', ref, '--', '.', PF_EXCLUDE], timeoutMs).stdout)
-  const added = splitPaths(git(root, ['diff', '--name-only', '--diff-filter=A', ref, '--', '.', PF_EXCLUDE], timeoutMs).stdout)
+  // 4) 删掉快照之后新增的已跟踪文件（否则「回滚」会留下一堆不该在的文件）
   const removed: string[] = []
   for (const relative of added) {
     if (relative.startsWith('.pf/') || relative.includes('..')) continue

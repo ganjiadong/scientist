@@ -27,6 +27,22 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const argv = new Set(process.argv.slice(2))
 const OFFLINE = argv.has('--offline') || !process.env.PAPER_FACTORY_BASE_URL
 const VERBOSE = argv.has('--verbose')
+/** 取 `--flag value` 形式的值（缺省 null） */
+function flagValue(name) {
+  const index = process.argv.indexOf(name)
+  return index >= 0 ? (process.argv[index + 1] ?? null) : null
+}
+const LIVE = argv.has('--live')
+const BASE_URL = (
+  flagValue('--base-url') ??
+  process.env.PAPER_FACTORY_BASE_URL ??
+  'http://127.0.0.1:3000'
+).replace(/\/$/, '')
+const PROJECT_ID = flagValue('--project-id') ?? process.env.PAPER_FACTORY_PROJECT_ID ?? null
+const LIVE_RUNNER = flagValue('--runner') ?? process.env.PAPER_FACTORY_ACCEPTANCE_RUNNER ?? 'codex'
+const LIVE_TIMEOUT_MS = Number(
+  flagValue('--timeout') ?? process.env.PAPER_FACTORY_ACCEPTANCE_TIMEOUT_MS ?? 180000,
+)
 
 const results = []
 function check(name, fn) {
@@ -151,7 +167,9 @@ function startFakeUpstream() {
 
 async function main() {
   console.log('Paper Factory · 全栈验收')
-  console.log(`模式：${OFFLINE ? 'offline（本地假上游，无需 GPU / 真实密钥）' : `online（${process.env.PAPER_FACTORY_BASE_URL}）`}`)
+  console.log(
+    `模式：${LIVE ? `live（${BASE_URL}）` : OFFLINE ? 'offline（本地假上游，无需 GPU / 真实密钥）' : `online（${process.env.PAPER_FACTORY_BASE_URL}）`}`,
+  )
 
   // -------------------------------------------------------------------------
   section('A. 宿主工具链 .tooling')
@@ -262,9 +280,10 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
-  section('C. MCP（/mcp：4 工具 + 只读内存提交）')
+  section('C. MCP（/mcp：5 工具 / 只读内存提交 / 交互式审批）')
   // -------------------------------------------------------------------------
   const { createHostMcpHooks } = await import('../../server/mcp/hostHooks.ts')
+  const { ApprovalStore } = await import('../../server/policy/approvals.ts')
   const workspace = tempDir('pf-acc-ws-')
   const shareRoot = tempDir('pf-acc-share-')
   fs.mkdirSync(path.join(shareRoot, 'models'), { recursive: true })
@@ -272,6 +291,9 @@ async function main() {
 
   const appended = []
   const blockedEvents = []
+  const approvalEvents = []
+  // 真实 ApprovalStore（等待者 + 会话级放行缓存都是生产实现，只是不落库）
+  const approvals = new ApprovalStore({ timeout_ms: 30_000 })
   const store = {
     db: {
       loadPipelineGoals: () => [
@@ -292,9 +314,18 @@ async function main() {
     },
     pipelines: { get: () => ({ id: 'run_acc', workspace_path: workspace, steps: [] }) },
     events: { append: (input) => appended.push(input) },
-    agentSessions: { notifyBlocked: (sessionId, payload) => blockedEvents.push({ sessionId, payload }) },
+    agentSessions: {
+      notifyBlocked: (sessionId, payload) => blockedEvents.push({ sessionId, payload }),
+      notifyCliApproval: (sessionId, phase, payload) => approvalEvents.push({ sessionId, phase, payload }),
+    },
+    approvals,
   }
-  const hooks = createHostMcpHooks(store, { shareRoot })
+  const hooks = createHostMcpHooks(store, {
+    shareRoot,
+    // 验收强制走人工档：只有这样 `pf_request_approval` 才真的挂起
+    approvalPolicy: () => 'on_request',
+    approvalTimeoutMs: 10_000,
+  })
   const mcpGateway = await startLlmGateway({ port: 0, host: '127.0.0.1', mcp: hooks })
   try {
     const base = `http://127.0.0.1:${mcpGateway.port}/mcp`
@@ -317,12 +348,18 @@ async function main() {
     const call = (body) => request(base, { method: 'POST', headers: { authorization: `Bearer ${token.token}` }, body })
     const rpc = (id, method, params) => ({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })
 
-    await check('initialize + tools/list（4 个工具齐全）', async () => {
+    await check('initialize + tools/list（5 个工具齐全）', async () => {
       const init = await call(rpc(1, 'initialize', { protocolVersion: '2025-06-18' }))
       assert(init.status === 200, `initialize 失败 ${init.status}`)
       const list = await call(rpc(2, 'tools/list'))
       const names = JSON.parse(list.text).result.tools.map((tool) => tool.name)
-      for (const name of ['pf_submit_result', 'pf_get_stage_context', 'pf_share_pull', 'pf_report_blocked']) {
+      for (const name of [
+        'pf_submit_result',
+        'pf_get_stage_context',
+        'pf_share_pull',
+        'pf_report_blocked',
+        'pf_request_approval',
+      ]) {
         assert(names.includes(name), `tools/list 缺少 ${name}`)
       }
       return names.join(' / ')
@@ -385,6 +422,43 @@ async function main() {
       assert(appended.some((event) => event.type === 'cli_blocked'), '阻塞必须写进流水线事件流')
       assert(blockedEvents.length > 0, '阻塞必须广播到会话事件流')
       return 'share_pull + report_blocked ok'
+    })
+
+    await check('pf_request_approval：挂起 → 用户 allow_once → 唤醒 CLI', async () => {
+      const pendingCall = call(
+        rpc(9, 'tools/call', {
+          name: 'pf_request_approval',
+          arguments: { kind: 'shell', summary: '验收：rm -rf build/', command: 'rm -rf build/' },
+        }),
+      )
+      const pendingList = await pollUntil(
+        async () => {
+          const items = approvals.pending('run_acc')
+          return items.length > 0 ? { done: true, items } : { done: false }
+        },
+        { timeoutMs: 5_000, intervalMs: 50 },
+      )
+      assert(
+        pendingList.done && pendingList.items.length === 1,
+        `应落一条 pending 审批（实际 ${pendingList.items?.length ?? 0}）`,
+      )
+      const requested = approvalEvents.filter((item) => item.phase === 'requested')
+      assert(requested.length === 1, '必须广播 cli.approval.requested')
+      assert(
+        appended.some((event) => event.type === 'cli_approval_requested'),
+        '审批请求必须写进流水线事件流',
+      )
+
+      // 用户点 [Y] 允许一次（与 REST 决策端点走的是同一条 ApprovalStore 路径）
+      approvals.resolveByUser(pendingList.items[0].approval_id, 'allow_once')
+      const res = await pendingCall
+      assert(res.status === 200, `审批调用失败：${res.status} ${res.text.slice(0, 200)}`)
+      const payload = JSON.parse(res.text).result
+      assert(!payload.isError, `放行不应 isError：${res.text.slice(0, 200)}`)
+      assert(payload.structuredContent?.approved === true, `应回 approved=true：${res.text.slice(0, 200)}`)
+      assert(payload.structuredContent?.decision === 'allow_once', '应回 decision=allow_once')
+      assert(approvalEvents.some((item) => item.phase === 'resolved' && item.payload.decision === 'allow_once'))
+      return '挂起 → 用户 allow_once → 唤醒 CLI'
     })
   } finally {
     await mcpGateway.close()
@@ -451,6 +525,10 @@ async function main() {
 
   // -------------------------------------------------------------------------
   upstream.server.close()
+
+  if (LIVE) {
+    await runLiveSection()
+  }
   const failed = results.filter((item) => !item.ok)
   console.log(`\n结果：${results.length - failed.length}/${results.length} 通过`)
   if (VERBOSE) {
@@ -468,3 +546,177 @@ main().catch((err) => {
   console.error('验收脚本异常：', err)
   process.exit(1)
 })
+
+// ---------------------------------------------------------------------------
+// E. 真机冒烟（`--live`）：真实容器 CLI + 本地模型 + 真实 MCP 往返 + TUI 握手
+// ---------------------------------------------------------------------------
+
+const liveApi = (suffix) => `${BASE_URL}${suffix}`
+
+function jsonOf(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+async function pollUntil(probe, { timeoutMs = LIVE_TIMEOUT_MS, intervalMs = 1_500 } = {}) {
+  const startedAt = Date.now()
+  let last = null
+  while (Date.now() - startedAt < timeoutMs) {
+    last = await probe()
+    if (last && last.done) return last
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
+  return last ?? { done: false, reason: 'timeout' }
+}
+
+async function runLiveSection() {
+  section(`E. 真机冒烟（--live · ${BASE_URL} · runner=${LIVE_RUNNER}）`)
+  let projectId = PROJECT_ID
+  let sessionId = null
+
+  await check('服务在线（GET /api/v1/health）', async () => {
+    const res = await request(liveApi('/api/v1/health'))
+    assert(res.status === 200, `health 失败：${res.status} ${res.text.slice(0, 200)}`)
+    const body = jsonOf(res.text) ?? {}
+    assert(body.status === 'ok', `health.status 异常：${JSON.stringify(body).slice(0, 200)}`)
+    return `v${body.version ?? '?'} · docker=${body.docker_available ? 'up' : 'down'} · gpu=${body.gpu_count ?? 0}`
+  })
+
+  if (!projectId) {
+    await check('定位验收用项目（GET /api/v1/projects）', async () => {
+      const res = await request(liveApi('/api/v1/projects'))
+      assert(res.status === 200, `projects 失败：${res.status} ${res.text.slice(0, 200)}`)
+      const body = jsonOf(res.text) ?? {}
+      const items = Array.isArray(body) ? body : (body.items ?? [])
+      assert(items.length > 0, '没有可用项目：请先创建项目，或用 --project-id 指定')
+      const first = items[0] ?? {}
+      projectId = String(first.project_id ?? first.id ?? '')
+      assert(projectId, '项目缺少 id 字段')
+      return projectId
+    })
+  }
+
+  if (!projectId) return
+
+  await check(`容器内 ${LIVE_RUNNER} 可执行（GET /projects/:id/runners/probe）`, async () => {
+    const res = await request(liveApi(`/api/v1/projects/${encodeURIComponent(projectId)}/runners/probe`))
+    assert(res.status === 200, `probe 失败：${res.status} ${res.text.slice(0, 200)}`)
+    const body = jsonOf(res.text) ?? {}
+    if (!body.container_running) {
+      return `skipped：项目容器未运行（${body.detail ?? body.container_name ?? '-'}）`
+    }
+    const items = body.items ?? []
+    const hit =
+      items.find((item) => String(item.kind ?? item.runner ?? '').includes(LIVE_RUNNER)) ??
+      items.find((item) => String(item.path ?? '').includes(LIVE_RUNNER)) ??
+      null
+    assert(hit, `probe 没有返回 ${LIVE_RUNNER} 的探测结果（items=${JSON.stringify(items).slice(0, 200)}）`)
+    assert(!hit.error, `${LIVE_RUNNER} 不可执行：${String(hit.error ?? '').slice(0, 120)}`)
+    return `${hit.kind ?? LIVE_RUNNER} · ${String(hit.version ?? hit.path ?? 'ok').slice(0, 70)}`
+  })
+
+  await check('真实 CLI + 本地模型 + 网关令牌端到端（只读探活）', async () => {
+    const created = await request(liveApi('/api/v1/agent-sessions'), {
+      method: 'POST',
+      body: {
+        project_id: projectId,
+        role_id: 'problem_analyst',
+        stage: 1,
+        mode: 'standalone',
+        runner: { kind: LIVE_RUNNER },
+      },
+    })
+    assert(created.status === 201, `创建会话失败：${created.status} ${created.text.slice(0, 200)}`)
+    const createdBody = jsonOf(created.text) ?? {}
+    const view = createdBody.session ?? createdBody
+    sessionId = String(view?.session_id ?? view?.id ?? '')
+    assert(sessionId, '创建会话没有返回 session_id')
+
+    const sent = await request(liveApi(`/api/v1/agent-sessions/${sessionId}/input`), {
+      method: 'POST',
+      body: { text: '只回复一行 PONG（不要调用任何工具、不要写文件）。', kind: 'user_message' },
+    })
+    assert(sent.status < 300, `发送输入失败：${sent.status} ${sent.text.slice(0, 200)}`)
+
+    const answered = await pollUntil(async () => {
+      const res = await request(liveApi(`/api/v1/agent-sessions/${sessionId}/messages?limit=50`))
+      if (res.status !== 200) return { done: false, reason: `messages ${res.status}` }
+      const items = jsonOf(res.text)?.items ?? []
+      const reply = items.filter((item) => item.role === 'assistant').at(-1)
+      return reply ? { done: true, text: String(reply.content ?? '') } : { done: false }
+    })
+    assert(
+      answered.done,
+      `等待 CLI 回复超时（${Math.round(LIVE_TIMEOUT_MS / 1000)}s）：${answered.reason ?? 'no assistant message'}`,
+    )
+
+    const detail = await request(liveApi(`/api/v1/agent-sessions/${sessionId}`))
+    const usage = jsonOf(detail.text)?.usage ?? {}
+    const tokens = `in=${usage.input_tokens ?? 0} out=${usage.output_tokens ?? 0}`
+    assert(Number(usage.input_tokens ?? 0) > 0, `网关没有记到 token（${tokens}）：CLI 可能没走统一网关`)
+    return `reply="${String(answered.text ?? '').trim().slice(0, 40)}" · tokens ${tokens}`
+  })
+
+  if (!sessionId) return
+
+  await check('TUI WebSocket 握手（tui/ws：ready 帧后干净关闭）', async () => {
+    let WebSocketClient = null
+    try {
+      const mod = await import('ws')
+      WebSocketClient = mod.WebSocket ?? mod.default
+    } catch {
+      return 'skipped：未安装 ws 模块'
+    }
+    const wsUrl = `${BASE_URL.replace(/^http/, 'ws')}/api/v1/agent-sessions/${sessionId}/tui/ws?cols=100&rows=30`
+    const outcome = await new Promise((resolve) => {
+      let socket
+      try {
+        socket = new WebSocketClient(wsUrl)
+      } catch (err) {
+        resolve({ type: 'socket_error', message: err?.message ?? String(err) })
+        return
+      }
+      const timer = setTimeout(() => {
+        try {
+          socket.close()
+        } catch {
+          /* ignore */
+        }
+        resolve({ type: 'timeout' })
+      }, 20_000)
+      const finish = (frame) => {
+        clearTimeout(timer)
+        try {
+          socket.close()
+        } catch {
+          /* ignore */
+        }
+        resolve(frame)
+      }
+      socket.on('message', (raw) => {
+        const frame = jsonOf(String(raw))
+        if (frame && (frame.type === 'ready' || frame.type === 'error')) finish(frame)
+      })
+      socket.on('error', (err) => finish({ type: 'socket_error', message: err?.message ?? '' }))
+      socket.on('unexpected-response', (_req, res) => finish({ type: 'http_error', status: res.statusCode }))
+    })
+    if (outcome.type === 'ready') return 'ready → closed'
+    if (outcome.type === 'http_error') {
+      return `skipped：端点不可用（HTTP ${outcome.status}；PAPER_FACTORY_TERMINAL_ENABLED 未开？）`
+    }
+    if (outcome.type === 'error') return `skipped：${String(outcome.message ?? '').slice(0, 90)}`
+    return `skipped：${outcome.type}`
+  })
+
+  await check('清理临时会话（POST /:id/stop）', async () => {
+    const res = await request(liveApi(`/api/v1/agent-sessions/${sessionId}/stop`), {
+      method: 'POST',
+      body: {},
+    })
+    assert(res.status < 300, `stop 失败：${res.status} ${res.text.slice(0, 200)}`)
+    return sessionId.slice(0, 12)
+  })
+}

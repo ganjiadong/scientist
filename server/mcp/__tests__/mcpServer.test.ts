@@ -101,13 +101,15 @@ test('mcp: notifications/initialized 无 id → 202 空 body；ping 有回包', 
   assert.deepEqual((ping.body as { result: unknown }).result, {})
 })
 
-test('mcp: tools/list 暴露 4 个平台工具', async () => {
+test('mcp: tools/list 暴露 5 个平台工具（含 Phase 6 的 pf_request_approval）', async () => {
   const res = await handleMcpHttpBody(rpc(1, 'tools/list'), { context: contextOf() })
   const tools = (res.body as { result: { tools: Array<{ name: string; inputSchema: { type: string } }> } }).result.tools
   assert.deepEqual(
     tools.map((tool) => tool.name),
     [...MCP_TOOL_NAMES],
   )
+  assert.equal(tools.length, 5)
+  assert.ok(tools.some((tool) => tool.name === 'pf_request_approval'))
   for (const tool of tools) assert.equal(tool.inputSchema.type, 'object')
 })
 

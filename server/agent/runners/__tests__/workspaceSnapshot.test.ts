@@ -154,6 +154,12 @@ test('workspaceSnapshot: 回滚还原被改的文件、删除「快照后新增�
     // 2) 快照之后新增的**已跟踪**文件被删掉
     assert.equal(fs.existsSync(path.join(root, 'src', 'extra.py')), false)
     assert.deepEqual(result.removedPaths, ['src/extra.py'])
+    // 2b) `restoredPaths` 必须列出真的被恢复的路径（清单要在 checkout **之前**取 diff，
+    //     否则 checkout 之后工作区已与 ref 一致，diff 为空 → 回滚明明生效却报空清单）
+    assert.ok(
+      result.restoredPaths.includes('src/train.py'),
+      `restoredPaths 应包含被修改的文件，实际 ${JSON.stringify(result.restoredPaths)}`,
+    )
     // 3) 未跟踪文件保持原样（可能正是用户刚下好的权重，删了更危险）
     assert.equal(fs.existsSync(path.join(root, 'src', 'untracked.bin')), true)
     // 4) .pf/ 平台目录必须保留（任务包 / cli_home / result.json 不属于回滚范围）
