@@ -794,6 +794,16 @@ function createApiRouter(): express.Router {
     res.json(store.pipelines.toView(updated))
   })
 
+  // Runner 层：步骤级 CLI 任务包（prompt.md / result.json）+ 脱敏后的等效复现命令。
+  // 只读：run/step 不存在 → 404；builtin 步骤 runner_meta=null；文件缺失 → 对应字段 null（不 500）。
+  router.get('/pipelines/:runId/steps/:stepId/cli-artifacts', (req, res, next) => {
+    try {
+      res.json(store.getStepCliArtifacts(req.params.runId, req.params.stepId))
+    } catch (err) {
+      next(err)
+    }
+  })
+
   // ---------------------------------------------------------------------------
   // R6b：策略审计 / 人工审批 / `/share` 显式搬运
   // ---------------------------------------------------------------------------

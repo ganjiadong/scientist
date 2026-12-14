@@ -165,6 +165,12 @@ export function buildCliStepResult(args: BuildCliStepResultArgs): AgentStepResul
     usageDelta,
     last_text: clip(finalText, MAX_LAST_TEXT_CHARS),
     plan: [] as AgentStepResult['plan'],
+    // Runner 层：本步落盘的任务包路径（相对工作区）——供「查看 CLI 任务包」与脱敏复现命令使用
+    cli_artifacts: {
+      step_key: args.paths.relativeDir.split('/').pop() ?? '',
+      prompt_path: args.paths.relativePromptPath,
+      result_path: args.paths.relativeResultPath,
+    },
   }
 
   if (child.aborted) {

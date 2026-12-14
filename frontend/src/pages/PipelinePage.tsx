@@ -82,6 +82,7 @@ import ActionNeededBanner from './pipeline/ActionNeededBanner'
 import ContainerStatusBar from './pipeline/ContainerStatusBar'
 import PipelineCreateModal from './pipeline/PipelineCreateModal'
 import PipelineRunnerModal from './pipeline/PipelineRunnerModal'
+import StepCliInspectorModal from './pipeline/StepCliInspectorModal'
 import { mergeRunnerState } from './pipeline/runnerLabel'
 import { DeletePipelineModal, EditPipelineModal, RestartPipelineModal } from './pipeline/PipelineModals'
 import AgentChatTab from './pipeline/AgentChatTab'
@@ -1278,6 +1279,8 @@ export function PipelinePage({
   const [roles, setRoles] = useState<AgentRoleListResponse | null>(null)
   const [centerTab, setCenterTab] = useState<CenterTab>('chat')
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null)
+  /** Runner 层：「查看 CLI 任务包」弹窗的步骤 id（null = 关闭） */
+  const [cliInspectorStepId, setCliInspectorStepId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   /** 右侧「Agent 控制台（节点审批台）」默认展开；旧对话页签的「去控制台审批」也会把它打开 */
   const [agentConsoleOpen, setAgentConsoleOpen] = useState(true)
@@ -2100,6 +2103,7 @@ export function PipelinePage({
                   onOpenConsole={() => setAgentConsoleOpen(true)}
                   chatBusy={chatBusy}
                   runnerState={runnerState}
+                  onInspectCli={setCliInspectorStepId}
                 />
               )}
 
@@ -2186,6 +2190,18 @@ export function PipelinePage({
         }}
         onSave={(overrides) => void saveRunnerOverrides(overrides, false)}
         onSaveAndRetry={(overrides) => void saveRunnerOverrides(overrides, true)}
+      />
+
+      {/* Runner 层：步骤 CLI 任务包（prompt.md / result.json）+ 脱敏后的等效复现命令 */}
+      <StepCliInspectorModal
+        open={cliInspectorStepId !== null}
+        runId={detail?.id ?? null}
+        stepId={cliInspectorStepId}
+        runnerMeta={
+          detail?.steps.find((step) => step.step_id === cliInspectorStepId)?.runner_meta ?? null
+        }
+        onClose={() => setCliInspectorStepId(null)}
+        onToast={(text, tone) => toast.push(text, tone ?? 'info')}
       />
 
       <PipelineCreateModal

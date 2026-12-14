@@ -696,6 +696,47 @@ export interface PipelineStepArtifact {
   /** R5（§3.1）：本步装配后的估算 token 与压缩次数 */
   context_estimated_tokens?: number
   compactions?: number
+  /** Runner 层：本步外部 CLI 诊断元数据（builtin 步骤没有；只增字段） */
+  runner_meta?: PipelineRunnerMetaView
+}
+
+/**
+ * Runner 层：本步外部 CLI 执行诊断元数据（只增字段）。
+ * `repro_command` 是**严格脱敏**后的等效复现命令（绝不含 api_key / 桥接 token）。
+ */
+export interface PipelineRunnerMetaView {
+  kind: string
+  /** 路由来源：`role` / `group` / `default` / `env` / `builtin_fallback` … */
+  source: string
+  execution_target: 'host_workspace' | 'in_container'
+  model?: string | null
+  /** `in_container` 时的真实容器名/ID（解析不到为 null） */
+  container_ref?: string | null
+  step_key: string
+  prompt_path: string
+  result_path: string
+  repro_command?: string | null
+  warning?: string | null
+  recorded_at?: string | null
+}
+
+/** `GET /api/v1/pipelines/:runId/steps/:stepId/cli-artifacts` 的单个文件视图 */
+export interface PipelineStepCliArtifactFileView {
+  /** 相对工作区的路径（`.pf/runs/.../prompt.md`） */
+  path: string
+  content: string
+  size: number
+  /** 超过 200KB 上限被截断（前端提示"仅显示前 200KB"） */
+  truncated: boolean
+}
+
+/** 「查看 CLI 任务包」：脱敏复现命令 + prompt.md / result.json 原文（不存在为 null） */
+export interface PipelineStepCliArtifactsResponse {
+  run_id: string
+  step_id: string
+  runner_meta: PipelineRunnerMetaView | null
+  prompt: PipelineStepCliArtifactFileView | null
+  result: PipelineStepCliArtifactFileView | null
 }
 
 /** R2 B 波：步骤内的单条工具调用记录（前端只读视图，只增字段） */

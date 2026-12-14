@@ -32,6 +32,7 @@ import type {
   PipelineInputResponse,
   PipelineAttemptView,
   PipelineStepArtifact,
+  PipelineStepCliArtifactsResponse,
   PipelineUpdateRequest,
   ProjectContainerSpec,
   ProjectCreatePayload,
@@ -64,6 +65,7 @@ import {
   containerRefFromMountSession,
   type RunnerContainerRef,
 } from './pipeline/runnerIntegration'
+import { readCliArtifactFile } from './pipeline/cliArtifacts'
 import type { AgentRunnerConfig } from './agent/runners/types'
 import {
   PipelineEventStore,
@@ -3499,6 +3501,30 @@ export class ScientistStore {
       allow_shell: s.allow_shell,
       created_at: s.created_at,
       updated_at: s.updated_at,
+    }
+  }
+
+  /**
+   * Runner 层：步骤级 CLI 任务包（`prompt.md` / `result.json`）+ 脱敏复现命令。
+   *
+   * - run / step 不存在 → 404（`HttpError`）；
+   * - builtin 步骤（没有 `runner_meta`）→ `runner_meta: null` 且两个文件为 `null`（前端不显示入口）；
+   * - 文件不存在 / 越界 / 读失败 → 对应字段 `null`（**不** 500）。
+   */
+  getStepCliArtifacts(runId: string, stepId: string): PipelineStepCliArtifactsResponse {
+    const run = this.pipelines.get(runId)
+    if (!run) throw new HttpError(404, `流水线会话不存在: ${runId}`)
+    const step = run.steps.find((item) => item.step_id === stepId)
+    if (!step) throw new HttpError(404, `步骤不存在: ${stepId}`)
+    const meta = step.runner_meta ?? null
+    const workspaceRoot =
+      String(run.workspace_path ?? '').trim() || this.resolveProjectTaskDir(run.project_id, run.id)
+    return {
+      run_id: run.id,
+      step_id: step.step_id,
+      runner_meta: meta,
+      prompt: meta ? readCliArtifactFile(workspaceRoot, meta.prompt_path) : null,
+      result: meta ? readCliArtifactFile(workspaceRoot, meta.result_path) : null,
     }
   }
 

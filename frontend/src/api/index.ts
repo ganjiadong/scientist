@@ -42,6 +42,7 @@ import type {
   ProjectCreatePayload,
   ProjectDetailResponse,
   ProjectRunnerProbeResponse,
+  PipelineStepCliArtifactsResponse,
   ProjectUpdatePayload,
   ProjectView,
   ProposalView,
@@ -420,6 +421,15 @@ export const getPipeline = (runId: string, eventsLimit = 400) =>
   request<PipelineDetailResponse>(`/api/v1/pipelines/${runId}`, {
     query: { events_limit: eventsLimit },
   })
+
+/**
+ * `GET /api/v1/pipelines/:runId/steps/:stepId/cli-artifacts`
+ * （外部 CLI 步骤的 prompt.md / result.json 原文 + 脱敏复现命令）
+ */
+export const fetchStepCliArtifacts = (runId: string, stepId: string) =>
+  request<PipelineStepCliArtifactsResponse>(
+    `/api/v1/pipelines/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/cli-artifacts`,
+  )
 
 export type PipelineAction = 'start' | 'pause' | 'resume' | 'step' | 'advance' | 'cancel' | 'retry'
 

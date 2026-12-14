@@ -5,8 +5,8 @@
  * 当有角色配置为 `in_container` 执行、但容器未运行时给出高亮警告（严格失败语义的前置提醒）。
  */
 import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, Box, Loader2, Play, RotateCcw, ScanSearch, Square, ArrowUpRight } from 'lucide-react'
-
+import { AlertTriangle, Box, Check, Copy, Loader2, Play, RotateCcw, ScanSearch, Square, ArrowUpRight } from 'lucide-react'
+import { copyToClipboard } from '../../lib/clipboard'
 import {
   getProject,
   probeProjectContainerRunners,
@@ -67,6 +67,8 @@ export default function ContainerStatusBar({
   /** 容器内 CLI 探测结果（用户点「探测容器 CLI」才有；切换项目/重启容器时清空） */
   const [cliProbe, setCliProbe] = useState<ProjectRunnerProbeResponse | null>(null)
   const [probing, setProbing] = useState(false)
+  /** 「复制安装命令」的短暂成功态 */
+  const [copiedHint, setCopiedHint] = useState(false)
 
   const load = useCallback(async () => {
     if (!projectId) {
@@ -145,6 +147,25 @@ export default function ContainerStatusBar({
   const workspacePath = project?.task_dir_path ?? project?.root_path ?? ''
   const warnContainerRequired = containerRequired && tone !== 'running'
 
+  /** 容器内缺失的外部 CLI（有缺失 → 给出「一键复制安装命令」） */
+  const missingCli = (cliProbe?.items ?? [])
+    .filter((item) => !item.available)
+    .map((item) => item.kind)
+  const installHint = `./scripts/install-cli-in-container.sh ${
+    cliProbe?.container_name ?? '<container>'
+  } all`
+
+  const copyInstallHint = async () => {
+    const ok = await copyToClipboard(installHint)
+    toast.push(
+      ok ? '安装命令已复制（在宿主仓库根目录执行）' : '复制失败：请手动选中复制',
+      ok ? 'success' : 'error',
+    )
+    if (!ok) return
+    setCopiedHint(true)
+    window.setTimeout(() => setCopiedHint(false), 1500)
+  }
+
   return (
     <div
       className={cx(
@@ -170,7 +191,8 @@ export default function ContainerStatusBar({
         {gpuIds.length > 0 ? `GPU ${gpuIds.join(',')}` : 'CPU'}
       </span>
       {cliProbe && cliProbe.container_running && (
-        <span className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-ink-500">
+        <>
+          <span className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-ink-500">
           <span className="text-ink-700">容器内 CLI:</span>
           {cliProbe.items.map((item) => (
             <span
@@ -187,7 +209,23 @@ export default function ContainerStatusBar({
               {item.available && item.version ? ` ${item.version.slice(0, 24)}` : ''}
             </span>
           ))}
-        </span>
+          </span>
+          {missingCli.length > 0 && (
+            <span className="flex flex-wrap items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200">
+              <span>容器内缺 {missingCli.join(' / ')}</span>
+              <code className="font-mono text-amber-100">{installHint}</code>
+              <button
+                type="button"
+                className="btn btn-ghost !px-1 !py-0 !text-[10px]"
+                onClick={() => void copyInstallHint()}
+                title="复制安装命令（在宿主仓库根目录执行）"
+              >
+                {copiedHint ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedHint ? '已复制' : '复制'}
+              </button>
+            </span>
+          )}
+        </>
       )}
       {workspacePath && (
         <span

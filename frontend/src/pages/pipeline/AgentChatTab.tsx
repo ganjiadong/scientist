@@ -62,6 +62,7 @@ export default function AgentChatTab({
   onOpenConsole,
   chatBusy,
   runnerState,
+  onInspectCli,
 }: {
   detail: PipelineDetailResponse
   selectedStepId: string | null
@@ -75,6 +76,8 @@ export default function AgentChatTab({
   chatBusy: boolean
   /** 配置中心的全局 Runner 绑定（与流水线覆盖合并后展示节点级 Runner 徽标） */
   runnerState: AgentRunnerConfigStateView | null
+  /** 打开「CLI 任务包与复现命令」弹窗（仅外部 CLI 步骤提供入口） */
+  onInspectCli?: (stepId: string) => void
 }) {
   const [draftMsg, setDraftMsg] = useState('')
   const [reviseOutput, setReviseOutput] = useState(true)
@@ -338,6 +341,30 @@ export default function AgentChatTab({
             )}
 
             {/* R3：步骤「证据」页签（指标台账 + task_id + spill + repro） */}
+            {/* Runner 层：外部 CLI 步骤 → 「查看 CLI 任务包」（prompt.md / result.json + 脱敏复现命令） */}
+            {activeStep.runner_meta && onInspectCli && (
+              <div className="mb-1 flex flex-wrap items-center gap-1.5 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[10px] text-sky-200">
+                <TerminalIcon className="h-3 w-3" />
+                <span className="font-mono">
+                  {activeStep.runner_meta.kind} ·{' '}
+                  {activeStep.runner_meta.execution_target === 'in_container' ? '容器内' : '宿主机'}
+                </span>
+                {activeStep.runner_meta.container_ref && (
+                  <span className="font-mono text-sky-300/80">
+                    {activeStep.runner_meta.container_ref}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-[10px]"
+                  onClick={() => onInspectCli(activeStep.step_id)}
+                  title="查看本步的 prompt.md / result.json 与脱敏后的等效复现命令"
+                >
+                  查看 CLI 任务包
+                </button>
+              </div>
+            )}
+
             <StepEvidencePanel step={activeStep} ledger={detail.state.metric_ledger ?? []} />
 
             <ContextCostCard step={activeStep} steps={detail.steps} />

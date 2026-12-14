@@ -14,6 +14,7 @@ import type {
   PipelineProgressView,
   PipelineStateSnapshot,
   PipelineStatus,
+  PipelineRunnerMetaView,
   PipelineStepArtifact,
   PipelineView,
   SessionDetailResponse,
@@ -33,6 +34,8 @@ import type { AgentSessionRecord } from './agent/session/types'
 // Runner 层（可插拔执行引擎）：路由解析 + 统一执行入口（默认 builtin，零破坏）
 import { runStepWithRunner } from './agent/runners/registry'
 import type { RunnerRoute, RunnerScopeConfig } from './agent/runners/routing'
+import { resolveExecTarget } from './agent/runners/containerExec'
+import { buildRunnerStepMeta } from './pipeline/cliArtifacts'
 import type { AgentRunnerConfig } from './agent/runners/types'
 // Runner 层集成（视图脱敏 / 路由解析 / 容器引用 / runner_selected 负载）已抽到 pipeline/：
 // 本文件只保留「取 hooks → 调这里 → 写日志与事件」的胶水。
@@ -765,6 +768,44 @@ export class PipelineEngine {
     } catch (err) {
       this.warnSession('读取关联容器失败（in_container 执行将显式失败）', err)
       return null
+    }
+  }
+
+  /**
+   * Runner 层：本步外部 CLI 的诊断元数据（任务包路径 + **脱敏**复现命令）。
+   * builtin 步骤 / 没落盘任务包的步骤返回 `undefined`（不写 `runner_meta`）。
+   */
+  private runnerMetaFor(args: {
+    run: PipelineRecord
+    roleId: string
+    group: string
+    model?: string | null
+    apiKey?: string | null
+    artifacts: { step_key: string; prompt_path: string; result_path: string } | null
+  }): PipelineRunnerMetaView | undefined {
+    if (!args.artifacts) return undefined
+    try {
+      const route = this.runnerRouteFor(args.run, args.roleId, args.group)
+      if (route.config.kind === 'builtin') return undefined
+      const containerRef =
+        resolveExecTarget(route.config) === 'in_container'
+          ? this.runnerContainerRefFor(args.run)
+          : null
+      return buildRunnerStepMeta({
+        config: route.config,
+        source: route.source,
+        warning: route.warning ?? null,
+        model: args.model ?? null,
+        containerRef: containerRef?.ref ?? null,
+        artifacts: args.artifacts,
+        apiKey: args.apiKey ?? null,
+        roleId: args.roleId,
+        runId: args.run.id,
+      })
+    } catch (err) {
+      // 诊断元数据不能拖垮跑批：失败就只写日志
+      this.warnSession('装配 runner_meta 失败（跳过 CLI 任务包诊断）', err)
+      return undefined
     }
   }
 
@@ -2658,6 +2699,8 @@ export class PipelineEngine {
     contextEstimatedTokens: number
     /** R5（§3.3）：本步压缩次数 */
     compactions: number
+    /** Runner 层：外部 CLI 步骤的诊断元数据（任务包路径 + 脱敏复现命令）；builtin 不设置 */
+    runnerMeta?: PipelineRunnerMetaView
     /** R5（§3.8）：命中预算 → 调用方负责把 run 收尾成 budget_exhausted */
     budgetStop?: BudgetStop
   }> {
@@ -3456,6 +3499,16 @@ export class PipelineEngine {
         (cost.estimated ? '（估算计价）' : ''),
     )
 
+    // Runner 层：外部 CLI 步骤的诊断元数据（任务包路径 + 脱敏复现命令）
+    const runnerMeta = this.runnerMetaFor({
+      run,
+      roleId,
+      group: binding.group,
+      model: llmConfig.model,
+      apiKey: llmConfig.api_key,
+      artifacts: agentResult.cli_artifacts ?? null,
+    })
+
     return {
       binding,
       verdict,
@@ -3481,6 +3534,7 @@ export class PipelineEngine {
       reviewPending: isAwaitingReview(agentResult),
       reviewReopens: agentResult.review_reopens ?? 0,
       stepId,
+      ...(runnerMeta ? { runnerMeta } : {}),
       cost,
       contextEstimatedTokens: contextBundle.estimated_tokens,
       compactions: compactionsBefore,
@@ -4462,6 +4516,7 @@ export class PipelineEngine {
         usage: stepRes.usage,
         turns: stepRes.turns,
         ...this.stepCostColumns(stepRes),
+        ...(stepRes.runnerMeta ? { runner_meta: stepRes.runnerMeta } : {}),
       }
 
       run.steps.push(stepArtifact)
@@ -4971,6 +5026,7 @@ export class PipelineEngine {
           ...(stepRes.toolCalls.length > 0 ? { tool_calls: stepRes.toolCalls } : {}),
           usage: stepRes.usage,
           ...this.stepCostColumns(stepRes),
+          ...(stepRes.runnerMeta ? { runner_meta: stepRes.runnerMeta } : {}),
           turns: stepRes.turns,
           // R4：作用域与 attempt 序号（只增字段）
           scope_key: ready.scope_key,

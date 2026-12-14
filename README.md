@@ -50,6 +50,8 @@
 - **调试会话是「自由对话」，不是流水线节点**：`standalone:<session_id>` 的 run 走**自由协作契约** —— Prompt 不再要求写 `result.json`、不贴流水线 JSON Schema，改为「直接完成指令 + 用清晰文本汇报（做了什么 / 改了哪些文件 / 验证结论 / 风险）」；结果收口也不要求结构化交付物：外部 CLI 正常退出即按 `self_stop` 收口（`nextState: idle`，可继续多轮），且**跳过**结构化自动纠错（不发无意义的 JSON 修复请求）。
 - **`in_container` 用的是真实 Docker 引用**：`agent_sessions.container_id` / `project.container_session_id` 里存的是 Paper Factory 的挂载会话 id（`sess_...`），执行前会解析成真实容器名（`effective_config.container_name`）或 Docker ID 再交给 Runner；解析不出来（容器未启动且无引用）就**留空让 Runner 显式报错**，绝不静默降级到宿主机。
 - **容器内 CLI 探测**：`GET /api/v1/projects/:projectId/runners/probe` 在项目 1:1 容器里并行探测 5 种外部 Runner（`codex` / `claude_code` / `deepseek_harness` / `antigravity` / `custom_cli`，单个 `sh -lc 'command -v <bin> && (<bin> --version | head -n 1)'`、4s 超时、永不抛），返回 `{container_running, container_ref, detail, items: RunnerProbeResult[]}`；容器未运行时 `container_running: false` + `items: []`。前端「项目容器」状态条上的「探测容器 CLI」按钮会直接显示 `容器内 CLI: codex ✓ · claude ✓`，切 `in_container` 前一眼确认环境。
+- **步骤级 CLI 任务包可查**：外部 CLI 步骤会把 `prompt.md` / `result.json` 的相对路径与**严格脱敏**的等效复现命令写进 `runner_meta`（绝不含 `api_key` / 桥接 token）；`GET /api/v1/pipelines/:runId/steps/:stepId/cli-artifacts` 只读返回 `{runner_meta, prompt, result}`（单文件 200KB 上限、路径穿越防护、文件缺失返回 `null` 而不是 500）。控制台步骤详情头部的「查看 CLI 任务包」按钮可直接看到复现命令 + 两个文件页签，一键复制。
+- **容器内 CLI 一键安装**：`./scripts/install-cli-in-container.sh <container_name> [codex|claude|all]` 在项目容器里 `npm install -g @openai/codex` / `@anthropic-ai/claude-code`，先检查容器内 `node`/`npm`（缺失时给出换镜像或装 Node 的指引）、透传容器代理环境变量、装完自动 `--version` 验证；前端「探测容器 CLI」发现缺失时下方会直接给出可复制的这条命令（见 [README 章节](#容器内-cli-安装一键脚本)）。
 - **结构化结果自动纠错（1 次，可关）**：外部 CLI 正常退出但 `extractAndValidateCliResult` 因 JSON 残缺或 schema 不符失败时，用**同一次 `input.cfg`** 发一个只修 JSON 的小请求（不重跑任何 shell 命令），把「角色 `output_schema` + 校验报错 + CLI 原始文本/残缺 `result.json`」折成合法对象；拿到后**必须再过一遍** `validateRolePayload`，通过才写回 `result.json` 并累加 usage（日志记 `repaired=1`），不通过则按 `invalid_payload` 失败并保留原始错误 —— 绝不伪造数据。开关：`PAPER_FACTORY_CLI_REPAIR_RETRIES`（默认 `1`，`0` = 关闭，上限 `3`）。
 - **只读角色的越权写入审计**：`readOnly` 角色跑外部 CLI 前后各取一次 `git status --porcelain`（排除 `.pf/`），只报**本次新引入**的工作区改动，命中即写日志（`[audit] ...`）与 `notes`（`read_only_violation=N：...`），便于排查 `custom_cli` / `deepseek_harness` / `antigravity` 越权写入；非 git 工作区自动跳过（不误报）。
 - **新建项目一键直达驾驶舱**：新建项目弹窗默认勾选「创建后自动启动容器并进入 Agent 流程」 —— 创建 → 启动 1:1 容器（Docker 不可用时只提示、不阻塞）→ 选中新项目并切到「科研驾驶舱」，把冷启动路径压成一步。
@@ -88,6 +90,30 @@
 4. **容器内执行时自动改写地址**：`execution_target = in_container` 时，`base_url` 的 host 若是 `localhost` / `127.0.0.1` / `0.0.0.0` / `[::1]`，会自动替换成 `host.docker.internal`（容器创建时已注入 `--add-host=host.docker.internal:host-gateway`）；局域网/公网地址保持原样。
 
 **`claude_code` 为什么能直连 OpenAI 兼容端点**：Claude Code CLI 只认 Anthropic Messages 接口，而 vLLM / Ollama / LM Studio 暴露的是 OpenAI Chat Completions。平台在**每一步**启动一个仅本步骤可用的本地桥接（随机端口 + 一次性 Bearer Token，`/v1/messages` ↔ `/v1/chat/completions` 双向转换，含 SSE 流与 `tools` / `tool_use` / `tool_result`），把 `ANTHROPIC_BASE_URL` 指向它，步骤结束立刻关闭释放端口。桥接进程在宿主机，因此它的上游永远是宿主机可达的原始 `base_url`；容器内看到的才是 `host.docker.internal:<port>`。
+
+### 容器内 CLI 安装（一键脚本）
+
+`in_container` 执行要求**容器里**装有对应 CLI（宿主机装了不算）。用 `scripts/install-cli-in-container.sh`：
+
+```bash
+# 两个都装（默认 all）
+./scripts/install-cli-in-container.sh pf_proj_1 all
+
+# 只装一个
+./scripts/install-cli-in-container.sh pf_proj_1 codex
+./scripts/install-cli-in-container.sh pf_proj_1 claude
+
+# 国内加速 / 自定义 docker
+NPM_REGISTRY=https://registry.npmmirror.com ./scripts/install-cli-in-container.sh pf_proj_1 all
+PAPER_FACTORY_DOCKER_BIN=/usr/bin/docker ./scripts/install-cli-in-container.sh pf_proj_1 all
+```
+
+脚本行为：先 `docker inspect` 确认容器在运行 → 检查容器内 `node` / `npm`（缺失时打印「换 node 镜像」或「容器内装 Node」两条路径，退出码 `6`）→ 透传当前 shell 的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 与 `NPM_REGISTRY`（只作用于本次 `docker exec`）→ `npm install -g` → 自动 `command -v && --version` 验证。**只改容器，不动宿主机** `~/.codex` / `~/.claude`。
+
+安装完成后回控制台「Agent 流程」页 → 项目容器状态条 → 「探测容器 CLI」，应看到 `codex ✓ / claude ✓`；探测结果里出现缺失项时，状态条下方会直接给出**可一键复制**的本脚本命令（容器名自动填好）。
+
+> 脚本需要 `bash`（Linux / macOS / WSL / Git Bash）。在 Windows PowerShell 里可直接 `bash ./scripts/install-cli-in-container.sh <container> all`。
+
 
 ### 验收：`npm run acceptance:runners`
 
