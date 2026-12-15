@@ -22,6 +22,17 @@ export const ROLE_PROMPT_DIR = path.join(
   'prompts',
 )
 
+/**
+ * 全局工作区与文件 I/O 协议（所有角色正文顶部通过占位符引用，单点维护）。
+ * 角色 md 只写 `{{GLOBAL_WORKSPACE_PROTOCOL}}`，加载时替换为本文件的正文。
+ */
+export const SHARED_PROMPT_DIR = path.join(ROLE_PROMPT_DIR, '_shared')
+export const GLOBAL_WORKSPACE_PROTOCOL_FILE = path.join(
+  SHARED_PROMPT_DIR,
+  'global_workspace_protocol.md',
+)
+export const GLOBAL_WORKSPACE_PROTOCOL_PLACEHOLDER = '{{GLOBAL_WORKSPACE_PROTOCOL}}'
+
 /** 角色声明顺序（= R5 之前 `roles.ts` 的 RAW_ROLES 顺序；UI/分组视图依赖它保持稳定） */
 export const ROLE_ORDER: string[] = [
   'limitation_extractor',
@@ -456,6 +467,17 @@ export function loadRolePrompts(dir: string = ROLE_PROMPT_DIR): Map<string, Role
   if (!fs.existsSync(dir)) {
     throw new RolePromptError(dir, 'prompt 目录不存在')
   }
+  const protocolPath = path.join(dir, '_shared', 'global_workspace_protocol.md')
+  if (!fs.existsSync(protocolPath)) {
+    throw new RolePromptError(dir, '缺少共享协议 _shared/global_workspace_protocol.md')
+  }
+  const globalProtocol = fs
+    .readFileSync(protocolPath, 'utf-8')
+    .replace(/\r\n/g, '\n')
+    .trim()
+  if (!globalProtocol) {
+    throw new RolePromptError(protocolPath, '共享协议内容为空')
+  }
   const files = fs
     .readdirSync(dir)
     .filter((name) => name.endsWith('.md'))
@@ -464,6 +486,16 @@ export function loadRolePrompts(dir: string = ROLE_PROMPT_DIR): Map<string, Role
   for (const name of files) {
     const file = path.join(dir, name)
     const role = parseRolePrompt(fs.readFileSync(file, 'utf-8'), file)
+    if (!role.system_prompt.includes(GLOBAL_WORKSPACE_PROTOCOL_PLACEHOLDER)) {
+      throw new RolePromptError(
+        file,
+        `正文缺少全局协议占位符 ${GLOBAL_WORKSPACE_PROTOCOL_PLACEHOLDER}`,
+        null,
+      )
+    }
+    role.system_prompt = role.system_prompt
+      .split(GLOBAL_WORKSPACE_PROTOCOL_PLACEHOLDER)
+      .join(globalProtocol)
     const expected = `${role.role_id}.md`
     if (name !== expected) {
       throw new RolePromptError(file, `文件名必须是 <role_id>.md（期望 ${expected}）`, 1)

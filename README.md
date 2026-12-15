@@ -284,6 +284,8 @@ ws://<host>/api/v1/agent-sessions/<id>/tui/ws?cols=120&rows=32
 
 **共享目录与缓存**：容器内 `/share` 默认 `:ro`（`PAPER_FACTORY_SHARE_MODE=rw` 可放宽，但有跨项目污染风险）。复用权重/数据集走宿主侧 `share_pull`（`POST /api/v1/share/pull`，写时间线），写回走 `share_push` 并记 `policy_decisions`。只读模式下 `HF_HOME` 等自动迁到 `/workspace/.cache`，避免训练下载直接失败。
 
+**角色 Prompt 库与全局 I/O 协议**：26 个角色的 System Prompt 住在 `server/roles/prompts/<role_id>.md`（front-matter + 正文），正文统一以 `{{GLOBAL_WORKSPACE_PROTOCOL}}` 开头，加载时注入 `server/roles/prompts/_shared/global_workspace_protocol.md`（`/workspace` 目录契约、`/share` 只读与 `pf_share_pull`、指标台账、双格式交付、可追溯引用）。实验类角色（baseline / subset / fullset / ablation / rebuttal 等）在各自 prompt 中写明 `/share/models`、`/share/datasets`、`/share/huggingface` 的复用方式；只读角色不落盘，人类可读内容进结构化输出的 `summary` / `rationale`。任务包头部同时打印工作区与共享目录路径（`in_container` 为 `/workspace` 与 `/share`）。
+
 **网络**：L1 = 代理环境变量（只有守规矩的客户端才遵守）；L2 = 容器 DNS 指向宿主白名单解析器（非白名单域返回 NXDOMAIN，`PAPER_FACTORY_DNS_FILTER=0` 可关）。L2 **不是强边界**（可直连 IP / 自建 DNS）；L3（宿主 `DOCKER-USER` 链）需运维按需配置。
 
 **审计**：每次策略决策落 `policy_decisions`（命令/域名/路径 + 命中规则 + 理由 + 谁决定），界面「策略」页签按 run 列出 `prompt`/`forbidden`/`denied`。

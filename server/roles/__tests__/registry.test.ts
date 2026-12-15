@@ -1,7 +1,7 @@
 /**
  * R5 · Prompt 库注册表（规格 §5.1 `registry.test.ts`）
  *
- * 1. **26 个 prompt 与迁移前 `roles.ts`（git HEAD）逐字一致**（冻结快照，防内容漂移）；
+ * 1. **26 段 prompt 与冻结快照一致**（R9 富化后的基线，防内容漂移）；
  * 2. front-matter 缺字段 → 抛错并指名文件；
  * 3. `output_schema` 不存在 → 抛错；
  * 4. `roles.ts` 的兼容导出与 registry 一致。
@@ -51,7 +51,7 @@ function docWith(replace: (lines: string[]) => string[]): string {
   return ['---', ...replace([...BASE_LINES]), '---', '', '你是子集编码器。'].join('\n')
 }
 
-test('registry: 26 个 default_system_prompt 与 git HEAD 的 roles.ts 逐字相同', () => {
+test('registry: 26 段 system prompt 与冻结快照一致（含全局 I/O 协议）', () => {
   const snapshot = loadSnapshot()
   const ids = Object.keys(snapshot.prompts)
   assert.equal(ids.length, 26, `快照应有 26 个 prompt，实际 ${ids.length}`)
@@ -62,8 +62,16 @@ test('registry: 26 个 default_system_prompt 与 git HEAD 的 roles.ts 逐字相
     assert.equal(
       prompt!.system_prompt,
       snapshot.prompts[id],
-      `${id} 的 system prompt 与迁移前 roles.ts 不一致（内容漂移）`,
+      `${id} 的 system prompt 与冻结快照不一致（内容漂移）`,
     )
+  }
+})
+
+test('registry: 26 段 prompt 均注入全局工作区协议（/workspace + /share）', () => {
+  for (const [id, prompt] of ROLE_PROMPTS) {
+    assert.ok(prompt.system_prompt.includes('全局工作区与文件 I/O 协议'), `${id} 缺少全局 I/O 协议`)
+    assert.ok(prompt.system_prompt.includes('/share'), `${id} 缺少 /share 共享目录说明`)
+    assert.ok(prompt.system_prompt.includes('pf_share_pull'), `${id} 缺少共享目录拉取说明`)
   }
 })
 

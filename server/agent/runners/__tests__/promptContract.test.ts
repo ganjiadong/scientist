@@ -150,6 +150,31 @@ test('promptContract: prompt.md 落在 .pf/runs/<run_id>/steps/<step_key>/ 下',
   }
 })
 
+test('promptContract: container 视图打印 /workspace 与 /share（host 视图不硬编码共享路径）', () => {
+  const tmp = tmpDir()
+  try {
+    const input = makeInput(tmp.dir)
+    const stepKey = stepKeyFor({ roleId: 'subset_coder', stage: 2, attemptNo: 1, scopeKey: 'run' })
+    const container = writeCliPrompt(input, {
+      workspaceRoot: tmp.dir,
+      runId: input.run.run_id,
+      stepKey,
+      view: 'container',
+    })
+    assert.ok(container.prompt.includes('工作区根目录：`/workspace`'))
+    assert.ok(container.prompt.includes('跨任务共享目录：`/share`'))
+    const host = writeCliPrompt(input, {
+      workspaceRoot: tmp.dir,
+      runId: input.run.run_id,
+      stepKey,
+    })
+    assert.ok(host.prompt.includes(`工作区根目录：\`${tmp.dir}\``))
+    assert.equal(host.prompt.includes('跨任务共享目录'), false)
+  } finally {
+    tmp.cleanup()
+  }
+})
+
 test('promptContract: result.json 优先读取并通过 schema 校验', () => {
   const tmp = tmpDir()
   try {

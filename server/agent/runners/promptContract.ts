@@ -156,6 +156,8 @@ export interface RenderCliPromptOptions {
   baseUrl?: string
   /** 工作区根目录（写给 CLI 看的路径基准） */
   cwd?: string
+  /** 跨任务共享目录（容器视图为 `/share`；host_workspace 不传：路径随部署而异） */
+  shareRoot?: string
   includeSchema?: boolean
   includeHistory?: boolean
   /**
@@ -210,6 +212,11 @@ export function renderCliPrompt(
   if (options.cwd) {
     lines.push('')
     lines.push(`工作区根目录：\`${options.cwd}\`（下文所有相对路径都相对它；请在当前目录内工作）。`)
+  }
+  if (options.shareRoot) {
+    lines.push(
+      `跨任务共享目录：\`${options.shareRoot}\`（默认只读；模型 / 数据集缓存与复用规则见「角色准则」中的全局 I/O 协议）。`,
+    )
   }
   if (options.runnerKind) {
     lines.push(
@@ -399,6 +406,7 @@ export function writeCliPrompt(input: AgentStepInput, args: WriteCliPromptArgs):
     args.view === 'container' ? containerViewOf(paths, args.workspaceRoot) : paths
   const prompt = renderCliPrompt(input, viewPaths, {
     cwd: args.view === 'container' ? CONTAINER_WORKSPACE_ROOT : args.workspaceRoot,
+    shareRoot: args.view === 'container' ? '/share' : undefined,
     // `standalone` 由 `renderCliPrompt` 按 run_id 前缀自动判定（调试会话不强制 JSON 交付）
     ...args.options,
   })

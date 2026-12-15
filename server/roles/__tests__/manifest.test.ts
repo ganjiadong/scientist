@@ -178,7 +178,7 @@ test('manifest: context_isolation=evidence_only 正好是 5 个评审/审计角�
   ])
 })
 
-test('manifest: 26 段 prompt 正文一字未改（R8 只加 front-matter 字段）', () => {
+test('manifest: 26 段 prompt 正文与冻结快照一致（防内容漂移）', () => {
   const snapshot = JSON.parse(fs.readFileSync(SNAPSHOT_PATH, 'utf-8')) as {
     prompts: Record<string, string>
   }
@@ -186,7 +186,7 @@ test('manifest: 26 段 prompt 正文一字未改（R8 只加 front-matter 字段
     assert.equal(
       ROLE_PROMPTS.get(roleId)!.system_prompt,
       body,
-      `${roleId} 的正文被改动了（R8 只允许改 front-matter）`,
+      `${roleId} 的正文与冻结快照不一致（内容漂移）`,
     )
   }
 })
