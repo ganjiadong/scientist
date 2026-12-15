@@ -29,12 +29,14 @@ import {
   requestedCliSessionId,
 } from './cliOutcome'
 import { finalizeCliStep } from './cliFinalize'
+import { ensureClaudeOnboardingConfig } from './claudeHome'
 import {
   buildClaudeLocalModelEnv,
   leaseRunnerGateway,
   scrubSecrets,
   type RunnerGatewayLease,
 } from './localModelEnv'
+import { MCP_SERVER_KEY } from './mcpConfig'
 import { describeMcpRegistration, isMcpAvailable, registerMcpForRunner } from './mcpRegister'
 import { prepareCliRun } from './cliRun'
 import { extractAndValidateCliResult, stepKeyFor, writeCliPrompt } from './promptContract'
@@ -48,8 +50,18 @@ import type { AgentRunner, AgentRunnerConfig, RunnerProbeResult } from './types'
 import { RUNNER_DISPLAY_NAMES, resolveSandboxModeForRole } from './types'
 
 export const DEFAULT_CLAUDE_BINARY = 'claude'
-/** 只读角色允许的 Claude Code 工具集 */
+/** 只读角色允许的 Claude Code 内置工具集 */
 export const CLAUDE_READ_ONLY_TOOLS = 'Read,Grep,Glob'
+/**
+ * 只读角色额外允许的 Paper Factory MCP 工具：
+ * - 提交结果 / 读取阶段上下文 / 上报阻塞都是只读语义；
+ * - **刻意不含 `pf_share_pull`**（它会往工作区搬运文件，只读角色不应拥有写路径）。
+ */
+export const CLAUDE_READ_ONLY_MCP_TOOLS = [
+  `mcp__${MCP_SERVER_KEY}__pf_submit_result`,
+  `mcp__${MCP_SERVER_KEY}__pf_get_stage_context`,
+  `mcp__${MCP_SERVER_KEY}__pf_report_blocked`,
+] as const
 
 export interface ClaudeArgsInput {
   model?: string
@@ -71,7 +83,11 @@ export function buildClaudeArgs(args: ClaudeArgsInput): string[] {
   if (resume) argv.push('--resume', resume)
   if (args.model) argv.push('--model', args.model)
   if (args.readOnly) {
-    argv.push('--allowedTools', CLAUDE_READ_ONLY_TOOLS)
+    // 挂了 MCP 时必须显式放行平台只读工具，否则 --allowedTools 会把 MCP 调用一并挡掉
+    const allowedTools = mcpConfigPath
+      ? [CLAUDE_READ_ONLY_TOOLS, ...CLAUDE_READ_ONLY_MCP_TOOLS].join(',')
+      : CLAUDE_READ_ONLY_TOOLS
+    argv.push('--allowedTools', allowedTools)
   } else {
     argv.push('--permission-mode', 'bypassPermissions')
   }
@@ -399,7 +415,16 @@ export const claudeCodeRunner: AgentRunner = {
     const notes: string[] = [readOnly ? 'permission=read-only(Read,Grep,Glob)' : 'permission=bypassPermissions']
     notes.push(`target=${ctx.target}`)
     const sessionHome = ctx.sessionHome('claude_code')
-    if (sessionHome) notes.push('cli_home=persistent')
+    if (sessionHome) {
+      notes.push('cli_home=persistent')
+      // 首次非交互调用前预置最小 onboarding / 信任配置，避免卡在首启确认
+      try {
+        ensureClaudeOnboardingConfig(sessionHome.hostDir, { projectPaths: [ctx.cliCwd] })
+        notes.push('claude_home=onboarding')
+      } catch (err) {
+        notes.push(`claude_home=onboarding_failed(${(err as Error)?.message ?? String(err)})`)
+      }
+    }
     const lease = leaseRunnerGateway({
       cfg: input.cfg,
       inContainer: ctx.inContainer,

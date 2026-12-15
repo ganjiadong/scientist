@@ -137,6 +137,39 @@ test('cliTui: claude / dsh 命令（resume 与新会话）', () => {
   ])
 })
 
+test('cliTui: claude_code 带 mcpConfigPath → 追加 --mcp-config（含 / 不含 --resume）', () => {
+  const mcpPath = '/workspace/.pf/sessions/ags_abc/cli_home/claude_code/mcp-config.json'
+  assert.deepEqual(cliTuiRawCommand(session({ runnerKind: 'claude_code' }), mcpPath)?.argv, [
+    'claude',
+    '--mcp-config',
+    mcpPath,
+    '--model',
+    'gpt-5',
+  ])
+  assert.deepEqual(
+    cliTuiRawCommand(session({ runnerKind: 'claude_code', cliSessionId: 'cl_1' }), mcpPath)?.argv,
+    ['claude', '--resume', 'cl_1', '--mcp-config', mcpPath, '--model', 'gpt-5'],
+  )
+  // 其它引擎不受该参数影响
+  assert.deepEqual(cliTuiRawCommand(session(), mcpPath)?.argv, [
+    'codex',
+    '--sandbox',
+    'workspace-write',
+    '--model',
+    'gpt-5',
+  ])
+
+  // 最终交给 docker exec 的 argv（PATH 包装之后）也要带上 --mcp-config
+  const plan = buildCliTuiPlan({
+    session: session({ runnerKind: 'claude_code' }),
+    gatewayBaseUrl: null,
+    token: null,
+    mcpConfigPath: mcpPath,
+  })
+  assert.ok(plan)
+  assert.deepEqual(plan!.cmd.slice(3), ['claude', '--mcp-config', mcpPath, '--model', 'gpt-5'])
+})
+
 test('cliTui: 不支持的引擎 → null（不跑出一个空终端）', () => {
   assert.equal(cliTuiRawCommand(session({ runnerKind: 'antigravity' })), null)
   assert.equal(cliTuiRawCommand(session({ runnerKind: 'custom_cli' })), null)
@@ -174,6 +207,8 @@ test('cliTui: 环境只有 pf_gw_ 令牌 + 网关地址 + 持久化 CLI Home', (
   assert.equal(claudeEnv.ANTHROPIC_BASE_URL, 'http://host.docker.internal:18080')
   assert.equal(claudeEnv.ANTHROPIC_AUTH_TOKEN, PF_TOKEN)
   assert.equal(claudeEnv.ANTHROPIC_MODEL, 'claude-x')
+  assert.equal(claudeEnv.IS_SANDBOX, '1', 'root 容器需要 IS_SANDBOX=1 才能用 bypassPermissions')
+  assert.equal(claudeEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1', '内网环境必须关闭遥测/更新检查')
 
   const dshEnv = cliTuiEnv({
     kind: 'dsh',
@@ -215,6 +250,18 @@ test('cliTui: 计划里的 argv 追加工具链 PATH（不覆盖镜像 PATH）',
   assert.equal(plan!.resume, true)
   assert.equal(plan!.env.PF_CUSTOM, 'yes')
   assert.equal(plan!.label, 'codex resume')
+})
+
+test('cliTui: extraEnv 显式覆盖 Claude 的 IS_SANDBOX / 遥测开关（用户优先）', () => {
+  const plan = buildCliTuiPlan({
+    session: session({ runnerKind: 'claude_code' }),
+    gatewayBaseUrl: null,
+    token: null,
+    extraEnv: { IS_SANDBOX: '0', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '0' },
+  })
+  assert.ok(plan)
+  assert.equal(plan!.env.IS_SANDBOX, '0')
+  assert.equal(plan!.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '0')
 })
 
 test('cliTui: CLI Home 路径按会话隔离（会话 id 会被安全化）', () => {

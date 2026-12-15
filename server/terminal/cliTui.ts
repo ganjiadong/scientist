@@ -19,6 +19,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { withContainerToolingPath } from '../agent/runners/containerExec'
+import { ensureClaudeOnboardingConfig } from '../agent/runners/claudeHome'
 import { LOCAL_PLACEHOLDER_API_KEY, codexConfigToml } from '../agent/runners/localModelEnv'
 import {
   MCP_TOKEN_ENV_VAR,
@@ -90,6 +91,8 @@ export interface CliTuiPlanArgs {
   token: string | null
   /** 额外注入（用户 env_overrides 等；优先级最高） */
   extraEnv?: Record<string, string>
+  /** claude_code：容器内 `mcp-config.json` 路径（`prepareCliTuiHome().wroteMcp` 后由调用方传入） */
+  mcpConfigPath?: string | null
 }
 
 export interface CliTuiPlan {
@@ -110,8 +113,11 @@ function sandboxFlag(mode: RunnerSandboxMode | null | undefined): string {
   return 'workspace-write'
 }
 
-/** 纯 argv（不含 PATH 包装）——导出供测试逐个断言 */
-export function cliTuiRawCommand(input: CliTuiSessionLike): { kind: CliTuiKind; argv: string[]; label: string } | null {
+/** 纯 argv（不含 PATH 包装）——导出供测试逐个断言；`mcpConfigPath` 仅 claude_code 使用 */
+export function cliTuiRawCommand(
+  input: CliTuiSessionLike,
+  mcpConfigPath?: string | null,
+): { kind: CliTuiKind; argv: string[]; label: string } | null {
   const kind = normalizeRunnerKind(input.runnerKind) ?? DEFAULT_AGENT_RUNNER_CONFIG.kind
   if (!isCliTuiKind(kind)) return null
   const resumeId = String(input.cliSessionId ?? '').trim()
@@ -124,6 +130,8 @@ export function cliTuiRawCommand(input: CliTuiSessionLike): { kind: CliTuiKind; 
   }
   if (kind === 'claude_code') {
     const argv = resumeId ? ['claude', '--resume', resumeId] : ['claude']
+    const mcpPath = String(mcpConfigPath ?? '').trim()
+    if (mcpPath) argv.push('--mcp-config', mcpPath)
     if (model) argv.push('--model', model)
     return { kind, argv, label: resumeId ? 'claude --resume' : 'claude' }
   }
@@ -177,6 +185,11 @@ export function cliTuiEnv(input: {
       CLAUDE_CONFIG_DIR: cliHome,
       ANTHROPIC_BASE_URL: baseUrl,
       ANTHROPIC_AUTH_TOKEN: apiKey,
+      // Docker / GPU 容器通常以 root 运行：显式声明沙箱，允许 bypassPermissions；
+      // 关闭遥测 / 错误上报 / 自动更新检查，避免内网 GPU 宿主机首启卡顿。
+      // `extraEnv` 在 buildCliTuiPlan 最后合并，用户显式覆盖仍然优先。
+      IS_SANDBOX: '1',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       ...(model ? { ANTHROPIC_MODEL: model } : {}),
     }
   }
@@ -196,7 +209,7 @@ export function cliTuiEnv(input: {
  * 组装一次 TUI 接管计划；引擎不支持时返回 `null`（调用方回 400 `runner_unsupported`）。
  */
 export function buildCliTuiPlan(args: CliTuiPlanArgs): CliTuiPlan | null {
-  const raw = cliTuiRawCommand(args.session)
+  const raw = cliTuiRawCommand(args.session, args.mcpConfigPath)
   if (!raw) return null
   const env = cliTuiEnv({
     kind: raw.kind,
@@ -243,7 +256,7 @@ export interface PrepareCliTuiHomeResult {
   hostDir: string | null
   /** 容器视角同一目录（`/workspace/.pf/...`，与 env 里的 CLI Home 一致） */
   containerDir: string | null
-  /** codex 的 `config.toml` 是否被（重新）写入 */
+  /** CLI 引导/配置文件是否被写入（codex `config.toml` / claude `.claude.json`） */
   wroteConfig: boolean
   /** MCP 配置是否被写入（codex 的 toml 段 / claude 与 dsh 的 mcp-config.json） */
   wroteMcp: boolean
@@ -324,9 +337,15 @@ export function prepareCliTuiHome(args: PrepareCliTuiHomeArgs): PrepareCliTuiHom
         writeCodexMcpConfig(hostDir, mcpConfig)
         wroteMcp = true
       }
-    } else if (kind === 'claude_code' && mcpConfig) {
-      writeClaudeMcpConfig(hostDir, mcpConfig)
-      wroteMcp = true
+    } else if (kind === 'claude_code') {
+      // 幂等预置 `.claude.json`：跳过首启 onboarding 与“信任此目录”确认
+      // （非交互 `-p` 与交互 TUI 共用同一份会话级 CLAUDE_CONFIG_DIR）
+      ensureClaudeOnboardingConfig(hostDir, { projectPaths: [CLI_TUI_CONTAINER_WORKSPACE] })
+      wroteConfig = true
+      if (mcpConfig) {
+        writeClaudeMcpConfig(hostDir, mcpConfig)
+        wroteMcp = true
+      }
     } else if (kind === 'dsh' && mcpConfig) {
       // dsh 读环境变量；同时写一份标准 mcp-config.json 供兼容版本读取
       writeClaudeMcpConfig(hostDir, mcpConfig)

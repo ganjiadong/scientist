@@ -210,6 +210,22 @@ test('cliRunners: 只读角色 → Codex --sandbox read-only / Claude --allowedT
   assert.equal(claudeReadOnly[claudeReadOnly.indexOf('--allowedTools') + 1], 'Read,Grep,Glob')
   assert.equal(claudeReadOnly.includes('--permission-mode'), false)
 
+  // 带 MCP 配置时：内置只读工具 + 平台只读 MCP 工具合并，且不含会写工作区的 pf_share_pull
+  const mcpConfigPath = '/workspace/.pf/sessions/ags_1/cli_home/claude_code/mcp-config.json'
+  const claudeReadOnlyMcp = buildClaudeArgs({ readOnly: true, mcpConfigPath })
+  const allowed = claudeReadOnlyMcp[claudeReadOnlyMcp.indexOf('--allowedTools') + 1]
+  assert.equal(claudeReadOnlyMcp[claudeReadOnlyMcp.indexOf('--mcp-config') + 1], mcpConfigPath)
+  assert.ok(allowed.startsWith('Read,Grep,Glob,'))
+  for (const tool of [
+    'mcp__paper_factory__pf_submit_result',
+    'mcp__paper_factory__pf_get_stage_context',
+    'mcp__paper_factory__pf_report_blocked',
+  ]) {
+    assert.ok(allowed.split(',').includes(tool), `--allowedTools 缺少 ${tool}：${allowed}`)
+  }
+  assert.equal(allowed.includes('pf_share_pull'), false, '只读白名单不得放行 pf_share_pull')
+  assert.equal(claudeReadOnlyMcp.includes('--permission-mode'), false)
+
   const claudeWrite = buildClaudeArgs({ readOnly: false, model: 'sonnet' })
   assert.equal(claudeWrite[claudeWrite.indexOf('--permission-mode') + 1], 'bypassPermissions')
   assert.ok(claudeWrite.includes('--output-format'))
@@ -241,7 +257,7 @@ test('cliRunners: Claude Code stream-json → usage 提取 + 最终文本 + tool
   try {
     const script = writeMockScript(temp.root)
     const events: AgentEvent[] = []
-    const input = makeInput(temp, { onEvent: (event) => events.push(event) })
+    const input = makeInput(temp, { onEvent: (event) => events.push(event), sessionId: 'ags_claude_home' })
     const result = await claudeCodeRunner.run(input, {
       kind: 'claude_code',
       execution_target: 'host_workspace',
@@ -261,6 +277,25 @@ test('cliRunners: Claude Code stream-json → usage 提取 + 最终文本 + tool
     const argv = readArgv(temp)
     assert.equal(argv[0], '-p')
     assert.equal(argv[argv.indexOf('--permission-mode') + 1], 'bypassPermissions')
+
+    // 非交互首次调用也必须预置 .claude.json（跳过 onboarding / 目录信任确认）
+    const onboardingPath = path.join(
+      temp.root,
+      '.pf',
+      'sessions',
+      'ags_claude_home',
+      'cli_home',
+      'claude_code',
+      '.claude.json',
+    )
+    assert.ok(fs.existsSync(onboardingPath), '持久化 cli_home 应写入 .claude.json')
+    const onboarding = JSON.parse(fs.readFileSync(onboardingPath, 'utf8')) as {
+      hasCompletedOnboarding?: boolean
+      projects?: Record<string, { hasTrustDialogAccepted?: boolean }>
+    }
+    assert.equal(onboarding.hasCompletedOnboarding, true)
+    assert.equal(onboarding.projects?.['/workspace']?.hasTrustDialogAccepted, true)
+    assert.equal(fs.readFileSync(onboardingPath, 'utf8').includes('pf_gw_'), false, '不得写入令牌')
   } finally {
     temp.cleanup()
   }

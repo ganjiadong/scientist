@@ -155,6 +155,11 @@ export function buildClaudeLocalModelEnv(
     PF_LLM_PROVIDER: String(cfg.provider ?? ''),
     PF_LLM_BASE_URL: String(cfg.base_url ?? ''),
     PF_LLM_MODEL: String(cfg.model ?? ''),
+    // Docker / GPU 容器默认以 root 运行：显式声明沙箱，避免 Claude Code 拒绝 bypassPermissions。
+    // 用户仍可用 runnerConfig.env_overrides 覆盖（调用方最后合并）。
+    IS_SANDBOX: '1',
+    // 离线 / 内网 GPU 宿主机：关闭遥测、错误上报与自动更新检查，避免首启卡顿。
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   }
   // Phase 2：持久化 CLI Home（`<workspace>/.pf/sessions/<id>/cli_home/claude_code`）
   const home = String(options.cliHome ?? '').trim()

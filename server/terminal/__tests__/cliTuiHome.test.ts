@@ -111,7 +111,7 @@ test('prepareCliTuiHome（codex）：MCP 关闭时不写 MCP 段；网关未启�
   }
 })
 
-test('prepareCliTuiHome（claude_code / dsh）：写 mcp-config.json，不碰 config.toml', () => {
+test('prepareCliTuiHome（claude_code / dsh）：写 mcp-config.json，不碰 config.toml；claude 额外预置 .claude.json', () => {
   const root = tempWorkspace()
   try {
     for (const kind of ['claude_code', 'dsh'] as const) {
@@ -124,7 +124,7 @@ test('prepareCliTuiHome（claude_code / dsh）：写 mcp-config.json，不碰 co
         env: {},
       })
       assert.equal(result.kind, kind)
-      assert.equal(result.wroteConfig, false)
+      assert.equal(result.wroteConfig, kind === 'claude_code', '只有 claude 会写 .claude.json')
       assert.equal(result.wroteMcp, true)
       const file = path.join(result.hostDir as string, 'mcp-config.json')
       assert.ok(fs.existsSync(file), `${kind} 应写出 mcp-config.json`)
@@ -133,7 +133,72 @@ test('prepareCliTuiHome（claude_code / dsh）：写 mcp-config.json，不碰 co
       }
       assert.equal(parsed.mcpServers.paper_factory.url, 'http://host.docker.internal:18080/mcp')
       assert.equal(parsed.mcpServers.paper_factory.headers?.Authorization, `Bearer ${PF_TOKEN}`)
+
+      const onboardingFile = path.join(result.hostDir as string, '.claude.json')
+      if (kind === 'claude_code') {
+        assert.ok(fs.existsSync(onboardingFile), 'claude_code 应写出 .claude.json')
+        const onboarding = JSON.parse(fs.readFileSync(onboardingFile, 'utf8')) as {
+          hasCompletedOnboarding?: boolean
+          projects?: Record<string, { hasTrustDialogAccepted?: boolean }>
+        }
+        assert.equal(onboarding.hasCompletedOnboarding, true)
+        assert.equal(onboarding.projects?.['/workspace']?.hasTrustDialogAccepted, true)
+        assert.equal(fs.readFileSync(onboardingFile, 'utf8').includes(PF_TOKEN), false)
+      } else {
+        assert.equal(fs.existsSync(onboardingFile), false, 'dsh 不应写 .claude.json')
+      }
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('prepareCliTuiHome（claude_code）：幂等 .claude.json，保留用户自定义键与会话历史', () => {
+  const root = tempWorkspace()
+  try {
+    const first = prepareCliTuiHome({
+      workspacePath: root,
+      agentSessionId: 'ags_tui_claude_merge',
+      kind: 'claude_code',
+      gatewayBaseUrl: null,
+      env: {},
+    })
+    assert.equal(first.kind, 'claude_code')
+    assert.equal(first.wroteConfig, true, '即使没有 MCP / 网关，也要预置 .claude.json')
+    assert.equal(first.wroteMcp, false)
+    const file = path.join(first.hostDir as string, '.claude.json')
+    const base = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>
+    assert.equal(base.hasCompletedOnboarding, true)
+    assert.equal(
+      (base.projects as Record<string, Record<string, unknown>>)['/workspace'].hasTrustDialogAccepted,
+      true,
+    )
+
+    // 模拟用户已有的自定义键 / 会话历史 / 其它项目（二次调用必须原样保留）
+    base.custom_key = { keep: true }
+    const projects = base.projects as Record<string, Record<string, unknown>>
+    projects['/workspace'].history = [{ role: 'user', content: 'keep me' }]
+    projects['/opt/other-project'] = { hasTrustDialogAccepted: false, custom: 1 }
+    fs.writeFileSync(file, JSON.stringify(base), 'utf8')
+
+    const second = prepareCliTuiHome({
+      workspacePath: root,
+      agentSessionId: 'ags_tui_claude_merge',
+      kind: 'claude_code',
+      gatewayBaseUrl: null,
+      env: {},
+    })
+    const after = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>
+    assert.equal(second.hostDir, first.hostDir)
+    assert.equal(after.hasCompletedOnboarding, true)
+    assert.deepEqual(after.custom_key, { keep: true })
+    const afterProjects = after.projects as Record<string, Record<string, unknown>>
+    assert.deepEqual(afterProjects['/workspace'].history, [{ role: 'user', content: 'keep me' }])
+    assert.equal(afterProjects['/workspace'].hasTrustDialogAccepted, true)
+    assert.deepEqual(afterProjects['/opt/other-project'], {
+      hasTrustDialogAccepted: false,
+      custom: 1,
+    })
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

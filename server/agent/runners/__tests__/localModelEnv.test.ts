@@ -123,12 +123,16 @@ test('localModelEnv: Claude Code 注入 ANTHROPIC_BASE_URL / AUTH_TOKEN / MODEL�
   assert.equal(env.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:4000')
   assert.equal(env.env.ANTHROPIC_AUTH_TOKEN, LOCAL_PLACEHOLDER_API_KEY)
   assert.equal(env.env.ANTHROPIC_MODEL, 'local-claude')
+  assert.equal(env.env.IS_SANDBOX, '1', 'root 容器需要显式沙箱标记才能用 bypassPermissions')
+  assert.equal(env.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1', '内网 GPU 主机应关闭遥测/更新检查')
   assert.equal(env.summary.key_source, 'placeholder')
   assert.equal(env.tempDir, null, 'Claude Code 不需要临时配置目录')
 
   const direct = buildClaudeLocalModelEnv({ ...LOCAL_CFG, api_key: SECRET })
   assert.equal(direct.env.ANTHROPIC_AUTH_TOKEN, SECRET)
   assert.equal(direct.env.ANTHROPIC_BASE_URL, LOCAL_CFG.base_url)
+  assert.equal(direct.env.IS_SANDBOX, '1')
+  assert.equal(direct.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1')
   assert.equal(direct.keySource, 'endpoint')
 })
 
