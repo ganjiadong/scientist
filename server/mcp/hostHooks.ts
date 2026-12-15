@@ -84,11 +84,16 @@ export interface HostMcpHookOptions {
 export interface HostApprovalPort {
   /** 会话级放行缓存查询（`allow_for_run` / `allow_rule`） */
   lookup(input: { run_id?: string; signature?: string | null; rule?: string | null }): ApprovalChoice | null
-  /** 发起审批并**等待**结论（落库 + `onPending` 回调 + 超时自动 deny） */
+  /**
+   * 发起审批并**等待**结论（落库 + `onPending` 回调；超时由 `timeout_ms` 驱动，
+   * 不实现它的 mock 会退回构造时的默认超时）。
+   */
   request(
     input: {
       run_id?: string
       pipeline_id?: string
+      /** 会话归属（Standalone 审批唯一可查的依据） */
+      agent_session_id?: string | null
       node_id?: string
       step_id?: string | null
       tool_call_id: string
@@ -97,6 +102,8 @@ export interface HostApprovalPort {
       justification: string
       signature?: string
       matched_rule?: string | null
+      /** 单次超时覆盖（毫秒） */
+      timeout_ms?: number
     },
     hooks?: { onPending?: (request: ApprovalRequest) => void },
   ): Promise<ApprovalResolution>
@@ -387,8 +394,11 @@ export const MCP_APPROVAL_TIMEOUT_MS = 10 * 60 * 1000
 /**
  * 当前部署的人工审批档位。
  *
- * 只在 `untrusted` / `on_request`（`strict` 档）下挂起；`yolo`（默认）/ `granular`
- * 一律秒回，避免默认路径上多出「等用户点同意」这一步（与策略层语义保持一致）。
+ * 只在 `untrusted` / `on_request` 下挂起；`yolo`（默认）/ `granular` 一律秒回，避免默认路径上
+ * 多出「等用户点同意」这一步（与策略层 `requiresHumanApproval()` 保持一致）。
+ *
+ * **注意 `strict` 不是人工档**：`PAPER_FACTORY_RUNTIME_PROFILE=strict` 映射到 `granular`
+ * （命中规则自动拦截并回灌，不挂起）。要交互式挂起必须设 `on_request`，或 `readonly` / `untrusted`。
  */
 function approvalPolicyOf(options: HostMcpHookOptions): string {
   if (options.approvalPolicy) {
@@ -435,6 +445,9 @@ export async function requestApproval(
   const summary = clip(args.summary, 500) || '（未提供摘要）'
   const detail = clip(args.detail ?? args.command ?? args.path ?? '', 2000) || null
   const signature = approvalSignatureOf(args)
+  // 统一作用域键：流水线步骤用 runId；独立会话（无 runId）用 `session:<sessionId>`，
+  // 这样 `allow_for_run` / pending 归属 / 事件都能落到同一个作用域上。
+  const scopeId = context.runId ?? (context.sessionId ? `session:${context.sessionId}` : undefined)
   const policy = approvalPolicyOf(options)
 
   // 1) 非人工档位：不挂起
@@ -455,9 +468,9 @@ export async function requestApproval(
     }
   }
 
-  // 2) 本会话同类操作已放行
+  // 2) 本会话 / 本 run 同类操作已放行（scopeId 与下面 request 的 pipeline_id 必须一致）
   try {
-    const cached = port.lookup({ ...(context.runId ? { run_id: context.runId } : {}), signature })
+    const cached = port.lookup({ ...(scopeId ? { run_id: scopeId } : {}), signature })
     if (cached === 'allow_for_run' || cached === 'allow_rule') {
       return {
         ok: true,
@@ -501,7 +514,11 @@ export async function requestApproval(
   try {
     pending = port.request(
       {
-        ...(context.runId ? { pipeline_id: context.runId } : {}),
+        // 统一作用域键：流水线用 runId，独立会话用 `session:<id>`。
+        // 与上面 `lookup()` 用同一个 scopeId，`[A] 本会话放行` 才能真正命中缓存。
+        ...(scopeId ? { pipeline_id: scopeId } : {}),
+        // Standalone 审批的归属依据（`GET /agent-sessions/:id/approvals` 按它过滤）
+        agent_session_id: context.sessionId ?? null,
         node_id: context.stepId ?? '',
         step_id: context.stepId ?? null,
         tool_call_id: `mcp_${Date.now().toString(36)}`,
@@ -512,6 +529,8 @@ export async function requestApproval(
         },
         justification: summary,
         signature,
+        // 单次超时覆盖：`expires_at` 与内部定时器都用它（单一真相源）
+        timeout_ms: timeoutMs,
       },
       {
         onPending: (request) => {
@@ -535,32 +554,34 @@ export async function requestApproval(
     }
   }
 
-  const TIMEOUT = Symbol('pf_approval_timeout')
-  const raceTimer = new Promise<typeof TIMEOUT>((resolve) => {
-    const timer = setTimeout(() => resolve(TIMEOUT), timeoutMs)
-    timer.unref?.()
-  })
-  const outcome = await Promise.race([pending, raceTimer])
-
-  if (outcome === TIMEOUT) {
-    const feedback = `等待人工审批超时（${Math.round(timeoutMs / 1000)}s），已自动拒绝`
-    emit('resolved', { approval_id: approvalId, kind: args.kind, summary, decision: 'deny', feedback })
+  // 单一超时真相源：超时完全交给 `ApprovalStore`（`timeout_ms` 已随 request 传进去）。
+  // 这里**不再**自己 `Promise.race` —— 双计时器会造成「外部先 deny、内部仍 pending」的僵尸审批，
+  // 并且会让超时后的迟到点击仍然拿到 200。
+  let resolution: ApprovalResolution
+  try {
+    resolution = await pending
+  } catch (err) {
     return {
-      ok: true,
-      text: `${feedback}：${summary}\n请换一个不需要人工放行的方案，或先用 pf_report_blocked 把情况登记给人工。`,
-      structured: { approved: false, decision: 'deny', feedback, approval_id: approvalId, signature },
+      ok: false,
+      text: `pf_request_approval 等待失败：${(err as Error)?.message ?? String(err)}`,
+      structured: { approved: false, decision: 'deny', approval_id: approvalId, signature },
     }
   }
 
-  const resolution = outcome as ApprovalResolution
   const decision = decisionOfScope(resolution.scope)
-  const feedback = resolution.decided_by === 'timeout' ? '等待人工审批超时（自动拒绝）' : undefined
+  // 人工反馈：前端 `[N] 拒绝并反馈` 的 note 原样回传给 CLI（超时仍用固定文案）
+  const humanNote = String(resolution.note ?? '').trim()
+  const feedback =
+    resolution.decided_by === 'timeout'
+      ? `等待人工审批超时（${Math.round(timeoutMs / 1000)}s），已自动拒绝`
+      : humanNote || undefined
   emit('resolved', {
     approval_id: approvalId,
     kind: args.kind,
     summary,
     decision,
     ...(feedback ? { feedback } : {}),
+    ...(resolution.decided_by === 'timeout' ? { decided_by: 'timeout' } : {}),
   })
   if (decision === 'deny') {
     return {
@@ -579,8 +600,16 @@ export async function requestApproval(
   }
   return {
     ok: true,
-    text: `人工已放行（${decision}）：${summary}\n可以继续执行这一步。`,
-    structured: { approved: true, decision, approval_id: approvalId, signature },
+    text:
+      `人工已放行（${decision}）：${summary}` +
+      `${feedback ? `\n- 备注：${feedback}` : ''}\n可以继续执行这一步。`,
+    structured: {
+      approved: true,
+      decision,
+      approval_id: approvalId,
+      signature,
+      ...(feedback ? { feedback } : {}),
+    },
   }
 }
 

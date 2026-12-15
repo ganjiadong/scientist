@@ -1846,3 +1846,88 @@ export type AgentTuiServerFrame =
   | AgentTuiExitFrame
   | AgentTuiErrorFrame
   | AgentTuiHeartbeatFrame
+
+// ---------------------------------------------------------------------------
+// Phase 7 · CLI 运行时只读可观测性（`GET /api/v1/system/cli-runtime`）
+// ---------------------------------------------------------------------------
+
+export interface SystemGatewayRecentEvent {
+  at: string
+  kind: 'llm' | 'mcp'
+  /** 模型名或 MCP 工具名 */
+  target: string
+  status: number
+  latency_ms: number
+  session_id?: string | null
+}
+
+export interface SystemGatewayLlmStats {
+  total_requests: number
+  success_requests: number
+  error_requests: number
+  rate_limited_429: number
+  total_input_tokens: number
+  total_output_tokens: number
+}
+
+export interface SystemGatewayMcpStats {
+  total_calls: number
+  error_calls: number
+  by_tool: Record<string, number>
+}
+
+/** 网关关闭时只有 `{ running: false }`，其余字段一律可选 */
+export interface SystemGatewayStatsView {
+  running: boolean
+  host?: string
+  port?: number
+  started_at?: string
+  uptime_ms?: number
+  active_tokens?: number
+  llm?: SystemGatewayLlmStats
+  mcp?: SystemGatewayMcpStats
+  recent_events?: SystemGatewayRecentEvent[]
+}
+
+export interface SystemToolingBinaryView {
+  name: string
+  available: boolean
+  path: string | null
+  version: string | null
+}
+
+export interface SystemToolingView {
+  root_dir: string
+  exists: boolean
+  bin_dir: string
+  container_mount_path: string
+  ready: boolean
+  node_available: boolean
+  setup_command: string
+  message: string
+  binaries: SystemToolingBinaryView[]
+}
+
+export interface SystemRuntimePolicyView {
+  profile_env: string
+  approval_policy: string
+  sandbox_mode: string
+  /** `true` = 人工档位，`pf_request_approval` 会真的挂起等点击 */
+  mcp_approval_suspends: boolean
+  mcp_approval_timeout_ms: number
+}
+
+export interface SystemDefaultRunnerView {
+  kind: string
+  execution_target: string | null
+  sandbox: string | null
+  env_default: string | null
+}
+
+export interface SystemCliRuntimeView {
+  gateway: SystemGatewayStatsView
+  tooling: SystemToolingView
+  runtime_policy: SystemRuntimePolicyView
+  default_runner: SystemDefaultRunnerView
+  generated_at: string
+}

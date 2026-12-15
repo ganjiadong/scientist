@@ -443,8 +443,11 @@ Phase 6 补上第 5 个 MCP 工具，把这条双向通道打通：
 | --- | --- |
 | `yolo` / `granular`（默认档） | 秒回 `{approved: true, decision: 'allow_session', bypass: 'policy'}`，不打断 |
 | 本会话已放行同类操作 | 秒回（`bypass: 'session_cache'`，命中 `ApprovalStore` 的 `allow_for_run`） |
-| `strict`(`on_request`) / `untrusted` | 落 `approvals` 表 pending 行 → 广播 `cli.approval.requested` → **挂起** → 用户点 `[Y]/[A]/[N]` → `cli.approval.resolved` → `{approved, decision, feedback?}` 回给 CLI |
+| `on_request` / `untrusted`(`readonly`) | 落 `approvals` 表 pending 行 → 广播 `cli.approval.requested` → **挂起** → 用户点 `[Y]/[A]/[N]` → `cli.approval.resolved` → `{approved, decision, feedback?}` 回给 CLI |
 | 超时（默认 10 分钟，`PAPER_FACTORY_MCP_APPROVAL_TIMEOUT_MS` 可调） | 自动 `deny` + `feedback=超时`，绝不让 CLI 永久挂住 |
+
+> 注意：`PAPER_FACTORY_RUNTIME_PROFILE=strict` 映射到 `granular`（自动拦截回灌），**不挂起**；
+> 要交互式挂起请用 `on_request`（或 `readonly` / `untrusted`）。
 
 三段接线：
 
@@ -489,6 +492,42 @@ npm run acceptance:fullstack -- --live \
 - `workspaceSnapshot.ts` 的 `restoredPaths` 改成在 `git checkout` **之前**取 diff —— 之前先 checkout 再算，
   工作区已与快照一致、diff 为空，于是「回滚明明生效却报恢复 0 个文件」；
 - `cli.blocked` 现在有独立块 + 卡片，并**双写**流水线事件（`cli_blocked`）与会话事件流（`cli.blocked`）。
+
+### Phase 7：`pf_request_approval` 生产接线 3 个 Bug 修复
+
+Phase 6 的审批只在内存的假 store 上验证过，真实 `store` 链路下有三处断点：
+
+| Bug | 现象 | 修复 |
+| --- | --- | --- |
+| Standalone 会话没有 `pipeline_id` | `decideSessionApproval()` 直接 404，**审批永远点不动** | `pipeline_id` 依次回退到进程内请求 / 会话 / `session:<id>`，不再因空就 404（越权 404 仍保留） |
+| 归属只按 `(pipeline_id, node_id)` 反查 | `approvals.agent_session_id` 为 `NULL`，`GET /agent-sessions/:id/approvals` 一条都查不出来 | `ApprovalRequest.agent_session_id` 参与落库（优先用请求自带的） |
+| `allow_for_run` 缓存键 ≠ 请求键 | `[A] 本会话放行` 之后同签名**仍然再次挂起** | 统一作用域键 `scopeId = runId ?? 'session:<sessionId>'`，`lookup()` 与 `request()` 用同一个 |
+
+另外两处硬化：
+
+- **拒绝理由回传**：`ApprovalResolution.note` → `pf_request_approval` 的 `structured.feedback` +
+  `cli.approval.resolved.feedback` + 回给 CLI 的文案（前端 `[N] 拒绝并反馈` 填的说明不再丢掉）；
+- **单一超时真相源**：删掉 `hostHooks` 里自己 `Promise.race` 的第二个计时器，
+  统一由 `ApprovalStore.request({ timeout_ms })` 驱动（`expires_at` 与内部定时器同一个数，
+  超时原子收口：清等待者 → 落库 `timeout` → resolve，迟到点击只能 `409`，不会「超时了还能 200 放行」）。
+
+**档位澄清（容易踩的坑）**：`PAPER_FACTORY_RUNTIME_PROFILE=strict` 映射的是 `granular`
+（命中规则自动拦截并回灌），**不挂起**。要真的挂起等人点击，必须
+`PAPER_FACTORY_RUNTIME_PROFILE=on_request`（或 `readonly` / `untrusted`）。
+
+### Phase 7：CLI 运行时只读可观测性
+
+`GET /api/v1/system/cli-runtime`（与 `/api/v1/health` 同级）+ 前端
+`<CliRuntimeStatusCard />`（挂在配置中心顶部）一次看全三块：
+
+| 区块 | 内容 |
+| --- | --- |
+| 统一 LLM 网关 | `gateway.getStats()`：在线 / 端口 / uptime / 活跃租约**数量** / LLM 请求与成功/失败 / `429` 计数 / 累计 token / **MCP 5 个工具调用次数** / 最近 30 条事件 |
+| 宿主机 `.tooling` | `root_dir` / 是否挂载（`→ 容器 /opt/pf-tools:ro`）/ `codex` `claude` `dsh` `node` 就绪徽标 + 版本摘要（`--version`，60s 缓存）/ 修复命令 |
+| 审批档位 | `profile_env` / `approval_policy` / `sandbox_mode` / **`mcp_approval_suspends`**（会不会真的挂起）/ 超时毫秒 |
+
+安全边界：`getStats()` 只回**数量与名称** —— 任何 `pf_gw_*` 令牌原文、上游 `api_key`、
+请求体都不会出现在这个接口里（有单测直接把 JSON 序列化后断言不含 `pf_gw_` 与密钥）。
 
 ---
 

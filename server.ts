@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Duplex } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
+import { spawnSync } from 'node:child_process'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { WebSocketServer, WebSocket } from 'ws'
 import { AGENT_GROUP_VIEWS, AGENT_ROLES, AGENT_STAGE_VIEWS, DEFAULT_BINDING_KEY, ROLE_MAP } from './server/roles'
@@ -12,7 +13,7 @@ import { testLlmConnectivity } from './server/llmClient'
 import { DynamicIpFilter } from './server/security'
 import { HttpError, REDACTED_MARKER, ScientistStore } from './server/store'
 import { probeEndpointModels } from './server/llm/probe'
-import { isApprovalChoice } from './server/policy/approvals'
+import { isApprovalChoice, requiresHumanApproval } from './server/policy/approvals'
 import { DockerSocketClient } from './server/terminal/dockerSocket'
 import type { OpenTerminalResult, TerminalError } from './server/terminal/session'
 import { clampDim, TerminalRegistry } from './server/terminal/session'
@@ -26,13 +27,19 @@ import {
   matchAgentSessionEventsPath,
   type AgentSessionSocketLike,
 } from './server/agent/session/wsEvents'
-import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
 import { probeAllRunners, probeRunnersInContainer } from './server/agent/runners/registry'
-import type { AgentRunnerConfig, AgentRunnerKind } from './server/agent/runners/types'
+import {
+  DEFAULT_AGENT_RUNNER_CONFIG,
+  type AgentRunnerConfig,
+  type AgentRunnerKind,
+} from './server/agent/runners/types'
+import type { AgentRoleParamConfig, PipelineExecutionMode } from './frontend/src/api/types'
 import { getActiveGateway } from './server/llm/gateway'
 import type { LlmCallConfig } from './server/llm/types'
 import { ensureLlmGateway, shutdownLlmGateway } from './server/llm/gateway'
-import { createHostMcpHooks } from './server/mcp/hostHooks'
+import { createHostMcpHooks, MCP_APPROVAL_TIMEOUT_MS } from './server/mcp/hostHooks'
+import { inspectHostTooling } from './server/agent/runners/tooling'
+import { RUNTIME_PROFILE_ENV, RUNTIME_PROFILE_PRESETS } from './server/agent/runtime/policy'
 import { rollbackWorkspaceToSnapshot } from './server/agent/runners/workspaceSnapshot'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
@@ -83,6 +90,41 @@ const terminalRegistry = new TerminalRegistry({
   log: (message) => console.log(message),
 })
 
+/** Phase 7 · `.tooling` 只读状态缓存（3s）：前端轮询不该每次都打 fs */
+let hostToolingCache: { at: number; value: ReturnType<typeof inspectHostTooling> } | null = null
+function cachedHostTooling(): ReturnType<typeof inspectHostTooling> {
+  const now = Date.now()
+  if (hostToolingCache && now - hostToolingCache.at < 3_000) return hostToolingCache.value
+  const value = inspectHostTooling()
+  hostToolingCache = { at: now, value }
+  return value
+}
+
+/** 二进制版本摘要缓存（60s / 每个路径只探一次；`--version` 上限 2s，失败就 null） */
+const toolingVersionCache = new Map<string, { at: number; version: string | null }>()
+function toolingVersionOf(binPath: string | null | undefined): string | null {
+  const target = String(binPath ?? '').trim()
+  if (!target) return null
+  const hit = toolingVersionCache.get(target)
+  if (hit && Date.now() - hit.at < 60_000) return hit.version
+  let version: string | null = null
+  try {
+    const result = spawnSync(target, ['--version'], {
+      timeout: 2_000,
+      encoding: 'utf8',
+      windowsHide: true,
+    })
+    const line = String(result.stdout ?? result.stderr ?? '')
+      .trim()
+      .split(/\r?\n/)[0]
+    version = (line ?? '').trim().slice(0, 80) || null
+  } catch {
+    version = null
+  }
+  toolingVersionCache.set(target, { at: Date.now(), version })
+  return version
+}
+
 function createApiRouter(): express.Router {
   const router = express.Router()
 
@@ -116,6 +158,68 @@ function createApiRouter(): express.Router {
     } catch (err) {
       next(err)
     }
+  })
+
+  // ---------------------------------------------------------------------------
+  // Phase 7 · CLI 运行时只读可观测性（前端 `CliRuntimeStatusCard`）
+  //
+  // 三块一眼可查：统一 LLM 网关（只有计数 / 最近事件，**不含任何令牌或上游密钥**）/
+  // 宿主机 `.tooling` 工具链 / 当前审批档位（是否真的会挂起等人点击）。
+  // ---------------------------------------------------------------------------
+  router.get('/system/cli-runtime', (_req, res) => {
+    const gateway = getActiveGateway()
+    const tooling = cachedHostTooling()
+    const profileName = String(process.env[RUNTIME_PROFILE_ENV] ?? 'yolo')
+      .trim()
+      .toLowerCase()
+    const preset = RUNTIME_PROFILE_PRESETS[profileName] ?? RUNTIME_PROFILE_PRESETS['yolo']
+    const approvalPolicy = preset?.approval_policy ?? 'never'
+    const envTimeoutMs = Number(process.env.PAPER_FACTORY_MCP_APPROVAL_TIMEOUT_MS ?? '')
+    const runnerView = store.getRunnerConfigView()
+    const defaultRunner = runnerView.default ?? null
+    res.json({
+      gateway: gateway?.getStats() ?? { running: false },
+      tooling: {
+        root_dir: tooling.tooling_dir,
+        exists: tooling.mounted,
+        bin_dir: tooling.bin_dir,
+        container_mount_path: tooling.container_mount,
+        ready: tooling.ready,
+        node_available: tooling.node_available,
+        setup_command: tooling.setup_command,
+        message: tooling.message,
+        binaries: [
+          ...tooling.binaries.map((item) => ({
+            name: item.name,
+            available: item.available,
+            path: item.path,
+            version: toolingVersionOf(item.path),
+          })),
+          {
+            name: 'node',
+            available: tooling.node_available,
+            path: tooling.node_available ? path.join(tooling.node_bin_dir, 'node') : null,
+            version: toolingVersionOf(tooling.node_available ? path.join(tooling.node_bin_dir, 'node') : null),
+          },
+        ],
+      },
+      runtime_policy: {
+        profile_env: profileName,
+        approval_policy: approvalPolicy,
+        sandbox_mode: preset?.sandbox_mode ?? 'danger_full_access',
+        // 只有 untrusted / on_request 才会真的挂起（strict = granular 不挂起）
+        mcp_approval_suspends: requiresHumanApproval(approvalPolicy),
+        mcp_approval_timeout_ms:
+          Number.isFinite(envTimeoutMs) && envTimeoutMs > 0 ? envTimeoutMs : MCP_APPROVAL_TIMEOUT_MS,
+      },
+      default_runner: {
+        kind: defaultRunner?.kind ?? DEFAULT_AGENT_RUNNER_CONFIG.kind,
+        execution_target: defaultRunner?.execution_target ?? null,
+        sandbox: defaultRunner?.sandbox ?? null,
+        env_default: runnerView.env_default ?? null,
+      },
+      generated_at: new Date().toISOString(),
+    })
   })
 
   router.get('/auth/me', (req, res) => {

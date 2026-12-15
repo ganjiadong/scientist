@@ -117,6 +117,82 @@ export interface GatewayTokenHandle {
   submittedResult: () => Record<string, unknown> | null
 }
 
+/** 网关最近事件（环形缓冲，最多 30 条；不含令牌 / 密钥 / 请求体） */
+export interface LlmGatewayStatsEvent {
+  at: string
+  kind: 'llm' | 'mcp'
+  /** 模型名或 MCP 工具名（多个工具时逗号连接） */
+  target: string
+  status: number
+  latency_ms: number
+  session_id?: string | null
+}
+
+export interface LlmGatewayLlmStats {
+  total_requests: number
+  success_requests: number
+  error_requests: number
+  rate_limited_429: number
+  total_input_tokens: number
+  total_output_tokens: number
+}
+
+export interface LlmGatewayMcpStats {
+  total_calls: number
+  error_calls: number
+  /** 5 个平台工具各自的调用次数 */
+  by_tool: Record<string, number>
+}
+
+export interface LlmGatewayStats {
+  running: boolean
+  host: string
+  port: number
+  started_at: string
+  uptime_ms: number
+  /** 当前有效（未吊销）会话令牌的**数量**（不含令牌内容） */
+  active_tokens: number
+  llm: LlmGatewayLlmStats
+  mcp: LlmGatewayMcpStats
+  recent_events: LlmGatewayStatsEvent[]
+}
+
+/** 最近事件环上限 */
+export const GATEWAY_RECENT_EVENTS_MAX = 30
+
+/** 从 MCP 原始请求体里提取 `tools/call` 的工具名（响应体里没有 name） */
+export function collectMcpToolCalls(rawBody: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(String(rawBody ?? '').trim() || '{}')
+    const batch = Array.isArray(parsed) ? parsed : [parsed]
+    const names: string[] = []
+    for (const item of batch) {
+      if (!item || typeof item !== 'object') continue
+      const record = item as Record<string, unknown>
+      if (record['method'] !== 'tools/call') continue
+      const params = record['params']
+      const name =
+        params && typeof params === 'object' ? String((params as Record<string, unknown>)['name'] ?? '').trim() : ''
+      if (name) names.push(name)
+    }
+    return names
+  } catch {
+    return []
+  }
+}
+
+/** MCP 响应里是否有工具级错误 / JSON-RPC 错误 */
+export function mcpResponseHadError(body: unknown): boolean {
+  const items = Array.isArray(body) ? body : body ? [body] : []
+  return items.some((item) => {
+    if (!item || typeof item !== 'object') return false
+    const record = item as Record<string, unknown>
+    if (record['error']) return true
+    const result = record['result']
+    return Boolean(result && typeof result === 'object' && (result as Record<string, unknown>)['isError'])
+  })
+}
+
 export interface LlmGatewayOptions {
   /** 监听端口；`0`（默认）= 随机可用端口，或由 `PAPER_FACTORY_GATEWAY_PORT` 指定 */
   port?: number
@@ -142,6 +218,13 @@ export interface LlmGateway {
   getUsage: (token: string) => GatewayUsage | null
   /** 该令牌的上游请求数（诊断用） */
   stats: () => { tokens: number; requests: number; rejected: number }
+  /**
+   * Phase 7 · 只读运行指标（计数 + 最近事件环）。
+   *
+   * **安全约束**：只返回数量与名称，**绝不**包含任何 `pf_gw_*` 令牌原文、上游 `api_key`
+   * 或完整请求体 —— 这个结构会原样透出到 `GET /api/v1/system/cli-runtime`。
+   */
+  getStats: () => LlmGatewayStats
   close: () => Promise<void>
 }
 
@@ -326,6 +409,24 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
   const entries = new Map<string, TokenEntry>()
   const log = options.log ?? (() => undefined)
   const stats = { tokens: 0, requests: 0, rejected: 0 }
+  const startedAtMs = Date.now()
+  /** Phase 7 · 只读运行指标（计数只有数字 + 名称，绝不含令牌 / 密钥 / 请求体） */
+  const llmStats: LlmGatewayLlmStats = {
+    total_requests: 0,
+    success_requests: 0,
+    error_requests: 0,
+    rate_limited_429: 0,
+    total_input_tokens: 0,
+    total_output_tokens: 0,
+  }
+  const mcpStats: LlmGatewayMcpStats = { total_calls: 0, error_calls: 0, by_tool: {} }
+  const recentEvents: LlmGatewayStatsEvent[] = []
+  const pushGatewayEvent = (event: LlmGatewayStatsEvent): void => {
+    recentEvents.push(event)
+    if (recentEvents.length > GATEWAY_RECENT_EVENTS_MAX) {
+      recentEvents.splice(0, recentEvents.length - GATEWAY_RECENT_EVENTS_MAX)
+    }
+  }
 
   const usageOf = (entry: TokenEntry): GatewayUsage => ({ ...entry.usage })
 
@@ -356,6 +457,35 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
     } catch {
       /* 计量回调抛错不影响转发 */
     }
+  }
+
+  /**
+   * Phase 7 · LLM 请求收口：计量 + 指标 + 最近事件。
+   *
+   * 只记「模型名 + HTTP 状态 + 耗时」，**不记**请求体 / 响应体 / 令牌（那些会进
+   * `GET /api/v1/system/cli-runtime`，绝不能带出去）。
+   */
+  const finishLlm = (
+    entry: TokenEntry,
+    model: string,
+    status: number,
+    startedAt: number,
+    delta: MutableUsage,
+  ): void => {
+    const latencyMs = Math.max(0, Date.now() - startedAt)
+    record(entry, delta, latencyMs)
+    llmStats.total_input_tokens += delta.input_tokens
+    llmStats.total_output_tokens += delta.output_tokens
+    if (status >= 400) llmStats.error_requests += 1
+    else llmStats.success_requests += 1
+    pushGatewayEvent({
+      at: new Date().toISOString(),
+      kind: 'llm',
+      target: model || 'unknown',
+      status,
+      latency_ms: latencyMs,
+      session_id: entry.lease.sessionId ?? null,
+    })
   }
 
   const overBudget = (entry: TokenEntry): boolean => {
@@ -435,6 +565,7 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
           return
         }
         if (overBudget(entry)) {
+          llmStats.rate_limited_429 += 1
           sendError(
             res,
             429,
@@ -484,6 +615,22 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
               },
             },
           })
+          // Phase 7 · 只读指标：工具名只能从**原始请求体**里取（响应体里没有 name）
+          const mcpToolNames = collectMcpToolCalls(rawMcp)
+          mcpStats.total_calls += mcpToolNames.length
+          for (const toolName of mcpToolNames) {
+            mcpStats.by_tool[toolName] = (mcpStats.by_tool[toolName] ?? 0) + 1
+          }
+          const mcpFailed = mcpResponseHadError(mcpResult.body)
+          if (mcpFailed) mcpStats.error_calls += 1
+          pushGatewayEvent({
+            at: new Date().toISOString(),
+            kind: 'mcp',
+            target: mcpToolNames.length > 0 ? mcpToolNames.join(',') : 'protocol',
+            status: mcpResult.status,
+            latency_ms: Math.max(0, Date.now() - startedAt),
+            session_id: entry.lease.sessionId ?? null,
+          })
           res.setHeader('mcp-protocol-version', MCP_PROTOCOL_VERSION)
           if (mcpResult.body === null) {
             res.writeHead(202, { 'content-length': 0 })
@@ -528,17 +675,18 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
 
         const profile = entry.lease.profile
         stats.requests += 1
+        llmStats.total_requests += 1
         const delta: MutableUsage = { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 }
 
         if (path === '/v1/messages') {
           await handleAnthropicMessages({ req, res, entry, body: body as AnthropicMessagesBody, profile, delta, startedAt })
-          record(entry, delta, Date.now() - startedAt)
+          finishLlm(entry, profile.model, res.statusCode ?? 0, startedAt, delta)
           return
         }
 
         if (path === '/v1/chat/completions' || path === '/v1/responses' || path === '/v1/completions') {
           await handleOpenAiPassThrough({ res, entry, body, path, delta, startedAt })
-          record(entry, delta, Date.now() - startedAt)
+          finishLlm(entry, profile.model, res.statusCode ?? 0, startedAt, delta)
           return
         }
 
@@ -849,6 +997,21 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
       return entry ? usageOf(entry) : null
     },
     stats: () => ({ ...stats }),
+    getStats: (): LlmGatewayStats => {
+      const active = [...entries.values()].filter((item) => !item.revoked).length
+      return {
+        running: true,
+        host,
+        port,
+        started_at: new Date(startedAtMs).toISOString(),
+        uptime_ms: Math.max(0, Date.now() - startedAtMs),
+        // 只回数量：令牌原文 / 上游密钥一律不出网关
+        active_tokens: active,
+        llm: { ...llmStats },
+        mcp: { ...mcpStats, by_tool: { ...mcpStats.by_tool } },
+        recent_events: recentEvents.map((item) => ({ ...item })),
+      }
+    },
     close: () =>
       new Promise<void>((resolve) => {
         for (const entry of entries.values()) entry.revoked = true

@@ -73,6 +73,7 @@ import Modal from '../components/Modal'
 import type { ToastApi } from '../components/Toast'
 import RoleRunnerBinding from '../components/RoleRunnerBinding'
 import RunnerConfigPanel from '../components/RunnerConfigPanel'
+import CliRuntimeStatusCard from '../components/CliRuntimeStatusCard'
 import { cx, formatTime } from '../lib/format'
 
 export interface ConfigCenterPageProps {
@@ -637,6 +638,8 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
           {error}
         </div>
       )}
+
+      <CliRuntimeStatusCard className="mb-2" />
 
       {tab === 'runners' ? (
         <RunnerConfigPanel toast={toast} onConfigChanged={onConfigChanged} />

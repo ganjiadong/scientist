@@ -372,8 +372,10 @@ export class ScientistStore {
             this.db.insertApproval({
               approval_id: request.approval_id,
               pipeline_id: request.pipeline_id,
-              // R5（§3）：审批归属 —— 策略层只认识 (pipeline_id, node_id)，这里反查该节点的会话
-              agent_session_id: this.sessionIdForApproval(request.pipeline_id, request.node_id),
+              // R5（§3）+ Phase 7：审批归属 —— 优先用请求自带的 `agent_session_id`
+              // （Standalone 会话没有 pipeline/node 可反查），否则按节点反查会话
+              agent_session_id:
+                request.agent_session_id ?? this.sessionIdForApproval(request.pipeline_id, request.node_id),
               node_id: request.node_id,
               step_id: request.step_id ?? null,
               tool_call_id: request.tool_call_id,
@@ -2045,7 +2047,7 @@ export class ScientistStore {
     choice: ApprovalChoice,
     note?: string,
   ): { ok: true; approval: ApprovalView } {
-    const outcome = this.approvals.resolveByUser(approvalId, choice)
+    const outcome = this.approvals.resolveByUser(approvalId, choice, 'user', note)
     const row = this.db.listApprovals(runId, 500).find((item) => item.approval_id === approvalId) ?? null
 
     if (!outcome.ok) {
@@ -2171,6 +2173,14 @@ export class ScientistStore {
         items.push({ ...this.toApprovalView(request), agent_session_id: sessionId })
       }
     }
+    // Phase 7：Standalone 审批靠 `agent_session_id` 归属（没有 pipeline / node 可反查），
+    // 否则独立会话在 `GET /agent-sessions/:id/approvals` 里一条都看不到。
+    for (const request of this.approvals.pending()) {
+      if (known.has(request.approval_id)) continue
+      if (request.agent_session_id !== sessionId) continue
+      known.add(request.approval_id)
+      items.push({ ...this.toApprovalView(request), agent_session_id: sessionId })
+    }
     items.sort((a, b) => (a.created_at === b.created_at ? 0 : a.created_at < b.created_at ? -1 : 1))
     return { items, pending: items.filter((item) => item.status === 'pending').length }
   }
@@ -2188,17 +2198,26 @@ export class ScientistStore {
     note?: string,
   ): SessionApprovalDecision {
     const row = this.db.getApproval(approvalId)
+    // 越权防护：行已归属**别的**会话 → 404（不泄露别人的审批）
     if (row?.agent_session_id && row.agent_session_id !== sessionId) {
       throw new HttpError(404, `审批不存在: ${approvalId}`)
     }
+    const request = this.approvals.get(approvalId) ?? null
+    if (request?.agent_session_id && request.agent_session_id !== sessionId) {
+      throw new HttpError(404, `审批不存在: ${approvalId}`)
+    }
     const session = this.agentSessions?.registry.load(sessionId) ?? null
-    const pipelineId = row?.pipeline_id ?? session?.pipeline_id ?? null
-    if (!pipelineId) throw new HttpError(404, `审批不存在: ${approvalId}`)
+    // Phase 7：Standalone 审批没有真实 pipeline —— 依次回退到进程内请求的作用域键 /
+    // session 作用域键（`session:<id>`），**不再因为 pipeline_id 为空就 404**
+    // （否则独立会话里的 `pf_request_approval` 永远点不动）。
+    const pipelineId =
+      row?.pipeline_id || request?.pipeline_id || session?.pipeline_id || `session:${sessionId}`
     const decided = this.decideApproval(pipelineId, approvalId, choice, note)
+    const owner = row?.agent_session_id ?? request?.agent_session_id ?? null
     return {
       ok: true,
-      approval: { ...decided.approval, agent_session_id: row?.agent_session_id ?? null },
-      routed_to: row?.agent_session_id ? 'session' : 'run',
+      approval: { ...decided.approval, agent_session_id: owner },
+      routed_to: owner ? 'session' : 'run',
     }
   }
 

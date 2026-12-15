@@ -2,8 +2,16 @@
  * R6 · 可选的人工审批（规格 §3.7.3 / §4.8）
  *
  * **默认不经过这里**：`PAPER_FACTORY_RUNTIME_PROFILE` 缺省是 `yolo`（`approval_policy=never`），
- * 命中 `prompt`/`forbidden` 一律转成工具错误回灌模型，绝不挂起。只有 `untrusted` / `on_request`
- * 两档才会 `request()` → 等 30 分钟 → 超时自动 deny（与 `never` 档同样的错误形态）。
+ * 命中 `prompt`/`forbidden` 一律转成工具错误回灌模型，绝不挂起。
+ *
+ * 各档位与「挂起」的关系（Phase 7 澄清，`strict` 不挂起！）：
+ * - `yolo`（默认）→ `never`：从不等待人工；
+ * - `strict` / `granular` → `granular`：命中规则**自动拦截并回灌**，同样不挂起；
+ * - `readonly` / `untrusted` → `untrusted`，`on_request` → `on_request`：
+ *   **只有这两档会真的 `request()` → 等待 → 超时自动 deny**。
+ *
+ * 因此要让 MCP 的 `pf_request_approval` 真的挂起等人点击，必须
+ * `PAPER_FACTORY_RUNTIME_PROFILE=on_request`（或 `readonly` / `untrusted`）。
  *
  * 挂起点是**策略层**（`createToolPolicy.check` 是 async 的），因此不需要在工具循环里抛异常：
  * `ToolPolicy.check` 归 `allow` → 工具照常执行；归 `forbidden` → registry 变成 tool_error 回灌。
@@ -19,6 +27,11 @@ export interface ApprovalRequest {
   approval_id: string
   pipeline_id: string
   node_id: string
+  /**
+   * 归属会话（Standalone 会话没有 `pipeline_id` 时，这是唯一的归属依据；
+   * `GET /api/v1/agent-sessions/:id/approvals` 按它过滤）。
+   */
+  agent_session_id?: string | null
   step_id?: string | null
   tool_call_id: string
   kind: ApprovalKind
@@ -30,18 +43,20 @@ export interface ApprovalRequest {
   }
   justification: string
   created_at: string
-  /** 默认 30 分钟后过期（到期自动 deny 并回灌） */
+  /** 过期时间（判定依据是单次 `timeout_ms`，缺省 30 分钟） */
   expires_at: string
   /** 命令签名 / 规则 id：`allow_for_run`、`allow_rule` 的匹配键 */
   signature?: string
   matched_rule?: string | null
 }
 
+/** 审批结论：`note` = 人工拒绝/放行时填的说明（回传给 CLI 的 feedback） */
 export interface ApprovalResolution {
   decision: 'allow' | 'deny'
   scope: ApprovalChoice
   decided_by: ApprovalDecidedBy
   request: ApprovalRequest
+  note?: string
 }
 
 /** 落库接缝（`store` 用 `approvals` 表实现；测试用内存实现） */
@@ -118,31 +133,48 @@ export class ApprovalStore {
    * 发起审批并等待结论。
    * - `approve()` 命中 → 按 scope 记录 `allow_for_run` / `allow_rule`
    * - 超时 → `deny` + `decided_by='timeout'`（回灌模型，与 never 档同形态）
+   *
+   * Phase 7：`agent_session_id` 让 Standalone 会话的审批也能按会话查出来；
+   * `timeout_ms` 是**单次**超时覆盖，`expires_at` 与内部定时器都用它
+   * （单一超时真相源，不再有第二个外部计时器）。
    */
-  request(input: {
-    run_id?: string
-    pipeline_id?: string
-    node_id?: string
-    step_id?: string | null
-    tool_call_id: string
-    kind: ApprovalKind
-    payload: ApprovalRequest['payload']
-    justification: string
-    signature?: string
-    matched_rule?: string | null
-  }, hooks?: { onPending?: (request: ApprovalRequest) => void }): Promise<ApprovalResolution> {
+  request(
+    input: {
+      run_id?: string
+      pipeline_id?: string
+      node_id?: string
+      /** 会话归属（可空；不传时宿主自行按 node 反查） */
+      agent_session_id?: string | null
+      step_id?: string | null
+      tool_call_id: string
+      kind: ApprovalKind
+      payload: ApprovalRequest['payload']
+      justification: string
+      signature?: string
+      matched_rule?: string | null
+      /** 单次超时覆盖（毫秒）；不传 = 构造时的 `timeout_ms`（默认 30 分钟） */
+      timeout_ms?: number
+    },
+    hooks?: { onPending?: (request: ApprovalRequest) => void },
+  ): Promise<ApprovalResolution> {
     const createdAt = new Date(this.now()).toISOString()
+    const overrideTimeout = Number(input.timeout_ms ?? 0)
+    const effectiveTimeoutMs =
+      Number.isFinite(overrideTimeout) && overrideTimeout > 0
+        ? Math.max(1, Math.round(overrideTimeout))
+        : this.timeoutMs
     const request: ApprovalRequest = {
       approval_id: this.idFactory(),
       pipeline_id: input.pipeline_id ?? input.run_id ?? '',
       node_id: input.node_id ?? '',
+      agent_session_id: input.agent_session_id ?? null,
       step_id: input.step_id ?? null,
       tool_call_id: input.tool_call_id,
       kind: input.kind,
       payload: { ...input.payload },
       justification: input.justification,
       created_at: createdAt,
-      expires_at: new Date(this.now() + this.timeoutMs).toISOString(),
+      expires_at: new Date(this.now() + effectiveTimeoutMs).toISOString(),
       ...(input.signature ? { signature: input.signature } : {}),
       matched_rule: input.matched_rule ?? null,
     }
@@ -156,6 +188,9 @@ export class ApprovalStore {
     }
     return new Promise<ApprovalResolution>((resolve) => {
       const timer = setTimeout(() => {
+        // 原子收口：先清等待者，再记结果 + 落库 timeout，最后 resolve。
+        // 顺序保证超时后任何迟到的点击都只能拿到 409，不会「超时了还能 200 放行」。
+        if (!this.waiters.has(request.approval_id)) return
         this.waiters.delete(request.approval_id)
         const timeoutResolution: ApprovalResolution = {
           decision: 'deny',
@@ -172,15 +207,25 @@ export class ApprovalStore {
           new Date(this.now()).toISOString(),
         )
         resolve(timeoutResolution)
-      }, this.timeoutMs)
+      }, effectiveTimeoutMs)
       // 不要因为一个待审批任务把进程钉住
       timer.unref?.()
       this.waiters.set(request.approval_id, { resolve, timer })
     })
   }
 
-  /** 人工结论（UI/API 调用）：`allow_once` / `allow_for_run` / `allow_rule` / `deny` */
-  approve(approvalId: string, choice: ApprovalChoice, decidedBy: ApprovalDecidedBy = 'user'): boolean {
+  /**
+   * 人工结论（UI/API 调用）：`allow_once` / `allow_for_run` / `allow_rule` / `deny`。
+   *
+   * `note` 去首尾空白后非空时写进 `ApprovalResolution.note`，供等待者（MCP 工具）
+   * 把「拒绝理由」原样回传给模型。
+   */
+  approve(
+    approvalId: string,
+    choice: ApprovalChoice,
+    decidedBy: ApprovalDecidedBy = 'user',
+    note?: string,
+  ): boolean {
     const request = this.requests.get(approvalId)
     const waiter = this.waiters.get(approvalId)
     if (!request || !waiter) return false
@@ -191,7 +236,14 @@ export class ApprovalStore {
     if (choice === 'allow_for_run' && runKey) this.runApprovals.add(runKey)
     const ruleKey = ApprovalStore.key(request.pipeline_id, request.matched_rule)
     if (choice === 'allow_rule' && ruleKey) this.ruleApprovals.add(ruleKey)
-    const resolution: ApprovalResolution = { decision, scope: choice, decided_by: decidedBy, request }
+    const trimmedNote = typeof note === 'string' ? note.trim() : ''
+    const resolution: ApprovalResolution = {
+      decision,
+      scope: choice,
+      decided_by: decidedBy,
+      request,
+      ...(trimmedNote ? { note: trimmedNote } : {}),
+    }
     this.resolutions.set(approvalId, resolution)
     this.persistence?.resolveApproval(
       approvalId,
@@ -222,11 +274,15 @@ export class ApprovalStore {
    * 人工决策入口（REST 用）：404 不存在 / 409 已决（含超时）/ 200 成功。
    * 只有命中进程内等待者才算「恢复执行」；库里遗留的挂起行由
    * `decidePersistedApproval()` 处理（服务重启后没有等待者）。
+   *
+   * `note`（前端 `[N] 拒绝并反馈` 的说明）会随结论带给等待者
+   * （`ApprovalResolution.note` → MCP `pf_request_approval` 的 `feedback`）。
    */
   resolveByUser(
     approvalId: string,
     choice: ApprovalChoice,
     decidedBy: ApprovalDecidedBy = 'user',
+    note?: string,
   ): UserDecisionOutcome {
     const request = this.requests.get(approvalId)
     if (!request) return { ok: false, status: 404, detail: `审批不存在: ${approvalId}` }
@@ -234,7 +290,7 @@ export class ApprovalStore {
     if (resolved || !this.waiters.has(approvalId)) {
       return { ok: false, status: 409, detail: `审批已处理: ${resolved?.decision ?? 'expired'}` }
     }
-    if (!this.approve(approvalId, choice, decidedBy)) {
+    if (!this.approve(approvalId, choice, decidedBy, note)) {
       return { ok: false, status: 409, detail: '审批已处理' }
     }
     return { ok: true, status: 200, resumed: true, resolution: this.resolutions.get(approvalId) }
