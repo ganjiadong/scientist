@@ -72,13 +72,13 @@ export interface ResolveEngineRunnerRouteArgs {
   group: string
   /** 该流水线的 Runner 覆盖（`run.runner_overrides`） */
   pipeline: RunnerScopeConfig | null
-  /** store 注入的解析器；缺省时走纯函数（环境变量 + 默认引擎 codex） */
+  /** store 注入的解析器；缺省时走纯函数（环境变量 + 默认引擎 claude_code） */
   resolver?: EngineRunnerRouteResolver | null
 }
 
 /**
  * 解析这一步的执行路由：注入的 resolver 优先；未接线时按纯函数兜底
- * （`PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `codex`），保证没有 store 的测试与旧部署行为一致。
+ * （`PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `claude_code`），保证没有 store 的测试与旧部署行为一致。
  */
 export function resolveEngineRunnerRoute(args: ResolveEngineRunnerRouteArgs): RunnerRoute {
   if (args.resolver) {
@@ -88,7 +88,7 @@ export function resolveEngineRunnerRoute(args: ResolveEngineRunnerRouteArgs): Ru
 }
 
 /**
- * 路由解析抛错时的兜底：回到最低水位（`DEFAULT_AGENT_RUNNER_CONFIG` = 默认引擎 `codex`）。
+ * 路由解析抛错时的兜底：回到最低水位（`DEFAULT_AGENT_RUNNER_CONFIG` = 默认引擎 `claude_code`）。
  * CLI-Only 下没有「关掉 Runner 层」这条路，兜底也必须落到一个真实 CLI。
  */
 export function fallbackRunnerRoute(args: { roleId: string; group: string }): RunnerRoute {

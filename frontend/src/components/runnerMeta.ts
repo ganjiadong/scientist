@@ -19,17 +19,17 @@ export interface RunnerKindOption {
   hint: string
 }
 
-/** 5 种已实现的执行引擎（与后端 AGENT_RUNNER_KINDS 一致；**第一项是默认引擎 Codex**） */
+/** 5 种已实现的执行引擎（与后端 AGENT_RUNNER_KINDS 一致；**第一项是默认引擎 Claude Code**） */
 export const RUNNER_KIND_OPTIONS: RunnerKindOption[] = [
   {
-    kind: 'codex',
-    label: 'Codex CLI（codex）· 默认引擎',
-    hint: 'codex exec --json，事件流与工具调用最完整；符号链接到本地 OpenAI 兼容端点（CLI-Only 默认）',
+    kind: 'claude_code',
+    label: 'Claude Code CLI（claude）· 默认引擎',
+    hint: 'claude -p；OpenAI 兼容本地端点会自动启用内置 OpenAI→Anthropic 协议桥接（CLI-Only 默认）',
   },
   {
-    kind: 'claude_code',
-    label: 'Claude Code CLI（claude）',
-    hint: 'claude -p；OpenAI 兼容本地端点会自动启用内置 OpenAI→Anthropic 协议桥接',
+    kind: 'codex',
+    label: 'Codex CLI（codex）',
+    hint: 'codex exec --json，事件流与工具调用最完整；符号链接到本地 OpenAI 兼容端点',
   },
   {
     kind: 'dsh',
@@ -67,7 +67,7 @@ export const SANDBOX_OPTIONS: Array<{ value: AgentRunnerSandboxView | ''; label:
 /** 4 个能力分组的批量 Runner 配置（典型科研组合） */
 export const RUNNER_BATCH_GROUPS: Array<{ key: AgentGroupKey; label: string; hint: string }> = [
   { key: 'ideation', label: '调研与构思组', hint: '典型：claude_code / dsh + 宿主机' },
-  { key: 'coding', label: '编程与实验组', hint: '典型：codex（默认引擎）+ 项目容器内' },
+  { key: 'coding', label: '编程与实验组', hint: '典型：claude_code（默认引擎）/ codex + 项目容器内' },
   { key: 'review', label: '评审组', hint: '典型：claude_code + 宿主机（多为只读角色）' },
   { key: 'writing', label: '写作与终审组', hint: '典型：claude_code / dsh + 宿主机' },
 ]
@@ -89,8 +89,8 @@ export function runnerKindLabel(kind: string | null | undefined): string {
 
 /** 会话列表 / 详情用的**紧凑** Runner 标签（长文案会挤爆侧栏） */
 export const RUNNER_SHORT_LABELS: Record<string, string> = {
-  codex: 'Codex',
   claude_code: 'Claude',
+  codex: 'Codex',
   dsh: 'DSH',
   antigravity: 'Antigravity',
   custom_cli: '自定义CLI',
@@ -98,7 +98,7 @@ export const RUNNER_SHORT_LABELS: Record<string, string> = {
 
 export function runnerShortLabel(kind: string | null | undefined): string {
   const key = String(kind ?? '').trim()
-  if (!key) return RUNNER_SHORT_LABELS.codex
+  if (!key) return RUNNER_SHORT_LABELS.claude_code
   return RUNNER_SHORT_LABELS[key] ?? key
 }
 
@@ -145,7 +145,7 @@ export function effectiveRunnerFor(
   roleId: string,
   group: string,
 ): EffectiveRunner {
-  const fallback: AgentRunnerConfigView = { kind: 'codex', execution_target: 'in_container' }
+  const fallback: AgentRunnerConfigView = { kind: 'claude_code', execution_target: 'in_container' }
   if (!state) return { config: fallback, source: 'default' }
   const roleConfig = state.roles?.[roleId]
   if (roleConfig) return { config: roleConfig, source: 'role' }

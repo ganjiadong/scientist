@@ -90,7 +90,7 @@ export interface AgentSessionRecord {
   runtime_profile: string | null
   workspace_path: string | null
   container_id: string | null
-  /** Runner 层：本会话绑定的执行引擎（null = 按全局路由解析；默认 codex） */
+  /** Runner 层：本会话绑定的执行引擎（null = 按全局路由解析；默认 claude_code） */
   runner_config?: AgentRunnerConfig | null
   /** Phase 2：CLI 原生会话 id（`codex` thread / `claude` session / `dsh` session）；跨 turn 续接用 */
   cli_session_id?: string | null
@@ -116,7 +116,7 @@ export interface CreateAgentSessionInput {
   mode?: SessionMode
   workspacePath?: string | null
   containerId?: string | null
-  /** Runner 层：本会话绑定的执行引擎（null/缺省 = 按全局路由解析，默认 codex） */
+  /** Runner 层：本会话绑定的执行引擎（null/缺省 = 按全局路由解析，默认 claude_code） */
   runnerConfig?: AgentRunnerConfig | null
   parentSessionId?: string | null
   executionMode?: string | null

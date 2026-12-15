@@ -2,7 +2,7 @@ import { cx } from '../../lib/format'
 import { runnerBadgeText, runnerShortLabel } from '../runnerMeta'
 
 export interface RunnerBadgeProps {
-  /** `runner_kind`（后端 `SessionView.runner_kind`，缺省 = `codex`） */
+  /** `runner_kind`（后端 `SessionView.runner_kind`，缺省 = `claude_code`） */
   kind?: string | null
   /** `execution_target`（`host_workspace` / `in_container`） */
   target?: string | null
@@ -16,7 +16,7 @@ export interface RunnerBadgeProps {
  * 悬停显示完整文案（引擎 + 执行位置），列表/详情共用一份视觉语言。
  */
 export function RunnerBadge({ kind, target, compact = false, className }: RunnerBadgeProps) {
-  const key = String(kind ?? '').trim() || 'codex'
+  const key = String(kind ?? '').trim() || 'claude_code'
   const external = key !== 'custom_cli'
   const text = compact ? runnerShortLabel(key) : runnerBadgeText(key, target)
   return (

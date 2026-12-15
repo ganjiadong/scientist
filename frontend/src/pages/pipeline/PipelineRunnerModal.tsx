@@ -177,7 +177,7 @@ export default function PipelineRunnerModal({
     >
       <div className="max-h-[70vh] space-y-3 overflow-auto pr-1">
         <div className="rounded border border-line bg-canvas/40 px-2.5 py-2 text-[11px] text-ink-500">
-          生效顺序：<span className="font-mono text-ink-700">流水线[角色] &gt; 流水线[分组] &gt; 配置中心[角色] &gt; 配置中心[分组] &gt; 默认 &gt; 默认引擎 codex</span>
+          生效顺序：<span className="font-mono text-ink-700">流水线[角色] &gt; 流水线[分组] &gt; 配置中心[角色] &gt; 配置中心[分组] &gt; 默认 &gt; 默认引擎 claude_code</span>
           。当前草稿：默认{defaultKind ? `=${runnerKindLabel(defaultKind)}` : '=继承'} · 分组覆盖 {overriddenGroupCount} 项 · 单角色覆盖 {overriddenRoleCount} 项
         </div>
 

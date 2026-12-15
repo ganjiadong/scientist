@@ -1197,10 +1197,10 @@ export interface PipelineAgentModelsPatch {
 }
 
 // ---------------------------------------------------------------------------
-// Runner 层（CLI-Only 执行引擎）：默认 Codex / Claude Code / DSH / Antigravity / 自定义 CLI
+// Runner 层（CLI-Only 执行引擎）：默认 Claude Code / Codex / DSH / Antigravity / 自定义 CLI
 // ---------------------------------------------------------------------------
 
-/** 已实现（可路由）的 Runner 种类；`codex` 是默认引擎 */
+/** 已实现（可路由）的 Runner 种类；`claude_code` 是默认引擎 */
 export type AgentRunnerKindView =
   | 'codex'
   | 'claude_code'
@@ -1510,7 +1510,7 @@ export interface AgentSessionCreatePayload {
   container_id?: string | null
   execution_mode?: string | null
   runtime_profile?: string | null
-  /** Runner 层：本会话显式绑定的执行引擎（缺省 = 按全局 Runner 路由解析，默认 codex） */
+  /** Runner 层：本会话显式绑定的执行引擎（缺省 = 按全局 Runner 路由解析，默认 claude_code） */
   runner?: AgentRunnerConfigView | null
 }
 
@@ -1894,6 +1894,8 @@ export interface SystemToolingBinaryView {
   available: boolean
   path: string | null
   version: string | null
+  /** 默认必需项（claude / node）；可选项缺失不影响 ready */
+  required: boolean
 }
 
 export interface SystemToolingView {

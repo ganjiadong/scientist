@@ -2,18 +2,19 @@
  * 宿主机统一 CLI 工具链（Host Tooling）· 状态检查与容器挂载常量
  *
  * 背景：`in_container` 执行不再依赖每个项目容器里预装 Node/npm/CLI。宿主机维护**一份**
- * 工具链（便携版 Node 运行时 + `codex` / `claude` / `dsh` wrapper），项目 1:1 容器启动时
+ * 工具链（便携版 Node 运行时 + 默认 `claude` wrapper，可选 `codex` / `dsh`），项目 1:1 容器启动时
  * 自动只读挂载到 `/opt/pf-tools:ro`，任意官方 Python / PyTorch / CUDA 镜像即可直接跑所有 CLI。
  *
  * 目录布局（宿主机 `<TOOLING_DIR>` = `PAPER_FACTORY_TOOLING_DIR` 或 `<APP_ROOT>/.tooling`）：
  * ```
  * .tooling/
  *   ├── node/           便携版 Node.js（bin/node、bin/npm）
- *   ├── npm-global/     npm --prefix 安装的 @openai/codex / @anthropic-ai/claude-code
- *   └── bin/            自包含 wrapper（codex / claude / dsh），优先用 /opt/pf-tools/node/bin/node
+ *   ├── npm-global/     npm --prefix 安装的 @anthropic-ai/claude-code（可选 @openai/codex）
+ *   └── bin/            自包含 wrapper（claude / codex / dsh），优先用 /opt/pf-tools/node/bin/node
  * ```
  *
- * 一键准备：`./scripts/setup-tooling.sh`（见 `scripts/setup-tooling.sh`）。
+ * 一键准备：`./scripts/setup-tooling.sh`（默认只装便携版 Node + `claude`；`codex` / `dsh`
+ * 按需运行 `./scripts/setup-tooling.sh codex|dsh|all` 增量安装，见 `scripts/setup-tooling.sh`）。
  *
  * 本模块只做**只读**探测（`fs.existsSync`），不下载、不写文件 —— 写操作全在 shell 脚本里。
  */
@@ -28,7 +29,7 @@ export const APP_ROOT_ENV = 'PAPER_FACTORY_APP_ROOT'
 
 /** 容器内的固定挂载点（与 `scripts/setup-tooling.sh` 的 wrapper 约定一致） */
 export const CONTAINER_TOOLING_MOUNT = '/opt/pf-tools'
-/** 容器内的 wrapper 目录（`codex` / `claude` / `dsh`） */
+/** 容器内的 wrapper 目录（`claude` / `codex` / `dsh`） */
 export const CONTAINER_TOOLING_BIN = '/opt/pf-tools/bin'
 /** 容器内的便携版 Node 运行时（wrapper 里显式使用，绕开镜像自带 node） */
 export const CONTAINER_TOOLING_NODE_BIN = '/opt/pf-tools/node/bin'
@@ -40,9 +41,12 @@ export const CONTAINER_TOOLING_PATH_ENTRIES = [
 ] as const
 export const CONTAINER_TOOLING_PATH_APPEND = CONTAINER_TOOLING_PATH_ENTRIES.join(':')
 
-/** 由本模块托管的 CLI wrapper（`npm` 装的 codex/claude + 外部 dsh） */
-export const MANAGED_TOOLING_BINARIES = ['codex', 'claude', 'dsh'] as const
+/** 由本模块托管的全部 CLI wrapper（默认只装 claude，codex / dsh 可选；仍全部探测） */
+export const MANAGED_TOOLING_BINARIES = ['claude', 'codex', 'dsh'] as const
 export type ManagedToolingBinary = (typeof MANAGED_TOOLING_BINARIES)[number]
+
+/** 默认引擎所需的最小工具集（便携版 Node + claude 就绪即 `ready`） */
+export const REQUIRED_TOOLING_BINARIES = ['claude'] as const
 
 /** 前端 / 日志里统一展示的一键准备命令 */
 export const SETUP_TOOLING_COMMAND = './scripts/setup-tooling.sh'
@@ -76,11 +80,13 @@ export function resolveHostToolingDir(env: Record<string, string | undefined> = 
 }
 
 export interface ToolingBinaryStatus {
-  /** 二进制名（`codex` / `claude` / `dsh`） */
+  /** 二进制名（`claude` / `codex` / `dsh`） */
   name: ManagedToolingBinary
   /** 宿主机绝对路径；不存在为 `null` */
   path: string | null
   available: boolean
+  /** 是否为默认必需项（`claude`）；`false` = 可选工具，缺失不影响 `ready` */
+  required: boolean
 }
 
 export interface HostToolingStatus {
@@ -95,9 +101,9 @@ export interface HostToolingStatus {
   /** 便携版 Node 运行时是否就绪（`<tooling_dir>/node/bin/node`） */
   node_available: boolean
   binaries: ToolingBinaryStatus[]
-  /** 缺失的二进制名（`mounted` 为空时 = 全部缺失） */
+  /** 缺失的全部受管二进制名（`mounted` 为空时 = 全部缺失；含可选项） */
   missing: ManagedToolingBinary[]
-  /** 三个 wrapper（+ node）全都在 = ready */
+  /** 必需项（`claude` + 便携版 Node）全部就绪 = ready；`codex` / `dsh` 缺失不影响 */
   ready: boolean
   /** 容器内固定挂载点（文档 / 前端展示用） */
   container_mount: string
@@ -130,7 +136,9 @@ function isDir(absPath: string): boolean {
  * 语义：
  * - `mounted: false` → `<tooling_dir>/bin` 不存在，容器里不会有 `/opt/pf-tools`，
  *   需要先跑 `./scripts/setup-tooling.sh`；
- * - `mounted: true` 但某个 wrapper 缺失 → 单独提示该命令，`ready: false`。
+ * - `mounted: true` 但必需项（`claude` / 便携版 Node）缺失 → `ready: false` 并提示重跑脚本；
+ * - `codex` / `dsh` 属可选工具：缺失只出现在 `missing` / `binaries[].available` 中，
+ *   **不会**让 `ready` 变 false。
  */
 export function inspectHostTooling(
   env: Record<string, string | undefined> = process.env,
@@ -144,16 +152,27 @@ export function inspectHostTooling(
   const binaries: ToolingBinaryStatus[] = MANAGED_TOOLING_BINARIES.map((name) => {
     const abs = path.join(binDir, name)
     const available = mounted && isFile(abs)
-    return { name, path: available ? abs : null, available }
+    return {
+      name,
+      path: available ? abs : null,
+      available,
+      required: (REQUIRED_TOOLING_BINARIES as readonly string[]).includes(name),
+    }
   })
   const missing = binaries.filter((item) => !item.available).map((item) => item.name)
-  const ready = mounted && nodeAvailable && missing.length === 0
+  const requiredMissing = REQUIRED_TOOLING_BINARIES.filter((name) => !binaries.find((item) => item.name === name)?.available)
+  const optionalMissing = missing.filter(
+    (name) => !(REQUIRED_TOOLING_BINARIES as readonly string[]).includes(name),
+  )
+  const ready = mounted && nodeAvailable && requiredMissing.length === 0
 
   const message = ready
-    ? `宿主机工具链就绪：${binDir}（容器内挂载 ${CONTAINER_TOOLING_MOUNT}:ro，codex / claude / dsh 可直接在任意镜像里运行）`
+    ? optionalMissing.length > 0
+      ? `宿主机工具链就绪：${binDir}（容器内挂载 ${CONTAINER_TOOLING_MOUNT}:ro，默认引擎 claude 可用；可选工具 ${optionalMissing.join(' / ')} 按需运行 ${SETUP_TOOLING_COMMAND} all 安装）`
+      : `宿主机工具链就绪：${binDir}（容器内挂载 ${CONTAINER_TOOLING_MOUNT}:ro，claude / codex / dsh 可直接在任意镜像里运行）`
     : !mounted
       ? `宿主机还没有工具链：${binDir} 不存在。请先运行 ${SETUP_TOOLING_COMMAND}，再重建/重启项目容器（容器会自动只读挂载到 ${CONTAINER_TOOLING_MOUNT}）`
-      : `宿主机工具链缺少 ${missing.join(' / ')}${nodeAvailable ? '' : '（便携版 Node 运行时缺失）'}：请重新运行 ${SETUP_TOOLING_COMMAND}`
+      : `宿主机工具链缺少必需项 ${[...requiredMissing, ...(nodeAvailable ? [] : ['便携版 Node 运行时'])].join(' / ')}：请运行 ${SETUP_TOOLING_COMMAND}（默认安装便携版 Node + claude）`
 
   return {
     tooling_dir: toolingDir,

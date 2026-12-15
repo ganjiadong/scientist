@@ -418,7 +418,7 @@ export class ScientistStore {
         this.agentSessions.notifyApproval(sessionId, type, payload),
       resolveRoleExecution: (roleId, overrides, promptOverrides) =>
         this.resolveRoleExecution(roleId, overrides, promptOverrides),
-      // Runner 层：配置中心 + 环境变量 → 本步执行引擎（CLI-Only，默认 codex）
+      // Runner 层：配置中心 + 环境变量 → 本步执行引擎（CLI-Only，默认 claude_code）
       resolveRunnerRoute: (args) => this.resolveRunnerRouteFor(args),
       onContainerAction: (sessionId, action) => this.handlePipelineContainerAction(sessionId, action),
       getAgentWorkspace: (run) => this.getAgentWorkspace(run),
@@ -589,7 +589,7 @@ export class ScientistStore {
       killContainerProcs: (session) => this.killSessionContainerProcs(session),
       isContainerRunning: (sessionId) => this.isSessionContainerRunning(sessionId),
       resolveSessionEnv: (input) => this.resolveSessionEnvForProject(input.projectId),
-      // Runner 层：会话没显式绑定引擎时按全局路由（配置中心 + 环境变量）解析；默认 codex
+      // Runner 层：会话没显式绑定引擎时按全局路由（配置中心 + 环境变量）解析；默认 claude_code
       resolveSessionRunner: (session) => this.resolveStandaloneRunner(session),
       // R5（§1）：attached 会话的 `resume` = 放行审阅 checkpoint（下一 turn 由编排器装配）
       routeAttachedResume: (session, options) =>
@@ -1307,7 +1307,7 @@ export class ScientistStore {
     for (const [k, v] of Object.entries(this.db.loadRoleParams())) {
       this.roleParams.set(k, v)
     }
-    // Runner 层：配置中心的 Runner 绑定（旧库无该表/无数据 → 默认 codex）
+    // Runner 层：配置中心的 Runner 绑定（旧库无该表/无数据 → 默认 claude_code）
     this.loadRunnerConfigFromDb()
 
     const dbSessions = this.db.loadSessions()
@@ -2724,14 +2724,14 @@ export class ScientistStore {
 
   /**
    * Runner 层：standalone 会话没显式绑定引擎时的全局路由解析。
-   * 与流水线同一套优先级（配置中心[角色] > [分组] > 默认 > 环境变量），落空即默认引擎 `codex`。
+   * 与流水线同一套优先级（配置中心[角色] > [分组] > 默认 > 环境变量），落空即默认引擎 `claude_code`。
    */
   private resolveStandaloneRunner(session: AgentSessionRecord): AgentRunnerConfig {
     try {
       const group = this.resolveRoleExecution(session.role_id, {}, {}).binding.group
       return this.resolveRunnerRouteFor({ roleId: session.role_id, group }).config
     } catch (err) {
-      console.warn('[Paper Factory] standalone Runner 路由解析失败（回落默认引擎 codex）:', err)
+      console.warn('[Paper Factory] standalone Runner 路由解析失败（回落默认引擎 claude_code）:', err)
       return { ...DEFAULT_AGENT_RUNNER_CONFIG }
     }
   }
@@ -3374,14 +3374,14 @@ export class ScientistStore {
   // Runner 层（可插拔执行引擎）· 配置中心读写
   // -------------------------------------------------------------------------
 
-  /** 从库加载 Runner 绑定（旧库无表/无行 → 默认引擎 codex，不报错） */
+  /** 从库加载 Runner 绑定（旧库无表/无行 → 默认引擎 claude_code，不报错） */
   private loadRunnerConfigFromDb(): void {
     let rows: RunnerConfigRow[] = []
     try {
       rows = this.db.loadRunnerConfigRows()
     } catch (err) {
       // 读取失败按默认配置处理（先清空，再静默降级）
-      console.error('[Paper Factory] 读取 Runner 绑定失败（按默认引擎 codex 处理）:', err)
+      console.error('[Paper Factory] 读取 Runner 绑定失败（按默认引擎 claude_code 处理）:', err)
       rows = []
     }
     const migrations = loadRunnerConfigRows(this.runnerState, rows)

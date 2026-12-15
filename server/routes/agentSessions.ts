@@ -74,7 +74,7 @@ function optionalString(raw: unknown): string | null {
 
 /**
  * Runner 层：`body.runner` → `AgentRunnerConfig`。
- * 不传 / `null` → 由 manager 按全局路由解析（落空即默认引擎 `codex`）；
+ * 不传 / `null` → 由 manager 按全局路由解析（落空即默认引擎 `claude_code`）；
  * 传了旧名（`builtin` / `deepseek_harness`）→ 自动迁移；其它非法 kind → 422。
  */
 function parseSessionRunner(raw: unknown): AgentRunnerConfig | null {
@@ -206,7 +206,7 @@ export function createAgentSessionsRouter(manager: AgentSessionManager): express
           throw invalidValue('attached 会话必须给 pipeline_id（脱离编排请用 mode=standalone）')
         }
         const attemptNo = optionalInt(body.attempt_no, 'attempt_no')
-        // Runner 层（可选）：显式绑定本会话的执行引擎；不传 = 按全局路由解析（默认 codex）
+        // Runner 层（可选）：显式绑定本会话的执行引擎；不传 = 按全局路由解析（默认 claude_code）
         const runnerConfig = parseSessionRunner(body.runner)
 
         const record = await manager.createSession({

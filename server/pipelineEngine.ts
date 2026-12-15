@@ -31,7 +31,7 @@ import { enableReviewCheckpoint, isAwaitingReview } from './agent/reviewCheckpoi
 import { AgentSessionRegistry } from './agent/session/registry'
 import { AgentSessionRuntime } from './agent/session/runtime'
 import type { AgentSessionRecord } from './agent/session/types'
-// Runner 层（CLI-Only 执行引擎）：路由解析 + 统一执行入口（默认 codex；无进程内循环可退）
+// Runner 层（CLI-Only 执行引擎）：路由解析 + 统一执行入口（默认 claude_code；无进程内循环可退）
 import { runStepWithRunner, type RunnerStepExecutor } from './agent/runners/registry'
 import type { RunnerRoute, RunnerScopeConfig } from './agent/runners/routing'
 import { resolveExecTarget } from './agent/runners/containerExec'
@@ -414,7 +414,7 @@ export interface PipelineEngineHooks {
   getAgentSessions?: () => AgentSessionRuntime | null
   /**
    * Runner 层：解析该角色这一步该用哪个 Runner。
-   * 缺省 → 引擎内部按 `PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `codex` 兜底。
+   * 缺省 → 引擎内部按 `PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `claude_code` 兜底。
    */
   resolveRunnerRoute?: (args: {
     roleId: string
@@ -476,7 +476,7 @@ export interface PipelineRecord {
   prompt_overrides: Record<string, Partial<AgentRoleParamConfig>>
   /**
    * Runner 层（可插拔执行引擎）：单条流水线的 Runner 覆盖。
-   * 形状 `{ default?, groups?, roles? }`；空/缺省 = 不覆盖（走配置中心 / 默认引擎 codex）。
+   * 形状 `{ default?, groups?, roles? }`；空/缺省 = 不覆盖（走配置中心 / 默认引擎 claude_code）。
    */
   runner_overrides?: RunnerScopeConfig
   state: PipelineStateSnapshot
@@ -679,7 +679,7 @@ export class PipelineEngine {
     attemptNo: number
     agentInput: AgentStepInput
   }): Promise<AgentStepResult> {
-    // Runner 层：先解析这一步该用哪个执行引擎（CLI-Only：默认 codex，缺省也不再回退内置循环）
+    // Runner 层：先解析这一步该用哪个执行引擎（CLI-Only：默认 claude_code，缺省也不再回退内置循环）
     const route = this.runnerRouteFor(args.run, args.roleId, args.agentInput.role.group)
     const stepRunner = this.stepRunnerFor(
       route,
@@ -738,7 +738,7 @@ export class PipelineEngine {
   /**
    * Runner 层：解析这一步的执行路由。
    * `hooks.resolveRunnerRoute`（store 注入，带配置中心 + 环境变量）优先；未接线时按纯函数兜底
-   * （`PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `codex`），保证没有 store 的测试与旧部署行为一致。
+   * （`PAPER_FACTORY_DEFAULT_RUNNER` / 默认引擎 `claude_code`），保证没有 store 的测试与旧部署行为一致。
    */
   private runnerRouteFor(run: PipelineRecord, roleId: string, group: string): RunnerRoute {
     try {
@@ -749,7 +749,7 @@ export class PipelineEngine {
         resolver: this.hooks.resolveRunnerRoute,
       })
     } catch (err) {
-      this.warnSession('Runner 路由解析失败，回落默认引擎 codex', err)
+      this.warnSession('Runner 路由解析失败，回落默认引擎 claude_code', err)
       return fallbackRunnerRoute({ roleId, group })
     }
   }

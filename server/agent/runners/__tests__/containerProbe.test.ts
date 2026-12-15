@@ -128,7 +128,7 @@ test('probeRunnersInContainer：并行探测 5 种外部 Runner（CLI-Only）', 
     const items = await probeRunnersInContainer('pf_proj_1')
     assert.deepEqual(
       items.map((item) => item.kind),
-      ['codex', 'claude_code', 'dsh', 'antigravity', 'custom_cli'],
+      ['claude_code', 'codex', 'dsh', 'antigravity', 'custom_cli'],
     )
     const byKind = new Map(items.map((item) => [item.kind, item]))
     assert.equal(byKind.get('codex')?.available, true)

@@ -2,12 +2,12 @@
  * Runner 注册表与统一入口。
  *
  * ```ts
- * getRunner('codex').run(input, config)
- * runStepWithRunner(input, config)   // 缺省/未知名 → codex（默认引擎）
+ * getRunner('claude_code').run(input, config)
+ * runStepWithRunner(input, config)   // 缺省/未知名 → claude_code（默认引擎）
  * ```
  *
  * **CLI-Only**：注册表里只有外部 CLI Runner，不存在进程内 `builtin` 兜底；
- * 未知 / 缺省 `kind` 一律回落到默认引擎 `codex`。
+ * 未知 / 缺省 `kind` 一律回落到默认引擎 `claude_code`。
  */
 import type { AgentStepInput, AgentStepResult } from '../types'
 import { claudeCodeRunner } from './claudeCodeRunner'
@@ -37,11 +37,11 @@ import {
 
 /**
  * 注册顺序 = `GET /api/v1/runners` 的展示顺序。
- * 第一项是**默认引擎**（`codex`）：前端与验收脚本都按第一个条目识别默认值。
+ * 第一项是**默认引擎**（`claude_code`）：前端与验收脚本都按第一个条目识别默认值。
  */
 const RUNNERS: AgentRunner[] = [
-  codexRunner,
   claudeCodeRunner,
+  codexRunner,
   dshRunner,
   antigravityRunner,
   customCliRunner,
@@ -52,11 +52,11 @@ const RUNNER_MAP = new Map<AgentRunnerKind, AgentRunner>(
 )
 
 /** 默认引擎实例（未注册 / 缺省 kind 的唯一回落目标，绝不抛） */
-export const DEFAULT_RUNNER: AgentRunner = codexRunner
+export const DEFAULT_RUNNER: AgentRunner = claudeCodeRunner
 
 /**
  * 取 Runner：当前 kind 命中即返回；旧名（`builtin` / `deepseek_harness`）先迁移；
- * 其余一律回落默认引擎 `codex`（CLI-Only 下不存在「进程内循环」可退）。
+ * 其余一律回落默认引擎 `claude_code`（CLI-Only 下不存在「进程内循环」可退）。
  */
 export function getRunner(kind: AgentRunnerKind | string | null | undefined): AgentRunner {
   const normalized = normalizeRunnerKind(kind)
@@ -187,8 +187,8 @@ export type { AgentRunner, AgentRunnerConfig, AgentRunnerKind, RunnerProbeResult
  * `command -v` 与 `/opt/pf-tools/bin` 两条查找路径（见 `probeContainerBinary`）。
  */
 export const CONTAINER_PROBE_KINDS: AgentRunnerKind[] = [
-  'codex',
   'claude_code',
+  'codex',
   'dsh',
   'antigravity',
   'custom_cli',

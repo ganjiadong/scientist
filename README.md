@@ -28,7 +28,7 @@
   - **本地模型快捷预设**：新建端点时一键填入 vLLM（`:8000`）/ Ollama（`:11434`）/ LM Studio（`:1234`）/ SGLang（`:30000`）的 OpenAI 兼容 `base_url`；本地端点可留空 API Key（CLI Runner 自动注入本地占位值）。
 - **容器模板与安全基线**：统一维护镜像、GPU 分配、共享内存（`shm_size`）、内存限制、默认启动命令前缀与全局容器安全基线。
 - **26 角色全局绑定与参数调优**：按全局默认、角色分组或单角色配置模型绑定与生成参数（`temperature`、System Prompt）；**`max_tokens` 不在角色侧配置**，统一由 LLM 端点决定。
-- **「CLI 运行时」页签（Runner 层）**：实时探测 5 种外部 CLI Runner 的可用性 / 二进制路径 / 版本 / 能力标签，配置全局默认与 4 个能力分组的 `kind` / `execution_target` / `sandbox`、高级 CLI 参数（`binary` / `extra_args` / `command_template` / `env_overrides`），支持「恢复默认（Codex）」；「26 角色」页签已升级为 **Runner × Model 联合视图**，逐角色显示 Runner 绑定与生效来源（`单角色` / `分组` / `默认`），`claude_code` + 非 `anthropic` 端点会标注「自动桥接（OpenAI→Anthropic）」。
+- **「CLI 运行时」页签（Runner 层）**：实时探测 5 种外部 CLI Runner 的可用性 / 二进制路径 / 版本 / 能力标签，配置全局默认与 4 个能力分组的 `kind` / `execution_target` / `sandbox`、高级 CLI 参数（`binary` / `extra_args` / `command_template` / `env_overrides`），支持「恢复默认（Claude Code）」；「26 角色」页签已升级为 **Runner × Model 联合视图**，逐角色显示 Runner 绑定与生效来源（`单角色` / `分组` / `默认`），`claude_code` + 非 `anthropic` 端点会标注「自动桥接（OpenAI→Anthropic）」。
 - **动态热生效 IP 访问白名单**：默认关闭，支持 CIDR 白名单配置、防误锁校验、可信反向代理头（`X-Forwarded-For`）及近期拦截记录；规则保存在 `.meta/security.json`，修改后秒级热生效无需重启服务。
 
 ### 5. 统一持久化与目录隔离
@@ -39,14 +39,14 @@
 
 
 ### 6. Agent 执行引擎（Agent Runner · CLI-Only）
-- **所有 Agent 都跑外部 CLI，默认引擎是 `codex`**：流水线 26 角色与「独立调试会话」一律经 `runStepWithRunner()` 交给外部 CLI（进程内的 `builtin` 循环已移除）。可选引擎：`codex`（默认，`codex exec --json`）、`claude_code`（`claude -p --output-format stream-json`）、`dsh`（DSH CLI，`dsh`）、`antigravity`（`antigravity`）、`custom_cli`（任意命令模板，支持 `{{prompt_file}}` / `{{output_file}}` / `{{cwd}}` / `{{model}}` / `{{base_url}}` 占位符）。数据库 / 旧请求里残留的 `builtin` / `deepseek_harness` 会自动迁移成 `codex` / `dsh`（老库平滑升级，启动日志会记一条迁移记录）。
-- **配置优先级**：`流水线覆盖[角色] > 流水线覆盖[分组] > 全局[角色] > 全局[分组] > env_default / 全局默认 > default_fallback(codex)`；`PAPER_FACTORY_DEFAULT_RUNNER` 可覆盖默认槽位。Runner 层**不再有全局回滚开关**（`PAPER_FACTORY_AGENT_RUNNERS` 已废弃，最低水位就是默认引擎 codex）。单条流水线的覆盖可用 `POST /api/v1/pipelines` 的 `runner_overrides` 或 `PATCH /api/v1/pipelines/:id`（`null` = 清空）。
+- **所有 Agent 都跑外部 CLI，默认引擎是 `claude_code`**：流水线 26 角色与「独立调试会话」一律经 `runStepWithRunner()` 交给外部 CLI（进程内的 `builtin` 循环已移除）。可选引擎：`claude_code`（默认，`claude -p --output-format stream-json`）、`codex`（`codex exec --json`）、`dsh`（DSH CLI，`dsh`）、`antigravity`（`antigravity`）、`custom_cli`（任意命令模板，支持 `{{prompt_file}}` / `{{output_file}}` / `{{cwd}}` / `{{model}}` / `{{base_url}}` 占位符）。数据库 / 旧请求里残留的 `builtin` / `deepseek_harness` 会自动迁移成 `claude_code` / `dsh`（老库平滑升级，启动日志会记一条迁移记录）。
+- **配置优先级**：`流水线覆盖[角色] > 流水线覆盖[分组] > 全局[角色] > 全局[分组] > env_default / 全局默认 > default_fallback(claude_code)`；`PAPER_FACTORY_DEFAULT_RUNNER` 可覆盖默认槽位。Runner 层**不再有全局回滚开关**（`PAPER_FACTORY_AGENT_RUNNERS` 已废弃，最低水位就是默认引擎 claude_code）。单条流水线的覆盖可用 `POST /api/v1/pipelines` 的 `runner_overrides` 或 `PATCH /api/v1/pipelines/:id`（`null` = 清空）。
 - **本地模型原生支持**：为每个步骤生成**仅作用于该子进程**的隔离环境 —— Codex 用临时 `CODEX_HOME`（内含按端点生成的 `config.toml`，`wire_api = "chat"`，适配 vLLM / Ollama / LM Studio），Claude Code 注入 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL`，`dsh` / Antigravity 注入 `DEEPSEEK_*` / `ANTIGRAVITY_*` + `OPENAI_*` + `PF_LLM_*`；跑完即删，**不修改宿主机 `~/.codex` / `~/.claude` / `~/.dsh`**，日志与错误消息不含明文 `api_key`。
 - **Claude Code 可直连任意 OpenAI 兼容端点**：端点 `provider` 不是 Anthropic 时，自动起一个**本步骤独占**的本地协议桥接（`anthropicBridge`，随机端口 + 一次性 Bearer Token，`/v1/messages` ↔ `/v1/chat/completions` 双向转换，含 SSE 流与 `tools`/`tool_use`/`tool_result`），步骤结束立即关闭释放端口。
 - **`in_container` 执行模式**：外部 CLI 在项目 1:1 容器内用 `docker exec -i -w /workspace` 跑；宿主工作区映射为 `/workspace`，`localhost` 端点自动改写为 `host.docker.internal`；**没有运行中的关联容器时显式失败**，绝不静默降级到宿主机。CLI 工具链由宿主机 `.tooling` **只读挂载**到 `/opt/pf-tools:ro`（见 [宿主机统一工具链](#宿主机统一工具链容器只读挂载)），镜像里不再需要装 Node/npm。
 - **结构化交付同一套验收**：任务包写 `.pf/runs/<run_id>/steps/<step_key>/prompt.md`，结果写同目录 `result.json`，宿主用与内置循环**同一个** schema 校验器验收；没有 `result.json` 时从 stdout 的最后一个 JSON 对象兜底。**只读角色**的 Prompt 会禁止写任何文件（含 `result.json`），改为在回复末尾输出 ```json 代码块。
 - **接口**：`GET /api/v1/runners`（实时探测各 Runner 是否安装 / 版本 / 支持特性）、`GET|PUT /api/v1/config/runners`（全局默认 / 分组 / 角色级绑定与自定义参数）。
-- **独立调试会话（Agent Console）同样跑外部 CLI**：`POST /api/v1/agent-sessions` 支持可选 `runner`（`{kind, execution_target, ...}`），不传就按全局 Runner 路由解析（落空即默认引擎 `codex` + `in_container`）；绑定的引擎落在 `agent_sessions.runner_config_json`，`SessionView` 透出 `runner_kind` / `execution_target`，控制台列表与详情头部有紧凑徽标，新建会话表单可直接选 Runner 与执行位置。该会话的每个 turn 都交给外部 CLI，`onEvent` / `onToken` / transcript 落库语义与流水线节点一致。
+- **独立调试会话（Agent Console）同样跑外部 CLI**：`POST /api/v1/agent-sessions` 支持可选 `runner`（`{kind, execution_target, ...}`），不传就按全局 Runner 路由解析（落空即默认引擎 `claude_code` + `in_container`）；绑定的引擎落在 `agent_sessions.runner_config_json`，`SessionView` 透出 `runner_kind` / `execution_target`，控制台列表与详情头部有紧凑徽标，新建会话表单可直接选 Runner 与执行位置。该会话的每个 turn 都交给外部 CLI，`onEvent` / `onToken` / transcript 落库语义与流水线节点一致。
 - **调试会话是「自由对话」，不是流水线节点**：`standalone:<session_id>` 的 run 走**自由协作契约** —— Prompt 不再要求写 `result.json`、不贴流水线 JSON Schema，改为「直接完成指令 + 用清晰文本汇报（做了什么 / 改了哪些文件 / 验证结论 / 风险）」；结果收口也不要求结构化交付物：外部 CLI 正常退出即按 `self_stop` 收口（`nextState: idle`，可继续多轮），且**跳过**结构化自动纠错（不发无意义的 JSON 修复请求）。
 - **`in_container` 用的是真实 Docker 引用**：`agent_sessions.container_id` / `project.container_session_id` 里存的是 Paper Factory 的挂载会话 id（`sess_...`），执行前会解析成真实容器名（`effective_config.container_name`）或 Docker ID 再交给 Runner；解析不出来（容器未启动且无引用）就**留空让 Runner 显式报错**，绝不静默降级到宿主机。
 - **容器内 CLI 探测**：`GET /api/v1/projects/:projectId/runners/probe` 在项目 1:1 容器里并行探测 5 种外部 Runner（`codex` / `claude_code` / `dsh` / `antigravity` / `custom_cli`，单次 `sh -lc` 同时回答「`/opt/pf-tools` 有没有挂载」「`command -v` 解析到哪」「`--version` 能不能跑」，4s 超时、永不抛），返回 `{container_running, container_ref, detail, items: RunnerProbeResult[]}`；容器未运行时 `container_running: false` + `items: []`。缺失时诊断会区分「`/opt/pf-tools` 未挂载（先在宿主机跑 `./scripts/setup-tooling.sh` 并重启容器）」与「二进制存在但跑不起来（Alpine/musl 或 glibc 不兼容 → 换 Debian/Ubuntu 镜像或切 `host_workspace`）」。前端「项目容器」状态条会直接给出可复制的一键准备命令。
@@ -66,19 +66,19 @@
 
 | Runner | 定位 | 适合的角色 | 备注 |
 | --- | --- | --- | --- |
-| `codex`（**默认引擎**） | `codex exec --json`，事件流与工具调用最完整 | 编码、实验、修脚本（默认全角色） | 写角色跑得最稳 |
-| `claude_code` | `claude -p --output-format stream-json` | 调研 / 评审 / 写作（长文与推理） | 非 Anthropic 端点会自动桥接 |
+| `claude_code`（**默认引擎**） | `claude -p --output-format stream-json` | 调研 / 评审 / 写作（长文与推理），也适合编码与实验 | 非 Anthropic 端点会自动桥接 |
+| `codex` | `codex exec --json`，事件流与工具调用最完整 | 编码、实验、修脚本（按需安装） | 写角色跑得最稳 |
 | `dsh` | `dsh` CLI（DSH = DeepSeek Harness） | 调研 / 评审，或本地 DeepSeek 模型 | 读 `DEEPSEEK_*` + `OPENAI_*` + `PF_LLM_*` |
 | `antigravity` | `antigravity` CLI | 调研 / 写作 | 读 `ANTIGRAVITY_*` + `OPENAI_*` + `PF_LLM_*` |
 | `custom_cli` | 任意命令模板（`{{prompt_file}}` / `{{output_file}}` / `{{cwd}}` / `{{model}}` / `{{base_url}}`） | 自研脚本、离线 mock、验收 | 必须提供 `command_template` |
 
 **推荐组合**（在「配置中心 → CLI 运行时」按分组设置即可）：
 
-- **编码与实验组 → `codex` + `项目容器内`**（默认档）：补丁、训练、消融都在项目 1:1 容器里跑，工作区与共享缓存的隔离最彻底；
+- **编码与实验组 → `claude_code` + `项目容器内`**（默认档）：补丁、训练、消融都在项目 1:1 容器里跑，工作区与共享缓存的隔离最彻底；偏好 Codex 的事件流时可切 `codex`；
 - **调研与构思组 / 评审组 / 写作与终审组 → `claude_code`（或 `dsh`）+ `宿主机工作区`**：这三组主要是读材料、写结论，宿主机执行少一层路径映射，排障更快；
 - 每一步都会记录 `runner_selected` 事件，页面上的步骤卡片直接显示生效 Runner / 执行位置 / 模型，随时可以按角色切引擎做 A/B。
 
-任意粒度都能覆盖：`流水线[角色] > 流水线[分组] > 配置中心[角色] > 配置中心[分组] > 默认 > 默认引擎 codex`。
+任意粒度都能覆盖：`流水线[角色] > 流水线[分组] > 配置中心[角色] > 配置中心[分组] > 默认 > 默认引擎 claude_code`。
 单条流水线的覆盖在「Agent 流程 → 运行时覆盖（Runner）」里改，或直接 `PATCH /api/v1/pipelines/:id`（`runner_overrides: null` = 清空覆盖）。
 
 ### 接入本地模型（vLLM / Ollama / LM Studio / SGLang）
@@ -92,13 +92,13 @@
 
 ### 宿主机统一工具链（容器只读挂载）
 
-**一份工具链，所有项目共享。** 宿主机只维护一份 CLI（便携版 Node 运行时 + `codex` / `claude` / `dsh` wrapper），项目 1:1 容器启动时自动**只读**挂载到 `/opt/pf-tools:ro`，镜像里**不需要**再装 Node / npm：
+**一份工具链，所有项目共享。** 宿主机只维护一份 CLI（便携版 Node 运行时 + 默认 `claude` wrapper，可选 `codex` / `dsh`），项目 1:1 容器启动时自动**只读**挂载到 `/opt/pf-tools:ro`，镜像里**不需要**再装 Node / npm：
 
 ```
 <仓库根>/.tooling/            （= PAPER_FACTORY_TOOLING_DIR，可改）
   ├── node/                  便携版 Node.js（bin/node、bin/npm）
-  ├── npm-global/            npm --prefix 装的 @openai/codex / @anthropic-ai/claude-code
-  └── bin/                   wrapper：codex / claude / dsh
+  ├── npm-global/            npm --prefix 装的 @anthropic-ai/claude-code（按需再加 @openai/codex）
+  └── bin/                   wrapper：claude / codex / dsh
         ↓ 容器启动时 -v <tooling>:/opt/pf-tools:ro
 /opt/pf-tools/{bin,node/bin}  → 追加到容器 PATH 末尾（conda / venv 仍优先）
 ```
@@ -106,13 +106,14 @@
 一键准备：
 
 ```bash
-# 全装（codex + claude + dsh；默认）
+# 默认：便携版 Node + claude（Claude Code，默认引擎）
 ./scripts/setup-tooling.sh
 
-# 只装一个
+# 按需增量安装其他 CLI
 ./scripts/setup-tooling.sh codex
-./scripts/setup-tooling.sh claude
+./scripts/setup-tooling.sh dsh
 DSH_SOURCE=/abs/path/to/dsh ./scripts/setup-tooling.sh dsh   # 本机已有的 dsh 拷进工具链
+./scripts/setup-tooling.sh all                                # claude + codex + dsh
 
 # 国内加速 / 代理 / 复用宿主 node（不下载便携版）
 NPM_REGISTRY=https://registry.npmmirror.com ./scripts/setup-tooling.sh
@@ -120,9 +121,9 @@ HTTPS_PROXY=http://127.0.0.1:7890 ./scripts/setup-tooling.sh
 ./scripts/setup-tooling.sh --use-host-node
 ```
 
-脚本行为：便携版 Node 缺失时按 `linux-x64` / `linux-arm64` 下载 LTS（`NODE_VERSION` 可覆盖）→ `npm --prefix .tooling/npm-global install -g` 装 codex / claude（透传 `NPM_REGISTRY` 与 `HTTP(S)_PROXY`）→ 在 `.tooling/bin` 生成**自包含 wrapper**（内部显式优先 `/opt/pf-tools/node/bin/node`（容器内）或 `.tooling/node/bin/node`（宿主机））→ `dsh` 直接链接/拷贝本机已有的可执行文件 → 自动 `--version` 验收。**只写 `<TOOLING_DIR>`，不修改**宿主机 `~/.codex` / `~/.claude` / `~/.dsh`。
+脚本行为：便携版 Node 缺失时按 `linux-x64` / `linux-arm64` 下载 LTS（`NODE_VERSION` 可覆盖）→ `npm --prefix .tooling/npm-global install -g` 默认只装 `@anthropic-ai/claude-code`（`codex` / `dsh` 由显式参数按需安装；透传 `NPM_REGISTRY` 与 `HTTP(S)_PROXY`）→ 在 `.tooling/bin` 生成**自包含 wrapper**（内部显式优先 `/opt/pf-tools/node/bin/node`（容器内）或 `.tooling/node/bin/node`（宿主机））→ `dsh` 直接链接/拷贝本机已有的可执行文件 → 自动 `--version` 验收。**只写 `<TOOLING_DIR>`，不修改**宿主机 `~/.codex` / `~/.claude` / `~/.dsh`。
 
-跑完后**重建 / 重启项目容器**（控制台「项目容器」→ 重建），回「Agent 流程」页 → 项目容器状态条 → 「探测容器 CLI」，应看到 `codex ✓ / claude ✓ / dsh ✓`；探测结果里出现缺失项时，状态条会直接给出**可一键复制**的 `./scripts/setup-tooling.sh`，并提示重建/重启容器即可全项目共享。
+跑完后**重建 / 重启项目容器**（控制台「项目容器」→ 重建），回「Agent 流程」页 → 项目容器状态条 → 「探测容器 CLI」，默认应看到 `claude ✓`（`codex` / `dsh` 未装属正常，`ready` 仍为绿色「就绪」）；按需安装后它们也会显示 ✓。探测结果里必需项 `claude` / `node` 缺失时，状态条会直接给出**可一键复制**的 `./scripts/setup-tooling.sh`，并提示重建/重启容器即可全项目共享。
 
 > 脚本需要 `bash`（Linux / macOS / WSL / Git Bash）。Windows 上可用 `bash ./scripts/setup-tooling.sh`。
 >
@@ -144,7 +145,7 @@ npm run acceptance:runners -- --base-url http://127.0.0.1:3000
 npm run acceptance:runners -- --mock            # 加 --keep 保留临时项目与脚本
 
 # 3) 真机单步冒烟（GPU 服务器上验证真实 CLI + 本地模型）：
-npm run acceptance:runners -- --smoke --runner codex --target in_container --profile qwen-local
+npm run acceptance:runners -- --smoke --runner claude_code --target in_container --profile qwen-local
 npm run acceptance:runners -- --smoke --runner claude_code --target host_workspace
 ```
 
@@ -467,13 +468,13 @@ Phase 6 补上第 5 个 MCP 工具，把这条双向通道打通：
 
 ### Phase 6：真机冒烟 `npm run acceptance:fullstack -- --live`
 
-离线那 14 项（A–D）在任意机器上零依赖跑通；`--live` 追加真机验收（GPU 工作站 / 已部署实例）：
+离线那 16 项（A–D）在任意机器上零依赖跑通；`--live` 追加真机验收（GPU 工作站 / 已部署实例）：
 
 ```bash
 npm run acceptance:fullstack -- --live \
   --base-url http://127.0.0.1:3000 \
   --project-id <项目 id> \
-  --runner codex \
+  --runner claude_code \
   --timeout 180000
 ```
 
@@ -546,13 +547,13 @@ Phase 6 的审批只在内存的假 store 上验证过，真实 `store` 链路�
 
 ```bash
 npm run acceptance:fullstack -- --live \
-  --runner codex --switch-runner claude_code
+  --runner claude_code --switch-runner codex
 ```
 
   在 E 段只读探活通过后追加一步：等会话回 idle → `PATCH /api/v1/agent-sessions/:id/runner`
   （`handoff: true`，生成并写入 Handoff Digest）→ 用新 Runner 再发一句只读探活 →
   断言新 Runner 正常回复且 `usage.input_tokens` 增量 > 0（证明它同样走统一网关）。
-  不传 `--switch-runner` 时 E 段行为与离线 A–D 的 14 项完全不变。
+  不传 `--switch-runner` 时 E 段行为与离线 A–D 的 16 项完全不变。
 
 ---
 
@@ -660,8 +661,8 @@ npm start
 | `HTTP_PROXY` / `HTTPS_PROXY` | 空 | 可选，服务端调用 LLM API 时的默认出站代理 |
 | `PORT` | `3000` | HTTP API、WebSocket 与 Web 控制台共用端口 |
 | `HOST` | `0.0.0.0` | 服务监听网卡地址 |
-| `PAPER_FACTORY_DEFAULT_RUNNER` | 空（= `codex`） | 覆盖 Runner 的**默认槽位**（`codex` / `claude_code` / `dsh` / `antigravity` / `custom_cli`）；角色/分组显式绑定仍然优先。旧值 `builtin` / `deepseek_harness` 仍可用（自动迁移） |
-| `PAPER_FACTORY_TOOLING_DIR` | `<仓库根>/.tooling` | 宿主机统一 CLI 工具链目录（便携版 Node + `codex` / `claude` / `dsh` wrapper），项目容器启动时只读挂载到 `/opt/pf-tools:ro`；先用 `./scripts/setup-tooling.sh` 准备 |
+| `PAPER_FACTORY_DEFAULT_RUNNER` | 空（= `claude_code`） | 覆盖 Runner 的**默认槽位**（`claude_code` / `codex` / `dsh` / `antigravity` / `custom_cli`）；角色/分组显式绑定仍然优先。旧值 `builtin` / `deepseek_harness` 仍可用（自动迁移） |
+| `PAPER_FACTORY_TOOLING_DIR` | `<仓库根>/.tooling` | 宿主机统一 CLI 工具链目录（便携版 Node + 默认 `claude` wrapper，可选 `codex` / `dsh`），项目容器启动时只读挂载到 `/opt/pf-tools:ro`；先用 `./scripts/setup-tooling.sh` 准备（默认只装 claude） |
 | `PAPER_FACTORY_CLI_REPAIR_RETRIES` | `1` | 外部 CLI 结构化结果的自动纠错次数（`0` = 关闭，上限 `3`）；修复结果必须再过 schema 校验，绝不伪造 |
 
 ---

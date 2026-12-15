@@ -11,7 +11,7 @@
  *      `pf_gw_*` 鉴权（无令牌 401 / 吊销 401）、精确 token 计量、`maxTokensBudget` 429 熔断
  *   C. MCP（`POST /mcp`）：initialize → tools/list → `pf_submit_result`（非法 schema 报错 /
  *      合法校验 / 只读内存态 `submittedResult()`）→ `pf_get_stage_context` → `pf_report_blocked`
- *   D. Agent Session 生命周期：创建 → 热切换 runner（codex → claude_code → dsh）→ 优雅中断
+ *   D. Agent Session 生命周期：创建 → 热切换 runner（claude_code → dsh → codex）→ 优雅中断
  *
  * 用法：
  *   node --import tsx scripts/acceptance/acceptance-fullstack.mjs [--offline] [--verbose]
@@ -39,7 +39,7 @@ const BASE_URL = (
   'http://127.0.0.1:3000'
 ).replace(/\/$/, '')
 const PROJECT_ID = flagValue('--project-id') ?? process.env.PAPER_FACTORY_PROJECT_ID ?? null
-const LIVE_RUNNER = flagValue('--runner') ?? process.env.PAPER_FACTORY_ACCEPTANCE_RUNNER ?? 'codex'
+const LIVE_RUNNER = flagValue('--runner') ?? process.env.PAPER_FACTORY_ACCEPTANCE_RUNNER ?? 'claude_code'
 /** 可选：`--switch-runner <kind>` 追加一步「真机热切换」验证（不带则 E 段行为不变） */
 const SWITCH_RUNNER =
   flagValue('--switch-runner') ?? process.env.PAPER_FACTORY_ACCEPTANCE_SWITCH_RUNNER ?? null
@@ -187,14 +187,46 @@ async function main() {
     return '脚本结构就绪'
   })
 
+  await check('setup-tooling.sh 默认只装 claude（codex / dsh 仍可按需安装）', () => {
+    const script = path.join(ROOT, 'scripts', 'setup-tooling.sh')
+    const text = fs.readFileSync(script, 'utf8')
+    assert(/TARGETS=\(claude\)/.test(text), '无参数默认 TARGETS 必须是 (claude)')
+    for (const target of ['codex', 'dsh', 'all']) {
+      assert(
+        new RegExp(`\\b${target}\\b`).test(text),
+        `setup-tooling.sh 必须保留显式 ${target} 安装入口`,
+      )
+    }
+    return '默认 claude · codex / dsh / all 按需'
+  })
+
   await check('容器工具链路径常量可解析（追加而非覆盖 PATH）', async () => {
     const { withContainerToolingPath } = await import('../../server/agent/runners/containerExec.ts')
-    const argvOut = withContainerToolingPath(['codex', '--version'])
+    const argvOut = withContainerToolingPath(['claude', '--version'])
     const flat = JSON.stringify(argvOut)
     assert(flat.includes('/opt/pf-tools/bin'), 'argv 必须包含 /opt/pf-tools/bin')
     assert(flat.includes('$PATH'), 'PATH 必须追加（$PATH 出现在前面）')
     assert(!flat.includes('PATH=/opt'), '不得覆盖镜像自带 PATH（conda / venv 要保住）')
     return '/opt/pf-tools/bin:/opt/pf-tools/node/bin 追加式注入'
+  })
+
+  await check('仅 node + claude 即 ready（codex / dsh 可选，缺失不告警）', async () => {
+    const { inspectHostTooling } = await import('../../server/agent/runners/tooling.ts')
+    const dir = tempDir('pf-accept-tooling-')
+    try {
+      fs.mkdirSync(path.join(dir, 'bin'), { recursive: true })
+      fs.mkdirSync(path.join(dir, 'node', 'bin'), { recursive: true })
+      fs.writeFileSync(path.join(dir, 'node', 'bin', 'node'), '#!/bin/sh\n', 'utf8')
+      fs.writeFileSync(path.join(dir, 'bin', 'claude'), '#!/bin/sh\n', 'utf8')
+      const status = inspectHostTooling({ PAPER_FACTORY_TOOLING_DIR: dir })
+      assert(status.ready, `仅 node + claude 时必须 ready=true，实际 ${JSON.stringify(status)}`)
+      assert.deepEqual(status.missing, ['codex', 'dsh'], '可选工具仍应如实列入 missing')
+      assert(/默认引擎 claude 可用/.test(status.message), `message 缺少默认引擎提示：${status.message}`)
+      assert(/setup-tooling\.sh all/.test(status.message), `message 缺少按需安装提示：${status.message}`)
+      return 'ready=true · 可选缺失 codex / dsh（正向提示按需安装）'
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   // -------------------------------------------------------------------------
@@ -477,7 +509,7 @@ async function main() {
   const { AgentSessionEventBus } = await import('../../server/agent/session/events.ts')
   const { PaperFactoryDb } = await import('../../server/db.ts')
 
-  await check('创建会话 → 热切换 codex/claude_code/dsh → 中断收口', async () => {
+  await check('创建会话 → 热切换 claude_code/dsh/codex → 中断收口', async () => {
     const dbDir = tempDir('pf-acc-db-')
     const db = new PaperFactoryDb(path.join(dbDir, 'acc.sqlite'))
     const registry = new AgentSessionRegistry({ db })

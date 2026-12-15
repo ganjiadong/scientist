@@ -3,7 +3,7 @@
  *
  * 四块紧凑信息（前三块并排，第四块是默认收起的抽屉）：
  * 1. **统一 LLM 网关**：在线 / 端口 / 活跃租约数 / 累计 token / 429 计数 / MCP 5 个工具调用次数；
- * 2. **宿主机 `.tooling`**：`codex` / `claude` / `dsh` / `node` 就绪徽标（容器内 `/opt/pf-tools` 的挂载源）；
+ * 2. **宿主机 `.tooling`**：`claude`（默认必需）/ `codex` / `dsh` / `node` 就绪徽标（容器内 `/opt/pf-tools` 的挂载源）；
  * 3. **审批档位**：明确标出「自动放行」还是「人工挂起审批」（含超时时长）；
  * 4. **最近网关 / MCP 调用**（Phase 8，默认收起）：按最新在前列出状态码 / 耗时 / 会话。
  *
@@ -181,7 +181,12 @@ function ToolingBlock({ tooling }: { tooling: SystemToolingView }) {
                 ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
                 : 'border-ink-300/40 bg-canvas text-ink-500',
             )}
-            title={binary.path ?? '未找到（先跑 setup-tooling.sh）'}
+            title={
+              binary.path ??
+              (binary.required
+                ? `未找到（先跑 ${tooling.setup_command}）`
+                : `可选，未安装（按需运行 ${tooling.setup_command} ${binary.name}）`)
+            }
           >
             {binary.name}
             {binary.version ? ` ${binary.version.slice(0, 18)}` : ''}

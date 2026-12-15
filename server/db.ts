@@ -704,7 +704,7 @@ export class PaperFactoryDb {
     } catch (err) {
       console.error('[Paper Factory] agent_sessions 建表失败:', err)
     }
-    // Runner 层：会话绑定的执行引擎（旧库幂等加列；`null` = 按全局路由解析，默认 codex）
+    // Runner 层：会话绑定的执行引擎（旧库幂等加列；`null` = 按全局路由解析，默认 claude_code）
     this.ensureColumn('agent_sessions', 'runner_config_json', 'TEXT')
     // Phase 2：有状态 CLI 会话（原生 session id + 归属 CLI）；旧库幂等加列
     this.ensureColumn('agent_sessions', 'cli_session_id', 'TEXT')

@@ -3,7 +3,7 @@
  *
  * 生效 Runner 的计算顺序（与后端路由一致）：
  * 1. 该角色实际执行过的 `runner_selected` 事件（最能代表「这一步真的用了谁」）；
- * 2. 否则按 `流水线覆盖[角色/分组/默认] > 全局[角色/分组/默认] > 默认引擎 codex` 解析。
+ * 2. 否则按 `流水线覆盖[角色/分组/默认] > 全局[角色/分组/默认] > 默认引擎 claude_code` 解析。
  */
 import type {
   AgentRunnerConfigStateView,
@@ -17,8 +17,8 @@ import { RUNNER_SOURCE_LABELS, effectiveRunnerFor, executionTargetLabel } from '
 
 /** Runner 的短名（节点徽标里用，避免撑破步骤条） */
 export const RUNNER_SHORT_LABELS: Record<string, string> = {
-  codex: 'Codex',
   claude_code: 'Claude Code',
+  codex: 'Codex',
   dsh: 'DSH',
   antigravity: 'Antigravity',
   custom_cli: 'Custom CLI',
@@ -26,7 +26,7 @@ export const RUNNER_SHORT_LABELS: Record<string, string> = {
 
 export function runnerShortLabel(kind: string | null | undefined): string {
   const key = String(kind ?? '').trim()
-  if (!key) return RUNNER_SHORT_LABELS.codex
+  if (!key) return RUNNER_SHORT_LABELS.claude_code
   return RUNNER_SHORT_LABELS[key] ?? key
 }
 
@@ -56,7 +56,7 @@ export function mergeRunnerState(
 ): AgentRunnerConfigStateView | null {
   if (!global && !overrides) return null
   const base: AgentRunnerConfigStateView = {
-    default: global?.default ?? { kind: 'codex', execution_target: 'in_container' },
+    default: global?.default ?? { kind: 'claude_code', execution_target: 'in_container' },
     groups: { ...(global?.groups ?? {}) },
     roles: { ...(global?.roles ?? {}) },
   }
@@ -108,7 +108,7 @@ export function resolveRunnerForRole(args: {
 }): StepRunnerInfo {
   const payload = lastRunnerEventFor(args.events, args.roleId)
   if (payload) {
-    const kind = String(payload.runner_kind ?? 'codex')
+    const kind = String(payload.runner_kind ?? 'claude_code')
     const sourceRaw = String(payload.runner_source ?? '')
     const source =
       sourceRaw.includes('role') ? 'role' : sourceRaw.includes('group') ? 'group' : 'default'
@@ -126,7 +126,7 @@ export function resolveRunnerForRole(args: {
   const config: AgentRunnerConfigView = effectiveRunnerFor(args.state, args.roleId, args.group).config
   const source = effectiveRunnerFor(args.state, args.roleId, args.group).source
   return {
-    kind: config.kind ?? 'codex',
+    kind: config.kind ?? 'claude_code',
     source,
     target: config.execution_target ?? 'in_container',
     model: args.fallbackModel ?? null,

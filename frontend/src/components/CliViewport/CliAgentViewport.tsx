@@ -43,7 +43,7 @@ import {
   type CliStreamState,
 } from './ucipReducer'
 
-export const CLI_RUNNER_KINDS = ['codex', 'claude_code', 'dsh', 'antigravity', 'custom_cli'] as const
+export const CLI_RUNNER_KINDS = ['claude_code', 'codex', 'dsh', 'antigravity', 'custom_cli'] as const
 export const CLI_SANDBOX_MODES = ['read_only', 'workspace_write', 'danger_full_access'] as const
 
 /** 事件批量刷新间隔（高频 delta 合并到一次 setState） */
@@ -434,7 +434,7 @@ export function CliAgentViewport({
               type="button"
               className={cx('border-l border-line px-2 py-0.5 text-[10px] font-medium', view === 'tui' ? 'bg-surface text-sky-300' : 'text-ink-500 hover:text-ink-900')}
               onClick={() => setView('tui')}
-              title="容器 PTY 里直接接管真实 CLI（codex / claude / dsh）"
+              title="容器 PTY 里直接接管真实 CLI（claude / codex / dsh）"
             >
               <Terminal className="mr-1 inline h-3 w-3 align-[-2px]" />
               原生终端 TUI

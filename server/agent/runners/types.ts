@@ -2,23 +2,23 @@
  * AgentRunner（可插拔执行引擎层）· 类型契约
  *
  * **CLI-Only**：所有 Agent（流水线 26 角色 + 独立 Agent Console 会话）都通过**外部 CLI**执行，
- * 平台不再内置进程内 Agent 循环。默认引擎 = `codex`。
- * - `codex`：`codex exec --json`（默认引擎）；
- * - `claude_code` / `dsh`（DeepSeek Harness CLI）/ `antigravity` / `custom_cli`：Prompt 驱动外部 CLI，
+ * 平台不再内置进程内 Agent 循环。默认引擎 = `claude_code`。
+ * - `claude_code`：`claude -p`（默认引擎）；
+ * - `codex` / `dsh`（DeepSeek Harness CLI）/ `antigravity` / `custom_cli`：Prompt 驱动外部 CLI，
  *   本地模型经 `localModelEnv.ts` 注入隔离环境（不动宿主机 `~/.codex` / `~/.claude` / `~/.dsh`）。
  *
  * 向后兼容：数据库 / 旧请求里残留的 `builtin`（已移除的进程内循环）与 `deepseek_harness`（旧名）
- * 会在 `normalizeRunnerConfig` 里自动迁移到 `codex` / `dsh`，老库平滑升级不报错。
+ * 会在 `normalizeRunnerConfig` 里自动迁移到 `claude_code` / `dsh`，老库平滑升级不报错。
  *
  * 本文件只定义契约，不引入任何运行时依赖。
  */
 import type { AgentStepInput, AgentStepResult } from '../types'
 import { ROLE_PERMISSION_PROFILES } from '../../policy/profiles'
 
-/** 已实现（可路由）的 Runner 种类；`codex` 是默认引擎 */
+/** 已实现（可路由）的 Runner 种类；`claude_code` 是默认引擎（也是列表首项） */
 export const AGENT_RUNNER_KINDS = [
-  'codex',
   'claude_code',
+  'codex',
   'dsh',
   'antigravity',
   'custom_cli',
@@ -27,18 +27,18 @@ export type AgentRunnerKind = (typeof AGENT_RUNNER_KINDS)[number]
 
 /**
  * 旧 Runner 名 → 当前 Runner 名（只读迁移表，不参与新写入）。
- * - `builtin`：进程内 Agent 循环已在 Phase 1 移除，自动迁移到默认引擎 `codex`；
+ * - `builtin`：进程内 Agent 循环已在 Phase 1 移除，自动迁移到默认引擎 `claude_code`；
  * - `deepseek_harness`：DeepSeek Harness CLI 的旧名称，规范化为 `dsh`。
  */
 export const LEGACY_RUNNER_KIND_ALIASES: Record<string, AgentRunnerKind> = {
-  builtin: 'codex',
+  builtin: 'claude_code',
   deepseek_harness: 'dsh',
 }
 export type LegacyRunnerKind = keyof typeof LEGACY_RUNNER_KIND_ALIASES
 
 /**
  * 预留扩展位（当前为空）：类型/逻辑上保留这条通道，
- * 后续加新 Runner 时先登记在这里，运行时按「未实现 → 回落默认引擎 codex」处理。
+ * 后续加新 Runner 时先登记在这里，运行时按「未实现 → 回落默认引擎 claude_code」处理。
  */
 export const PLANNED_RUNNER_KINDS: readonly string[] = []
 export type PlannedRunnerKind = string
@@ -148,9 +148,9 @@ export const RUNNER_DISPLAY_NAMES: Record<AgentRunnerKind, string> = {
   custom_cli: '自定义 CLI（command_template）',
 }
 
-/** 默认引擎：Codex + 项目容器内执行（CLI 工具链由宿主机 `.tooling` 只读挂载共享） */
+/** 默认引擎：Claude Code + 项目容器内执行（CLI 工具链由宿主机 `.tooling` 只读挂载共享） */
 export const DEFAULT_AGENT_RUNNER_CONFIG: AgentRunnerConfig = {
-  kind: 'codex',
+  kind: 'claude_code',
   execution_target: 'in_container',
 }
 
@@ -197,7 +197,7 @@ function asStringRecord(value: unknown): Record<string, string> | undefined {
 
 /**
  * 宽松归一：接受任意来源（DB JSON / HTTP body / 环境变量）。
- * `kind` 先按 `normalizeRunnerKind` 兼容迁移旧名；仍非法则回落 `fallback.kind`（默认 `codex`）
+ * `kind` 先按 `normalizeRunnerKind` 兼容迁移旧名；仍非法则回落 `fallback.kind`（默认 `claude_code`）
  * —— 宁可回落到默认引擎，也不在运行期炸掉流水线。
  */
 export function normalizeRunnerConfig(

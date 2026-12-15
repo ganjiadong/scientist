@@ -6,7 +6,7 @@
  *    并在 `SessionView` 透出 `runner_kind` / `execution_target`；
  * 2. **CLI-Only**：每个 turn 都交给 `runStepWithRunner`（这里用 `custom_cli` 冒充外部 CLI：
  *    真子进程 + 真 `result.json`），transcript 与 usage 照旧落库；
- * 3. 没绑 Runner 时用默认引擎 `codex` + `in_container`；没有容器就**显式失败**，
+ * 3. 没绑 Runner 时用默认引擎 `claude_code` + `in_container`；没有容器就**显式失败**，
  *    绝不偷偷回落到进程内循环（该循环已随 builtin Runner 一起移除）。
  */
 import assert from 'node:assert/strict'
@@ -173,10 +173,10 @@ test('standalone 会话显式绑定 custom_cli：turn 走外部 CLI，transcript
   }
 })
 
-test('standalone 未绑定 Runner：默认引擎 codex + in_container，没有容器时显式失败（不再走内置内核）', async () => {
+test('standalone 未绑定 Runner：默认引擎 claude_code + in_container，没有容器时显式失败（不再走内置内核）', async () => {
   const tempDb = makeSessionDb('pf-standalone-default-')
   try {
-    // `runnerExec: 'real'` = 真的走 runStepWithRunner（默认引擎 codex + in_container，没有容器 → 显式失败）
+    // `runnerExec: 'real'` = 真的走 runStepWithRunner（默认引擎 claude_code + in_container，没有容器 → 显式失败）
     const { manager, fake } = makeSessionManager(tempDb.db, { runnerExec: 'real' })
     const session = await manager.createSession({
       projectId: 'proj_test',
@@ -186,7 +186,7 @@ test('standalone 未绑定 Runner：默认引擎 codex + in_container，没有�
     })
 
     const view = manager.sessionView(manager.requireSession(session.id))
-    assert.equal(view.runner_kind, 'codex', '缺省引擎是 codex（CLI-Only）')
+    assert.equal(view.runner_kind, 'claude_code', '缺省引擎是 claude_code（CLI-Only）')
     assert.equal(view.execution_target, 'in_container', '缺省执行位置是项目容器内')
     assert.equal(tempDb.db.loadAgentSession(session.id)?.runner_config_json ?? null, null)
 

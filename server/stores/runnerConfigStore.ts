@@ -67,11 +67,11 @@ export interface RunnerKindMigration {
 }
 
 /**
- * 从库加载 Runner 绑定（旧库无表/无行 → 默认引擎 `codex`，不报错）。
+ * 从库加载 Runner 绑定（旧库无表/无行 → 默认引擎 `claude_code`，不报错）。
  * 读取失败只打日志并保持默认配置。
  *
  * 老库兼容：`builtin` / `deepseek_harness` 这类已迁移的旧引擎名会**自动转换**成
- * `codex` / `dsh`（`normalizeRunnerConfig` 负责），迁移事实以返回值交给调用方打启动日志。
+ * `claude_code` / `dsh`（`normalizeRunnerConfig` 负责），迁移事实以返回值交给调用方打启动日志。
  */
 export function loadRunnerConfigRows(
   state: RunnerConfigState,
@@ -116,7 +116,7 @@ export function globalRunnerScopeOf(state: RunnerConfigState): RunnerScopeConfig
   const roles: Record<string, AgentRunnerConfig> = {}
   for (const [key, value] of state.runnerRoles.entries()) roles[key] = { ...value }
   // 纯默认槽位（只有 kind，值与 DEFAULT 一致）等价于「没配置」：不进 scope，
-  // 路由 source 才会诚实显示 default_fallback，而不是假装用户显式配了 codex
+  // 路由 source 才会诚实显示 default_fallback，而不是假装用户显式配了 claude_code
   const defaultConfig = state.runnerDefault
   const pureDefault =
     defaultConfig.kind === DEFAULT_AGENT_RUNNER_CONFIG.kind &&

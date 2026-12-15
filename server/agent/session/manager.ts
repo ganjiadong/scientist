@@ -37,7 +37,7 @@ import {
   type SessionApprovalItem,
   type SessionApprovalPort,
 } from './approvals'
-// Runner 层（CLI-Only 执行引擎）：每个 turn 都交给外部 CLI（默认 codex），没有进程内循环可退
+// Runner 层（CLI-Only 执行引擎）：每个 turn 都交给外部 CLI（默认 claude_code），没有进程内循环可退
 import { runStepWithRunner, type RunnerStepExecutor } from '../runners/registry'
 import { resolveExecTarget } from '../runners/containerExec'
 import { DEFAULT_AGENT_RUNNER_CONFIG, normalizeRunnerKind, type AgentRunnerConfig } from '../runners/types'
@@ -106,7 +106,7 @@ export interface SessionView {
   execution_mode_source: 'session' | 'run'
   workspace_path: string | null
   container_id: string | null
-  /** Runner 层：本会话生效的执行引擎（CLI-Only，缺省 `codex`） */
+  /** Runner 层：本会话生效的执行引擎（CLI-Only，缺省 `claude_code`） */
   runner_kind?: string | null
   /** Runner 层：执行位置（`host_workspace` / `in_container`） */
   execution_target?: string | null
@@ -245,12 +245,12 @@ export interface AgentSessionManagerOptions {
   approvals?: SessionApprovalPort
   /**
    * Runner 层：会话没显式绑定引擎时，按全局路由（配置中心 + 环境变量）解析。
-   * 返回 `null` = 用默认引擎 `DEFAULT_AGENT_RUNNER_CONFIG`（`codex` + 项目容器内）。
+   * 返回 `null` = 用默认引擎 `DEFAULT_AGENT_RUNNER_CONFIG`（`claude_code` + 项目容器内）。
    */
   resolveSessionRunner?: (session: AgentSessionRecord) => AgentRunnerConfig | null
   /**
    * Runner 层：真正执行一步的外部 CLI 执行器（缺省 `runStepWithRunner` = 真实子进程）。
-   * 测试注入替身即可在没有 codex / claude 的机器上跑会话生命周期用例。
+   * 测试注入替身即可在没有 claude / codex 的机器上跑会话生命周期用例。
    */
   runStepWithRunner?: RunnerStepExecutor
 }
@@ -268,7 +268,7 @@ export interface CreateSessionRequest {
   containerId?: string | null
   executionMode?: string | null
   runtimeProfile?: string | null
-  /** Runner 层：本会话绑定的执行引擎（缺省 = 按全局路由解析，默认 codex） */
+  /** Runner 层：本会话绑定的执行引擎（缺省 = 按全局路由解析，默认 claude_code） */
   runnerConfig?: AgentRunnerConfig | null
 }
 /** queue 里没有输入时的默认指令（standalone `start` 首轮） */
@@ -349,7 +349,7 @@ export class AgentSessionManager {
   sessionView(record: AgentSessionRecord): SessionView {
     const profile = this.sessionProfile(record)
     const mode = this.effectiveExecutionMode(record)
-    // Runner 层：解析一次即可（显式绑定 > 全局路由 > 默认引擎 codex）
+    // Runner 层：解析一次即可（显式绑定 > 全局路由 > 默认引擎 claude_code）
     const runnerConfig = this.effectiveRunnerConfig(record)
     return {
       session_id: record.id,
@@ -378,7 +378,7 @@ export class AgentSessionManager {
       execution_mode_source: mode.source,
       workspace_path: record.workspace_path,
       container_id: record.container_id,
-      // Runner 层：本会话生效的执行引擎（CLI-Only，缺省 codex）
+      // Runner 层：本会话生效的执行引擎（CLI-Only，缺省 claude_code）
       runner_kind: runnerConfig.kind,
       execution_target: resolveExecTarget(runnerConfig),
       cli_session_id: record.cli_session_id ?? null,
@@ -407,7 +407,7 @@ export class AgentSessionManager {
 
   /**
    * Runner 层：本会话**生效**的执行引擎（永不返回 null）。
-   * 优先级：会话显式绑定 > 宿主全局路由（配置中心 + 环境变量）> 默认引擎 `codex`。
+   * 优先级：会话显式绑定 > 宿主全局路由（配置中心 + 环境变量）> 默认引擎 `claude_code`。
    */
   effectiveRunnerConfig(record: AgentSessionRecord): AgentRunnerConfig {
     const explicit = record.runner_config ?? null
@@ -415,7 +415,7 @@ export class AgentSessionManager {
     try {
       return this.options.resolveSessionRunner?.(record) ?? { ...DEFAULT_AGENT_RUNNER_CONFIG }
     } catch (err) {
-      this.log('[agent-session] Runner 路由解析失败（回落默认引擎 codex）', err)
+      this.log('[agent-session] Runner 路由解析失败（回落默认引擎 claude_code）', err)
       return { ...DEFAULT_AGENT_RUNNER_CONFIG }
     }
   }

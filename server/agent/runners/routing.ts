@@ -4,11 +4,11 @@
  * 解析优先级（高 → 低，命中即停）：
  * ```
  * pipeline_role > pipeline_group > global_role > global_group
- *   > env_default(PAPER_FACTORY_DEFAULT_RUNNER) / global_default > default_fallback(codex)
+ *   > env_default(PAPER_FACTORY_DEFAULT_RUNNER) / global_default > default_fallback(claude_code)
  * ```
  *
  * **CLI-Only**：不存在「关掉 Runner 层退回内置循环」的开关；水位最低处回落到
- * `DEFAULT_AGENT_RUNNER_CONFIG`（= 默认引擎 `codex`）。`PAPER_FACTORY_DEFAULT_RUNNER`
+ * `DEFAULT_AGENT_RUNNER_CONFIG`（= 默认引擎 `claude_code`）。`PAPER_FACTORY_DEFAULT_RUNNER`
  * 仍然可以覆盖**默认槽位**（不影响角色/分组显式绑定）。
  */
 import {
@@ -57,7 +57,7 @@ export interface RunnerRoute {
   source: RunnerConfigSource
   /** 供日志排障：完整优先级链 */
   chain: RunnerConfigSource[]
-  /** 非致命提示（如「预留 Runner 未实现，已回落默认引擎 codex」） */
+  /** 非致命提示（如「预留 Runner 未实现，已回落默认引擎 claude_code」） */
   warning?: string
 }
 
@@ -137,7 +137,7 @@ function routeFallbackConfig(global: RunnerScopeConfig | null): AgentRunnerConfi
   }
 }
 
-/** 最低水位：默认引擎配置（codex + in_container 的副本；可继承全局默认的 execution_target） */
+/** 最低水位：默认引擎配置（claude_code + in_container 的副本；可继承全局默认的 execution_target） */
 export function defaultRunnerRoute(args: {
   roleId: string
   group: string

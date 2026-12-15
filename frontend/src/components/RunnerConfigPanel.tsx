@@ -6,7 +6,7 @@
  * 2. 全局默认 Runner：kind / 执行位置 / 沙箱 + 高级 CLI 参数（binary / extra_args / command_template / env_overrides）；
  * 3. 按 4 个角色分组批量覆盖（继承全局默认，或单独设定 kind + execution_target + sandbox）。
  *
- * 保存走 `PUT /api/v1/config/runners`（`null` 槽位 = 清空该覆盖，`replace` 只用于「恢复默认（Codex）」）。
+ * 保存走 `PUT /api/v1/config/runners`（`null` 槽位 = 清空该覆盖，`replace` 只用于「恢复默认（Claude Code）」）。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
@@ -51,7 +51,7 @@ export interface RunnerConfigPanelProps {
   onConfigChanged: () => void
 }
 
-const EMPTY_DEFAULT: AgentRunnerConfigView = { kind: 'codex', execution_target: 'in_container' }
+const EMPTY_DEFAULT: AgentRunnerConfigView = { kind: 'claude_code', execution_target: 'in_container' }
 
 /** `extra_args` 文本 → 数组（支持用引号包住含空格的参数） */
 export function splitArgsText(text: string): string[] {
@@ -246,10 +246,10 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
   const resetToDefault = async () => {
     setSaving(true)
     try {
-      const saved = await saveRunnerConfig({ replace: true, default: { kind: 'codex' } })
+      const saved = await saveRunnerConfig({ replace: true, default: { kind: 'claude_code' } })
       setConfig(saved)
       applyState(saved)
-      toast.push('已恢复默认（Codex）：分组 / 单角色的 Runner 覆盖已清空', 'success')
+      toast.push('已恢复默认（Claude Code）：分组 / 单角色的 Runner 覆盖已清空', 'success')
       await reprobe()
       onConfigChanged()
     } catch (error) {
@@ -409,7 +409,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
                   className="input font-mono text-[11px]"
                   value={defaultDraft.binary ?? ''}
                   onChange={(event) => patchDefault({ binary: event.target.value })}
-                  placeholder="留空 = 使用默认命令名（codex / claude / deepseek / antigravity）"
+                  placeholder="留空 = 使用默认命令名（claude / codex / dsh / antigravity）"
                 />
               </div>
               <div>
@@ -568,10 +568,10 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
           className="btn ml-auto !py-1"
           onClick={() => void resetToDefault()}
           disabled={saving || loading}
-          title="清空全部分组/单角色 Runner 覆盖，并把默认槽位恢复为默认引擎 Codex"
+          title="清空全部分组/单角色 Runner 覆盖，并把默认槽位恢复为默认引擎 Claude Code"
         >
           <RotateCcw className="h-3 w-3" />
-          恢复默认（Codex）
+          恢复默认（Claude Code）
         </button>
         <button
           type="button"

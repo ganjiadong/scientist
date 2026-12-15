@@ -49,7 +49,7 @@ export function CliStatusBar({
   view,
   className,
 }: CliStatusBarProps) {
-  const kind = runnerKind || session?.runner_kind || 'codex'
+  const kind = runnerKind || session?.runner_kind || 'claude_code'
   const target = session?.execution_target ?? 'in_container'
   const sandbox = session?.runtime_profile ?? 'workspace_write'
   const cliId = shortId(cliSessionId ?? session?.cli_session_id)

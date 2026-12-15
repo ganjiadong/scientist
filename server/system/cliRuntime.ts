@@ -128,7 +128,14 @@ export interface CliRuntimeToolingView {
   node_available: boolean
   setup_command: string
   message: string
-  binaries: Array<{ name: string; available: boolean; path: string | null; version: string | null }>
+  binaries: Array<{
+    name: string
+    available: boolean
+    path: string | null
+    version: string | null
+    /** 默认必需项（claude / node）；可选项缺失不影响 ready */
+    required: boolean
+  }>
 }
 
 export interface CliRuntimePolicyView {
@@ -182,12 +189,14 @@ export function buildCliRuntimeView(store: CliRuntimeDataSource): CliRuntimeView
           available: item.available,
           path: item.path,
           version: toolingVersionOf(item.path),
+          required: item.required,
         })),
         {
           name: 'node',
           available: tooling.node_available,
           path: nodeBinary,
           version: toolingVersionOf(nodeBinary),
+          required: true,
         },
       ],
     },

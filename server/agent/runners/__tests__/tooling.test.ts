@@ -20,6 +20,8 @@ import {
   CONTAINER_TOOLING_MOUNT,
   CONTAINER_TOOLING_NODE_BIN,
   CONTAINER_TOOLING_PATH_APPEND,
+  MANAGED_TOOLING_BINARIES,
+  REQUIRED_TOOLING_BINARIES,
   SETUP_TOOLING_COMMAND,
   buildContainerPathAppend,
   buildToolingMountArg,
@@ -35,7 +37,7 @@ function makeTempDir(prefix = 'pf-tooling-'): string {
 }
 
 /** 造一个「已就绪」的工具链目录（node 运行时 + 三个 wrapper） */
-function seedTooling(dir: string, binaries: string[] = ['codex', 'claude', 'dsh']): void {
+function seedTooling(dir: string, binaries: string[] = ['claude', 'codex', 'dsh']): void {
   fs.mkdirSync(path.join(dir, 'bin'), { recursive: true })
   fs.mkdirSync(path.join(dir, 'node', 'bin'), { recursive: true })
   fs.writeFileSync(path.join(dir, 'node', 'bin', 'node'), '#!/bin/sh\n', 'utf8')
@@ -75,6 +77,11 @@ test('tooling: 宿主机工具链目录解析（PAPER_FACTORY_TOOLING_DIR 优先
   }
 })
 
+test('tooling: 受管工具顺序与必需项（claude 必需，codex / dsh 可选）', () => {
+  assert.deepEqual([...MANAGED_TOOLING_BINARIES], ['claude', 'codex', 'dsh'])
+  assert.deepEqual([...REQUIRED_TOOLING_BINARIES], ['claude'])
+})
+
 test('tooling: inspectHostTooling —— 未初始化时 ready:false 并给出 setup-tooling.sh 指引', () => {
   const tooling = makeTempDir()
   try {
@@ -84,7 +91,7 @@ test('tooling: inspectHostTooling —— 未初始化时 ready:false 并给出 s
     assert.equal(status.mounted, false)
     assert.equal(status.node_available, false)
     assert.equal(status.ready, false)
-    assert.deepEqual(status.missing, ['codex', 'claude', 'dsh'])
+    assert.deepEqual(status.missing, ['claude', 'codex', 'dsh'])
     assert.equal(status.container_mount, CONTAINER_TOOLING_MOUNT)
     assert.match(status.message, /setup-tooling\.sh/)
     assert.match(status.message, /重建\/重启项目容器/)
@@ -92,26 +99,50 @@ test('tooling: inspectHostTooling —— 未初始化时 ready:false 并给出 s
       assert.equal(item.available, false)
       assert.equal(item.path, null)
     }
+    assert.equal(status.binaries.find((item) => item.name === 'claude')?.required, true)
+    assert.equal(status.binaries.find((item) => item.name === 'codex')?.required, false)
+    assert.equal(status.binaries.find((item) => item.name === 'dsh')?.required, false)
   } finally {
     fs.rmSync(tooling, { recursive: true, force: true })
   }
 })
 
-test('tooling: inspectHostTooling —— 已初始化时逐项报告 codex / claude / dsh 与 node 状态', () => {
+test('tooling: inspectHostTooling —— 仅 node + claude 即 ready（codex / dsh 可选，缺失不告警）', () => {
   const tooling = makeTempDir()
   try {
-    seedTooling(tooling, ['codex', 'claude'])
+    seedTooling(tooling, ['claude'])
+    const status = inspectHostTooling({ PAPER_FACTORY_TOOLING_DIR: tooling })
+    assert.equal(status.mounted, true)
+    assert.equal(status.node_available, true)
+    assert.equal(status.ready, true, 'claude + node 就绪即可用；不能因未装 codex / dsh 而 false')
+    assert.deepEqual(status.missing, ['codex', 'dsh'])
+    assert.equal(status.binaries.find((item) => item.name === 'claude')?.required, true)
+    assert.equal(status.binaries.find((item) => item.name === 'codex')?.required, false)
+    assert.equal(status.binaries.find((item) => item.name === 'dsh')?.required, false)
+    assert.match(status.message, /宿主机工具链就绪/)
+    assert.match(status.message, /默认引擎 claude 可用/)
+    assert.match(status.message, /可选工具 codex \/ dsh/)
+    assert.match(status.message, /setup-tooling\.sh all/)
+  } finally {
+    fs.rmSync(tooling, { recursive: true, force: true })
+  }
+})
+
+test('tooling: inspectHostTooling —— 已初始化时逐项报告 claude / codex / dsh 与 node 状态', () => {
+  const tooling = makeTempDir()
+  try {
+    seedTooling(tooling, ['claude', 'codex'])
     const partial = inspectHostTooling({ PAPER_FACTORY_TOOLING_DIR: tooling })
     assert.equal(partial.mounted, true)
     assert.equal(partial.node_available, true)
-    assert.equal(partial.ready, false)
+    assert.equal(partial.ready, true, 'claude 已就绪；dsh 属可选，不应让 ready 变 false')
     assert.deepEqual(partial.missing, ['dsh'])
     assert.equal(partial.binaries.find((item) => item.name === 'codex')?.available, true)
     assert.equal(
       partial.binaries.find((item) => item.name === 'codex')?.path,
       path.join(tooling, 'bin', 'codex'),
     )
-    assert.match(partial.message, /缺少 dsh/)
+    assert.match(partial.message, /可选工具 dsh/)
 
     seedTooling(tooling)
     const ready = inspectHostTooling({ PAPER_FACTORY_TOOLING_DIR: tooling })
@@ -253,4 +284,12 @@ test('setup-tooling.sh: npm wrapper 先判 shebang，ELF 入口直接 exec（不
   assert.match(script, /" = "#!"/, 'shebang 判定：只有 #! 文本脚本才用 node 执行')
   assert.match(script, /exec .*NODE.*ENTRY/, 'shebang 脚本：node 执行入口')
   assert.match(script, /exec .*ENTRY.*@/, 'ELF 入口：直接 exec 二进制')
+})
+
+test('setup-tooling.sh: 无参数默认只装 claude，codex / dsh / all 仍可显式增量安装', () => {
+  const script = setupToolingScript()
+  assert.match(script, /TARGETS=\(claude\)/, '无参数默认 TARGETS 必须是 (claude)')
+  assert.match(script, /all\) TARGETS=\(codex claude dsh\)/, 'all 仍应准备三个 CLI')
+  assert.match(script, /codex\|claude\|dsh\) TARGETS\+=/, '显式 codex / claude / dsh 参数要保留')
+  assert.match(script, /默认只装 claude/, 'usage / 顶部注释需说明默认只装 claude')
 })

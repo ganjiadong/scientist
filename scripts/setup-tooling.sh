@@ -2,23 +2,23 @@
 # ---------------------------------------------------------------------------
 # 宿主机统一 CLI 工具链一键准备（Phase 1 · CLI-Only 执行引擎）
 #
-# 目标：宿主机只维护**一份** CLI 工具链（便携版 Node 运行时 + codex / claude / dsh wrapper），
-#       所有项目 1:1 容器启动时自动**只读**挂载到 /opt/pf-tools:ro 并追加到 PATH，
+# 目标：宿主机只维护**一份** CLI 工具链（便携版 Node 运行时 + 默认 claude wrapper，
+#       可选 codex / dsh），所有项目 1:1 容器启动时自动**只读**挂载到 /opt/pf-tools:ro 并追加到 PATH，
 #       因此任意官方 Python / PyTorch / CUDA 镜像都**不需要**预装 Node / npm。
 #
 # 用法：
-#   ./scripts/setup-tooling.sh                   # 装 all（codex + claude + dsh）
-#   ./scripts/setup-tooling.sh codex             # 只装 @openai/codex
+#   ./scripts/setup-tooling.sh                   # 默认只装 claude（便携版 Node + @anthropic-ai/claude-code）
 #   ./scripts/setup-tooling.sh claude            # 只装 @anthropic-ai/claude-code
-#   ./scripts/setup-tooling.sh dsh               # 只链接/拷贝本机已有的 dsh
-#   ./scripts/setup-tooling.sh all               # 全装（默认）
+#   ./scripts/setup-tooling.sh codex             # 按需增量安装 @openai/codex
+#   ./scripts/setup-tooling.sh dsh               # 按需链接/拷贝本机已有的 dsh
+#   ./scripts/setup-tooling.sh all               # 全装（claude + codex + dsh）
 #   ./scripts/setup-tooling.sh --use-host-node   # 复用宿主机 node（不下载便携版）
 #
 # 目录布局（<TOOLING_DIR> = $PAPER_FACTORY_TOOLING_DIR 或 <仓库根>/.tooling）：
 #   .tooling/
 #     ├── node/           便携版 Node.js（bin/node、bin/npm；--use-host-node 时为指向宿主 node 的软链）
-#     ├── npm-global/     npm --prefix 安装的 @openai/codex / @anthropic-ai/claude-code
-#     └── bin/            自包含 wrapper（codex / claude / dsh）→ 容器内 /opt/pf-tools/bin
+#     ├── npm-global/     npm --prefix 安装的 @anthropic-ai/claude-code（按需再装 @openai/codex）
+#     └── bin/            自包含 wrapper（claude / codex / dsh）→ 容器内 /opt/pf-tools/bin
 #
 # 可选环境变量：
 #   PAPER_FACTORY_TOOLING_DIR  工具链目录（默认 <仓库根>/.tooling）
@@ -50,12 +50,13 @@ TARGETS=()
 
 usage() {
   cat <<'EOF'
-用法: ./scripts/setup-tooling.sh [--use-host-node] [codex|claude|dsh|all]
+用法: ./scripts/setup-tooling.sh [--use-host-node] [claude|codex|dsh|all]
 
-  codex            安装 @openai/codex
-  claude           安装 @anthropic-ai/claude-code
-  dsh              链接/拷贝本机已有的 dsh（DSH = DeepSeek Harness CLI）
-  all              三个都准备（默认）
+  （无参数）       默认只装 claude（便携版 Node + @anthropic-ai/claude-code）
+  claude           安装 @anthropic-ai/claude-code（默认引擎）
+  codex            按需安装 @openai/codex
+  dsh              按需链接/拷贝本机已有的 dsh（DSH = DeepSeek Harness CLI）
+  all              三个都准备（claude + codex + dsh）
 
 可选环境变量：
   PAPER_FACTORY_TOOLING_DIR  工具链目录（默认 <仓库根>/.tooling）
@@ -80,7 +81,7 @@ for arg in "$@"; do
   esac
 done
 if [[ ${#TARGETS[@]} -eq 0 ]]; then
-  TARGETS=(codex claude dsh)
+  TARGETS=(claude)
 fi
 
 log() { printf '[setup-tooling] %s\n' "$*"; }
@@ -260,8 +261,8 @@ verify() {
   fi
 }
 
-verify codex
 verify claude
+verify codex
 verify dsh
 
 cat <<EOF
@@ -274,6 +275,8 @@ PATH 追加 : ${CONTAINER_MOUNT}/bin:${CONTAINER_MOUNT}/node/bin（追加在末�
 
 下一步：
   1. 重建 / 重启项目容器（控制台「项目容器」→ 重建，或停止后重新启动）；
-  2. 回到「Agent 流程」页 → 项目容器状态条 → 「探测容器 CLI」，应看到 codex ✓ / claude ✓ / dsh ✓；
+  2. 回到「Agent 流程」页 → 项目容器状态条 → 「探测容器 CLI」，应看到 claude ✓（默认引擎）；
+     按需安装的 codex / dsh 也会显示 ✓；
   3. 之后所有项目共享这一份 CLI，镜像里不用再装 Node / npm。
+  4. 需要其他引擎时增量安装：./scripts/setup-tooling.sh codex|dsh|all
 EOF
