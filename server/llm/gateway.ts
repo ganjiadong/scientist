@@ -829,12 +829,20 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
       connection: 'keep-alive',
     })
     upstreamRes.setEncoding('utf8')
-    upstreamRes.on('data', (chunk: string) => {
-      for (const item of sseDataObjects(chunk)) observeOpenAiUsage(delta, item)
-      res.write(chunk)
+    await new Promise<void>((resolve) => {
+      upstreamRes.on('data', (chunk: string) => {
+        for (const item of sseDataObjects(chunk)) observeOpenAiUsage(delta, item)
+        res.write(chunk)
+      })
+      upstreamRes.on('end', () => {
+        res.end()
+        resolve()
+      })
+      upstreamRes.on('error', () => {
+        res.end()
+        resolve()
+      })
     })
-    upstreamRes.on('end', () => res.end())
-    upstreamRes.on('error', () => res.end())
   }
 
   /** Anthropic 入口（上游 Anthropic 直通 / 上游 OpenAI 走桥接转换） */
@@ -883,12 +891,20 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
         connection: 'keep-alive',
       })
       upstreamRes.setEncoding('utf8')
-      upstreamRes.on('data', (chunk: string) => {
-        for (const item of sseDataObjects(chunk)) observeAnthropicUsage(delta, item)
-        res.write(chunk)
+      await new Promise<void>((resolve) => {
+        upstreamRes.on('data', (chunk: string) => {
+          for (const item of sseDataObjects(chunk)) observeAnthropicUsage(delta, item)
+          res.write(chunk)
+        })
+        upstreamRes.on('end', () => {
+          res.end()
+          resolve()
+        })
+        upstreamRes.on('error', () => {
+          res.end()
+          resolve()
+        })
       })
-      upstreamRes.on('end', () => res.end())
-      upstreamRes.on('error', () => res.end())
       return
     }
 
@@ -956,13 +972,17 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
         }
       }
     })
-    upstreamRes.on('end', () => {
-      flush(translator.finish())
-      res.end()
-    })
-    upstreamRes.on('error', () => {
-      flush(translator.finish())
-      res.end()
+    await new Promise<void>((resolve) => {
+      upstreamRes.on('end', () => {
+        flush(translator.finish())
+        res.end()
+        resolve()
+      })
+      upstreamRes.on('error', () => {
+        flush(translator.finish())
+        res.end()
+        resolve()
+      })
     })
   }
 
