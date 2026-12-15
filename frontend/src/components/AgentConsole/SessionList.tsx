@@ -28,6 +28,14 @@ export interface SessionListProps {
   /** 折叠为窄条（默认展开 260px） */
   collapsed?: boolean
   onToggleCollapse?: () => void
+  /** 自动跟随当前阶段（默认开启） */
+  autoFollow: boolean
+  onToggleAutoFollow: () => void
+  /** 用户正在查看历史阶段会话 */
+  viewingHistorical?: boolean
+  onBackToCurrent?: () => void
+  /** 运行在自动模式（Agent 不停靠等审批） */
+  autoMode?: boolean
 }
 
 const STATUS_DOT: Record<string, string> = {
@@ -76,6 +84,11 @@ export function SessionList({
   pollMs = SESSION_LIST_POLL_MS,
   collapsed = false,
   onToggleCollapse,
+  autoFollow,
+  onToggleAutoFollow,
+  viewingHistorical = false,
+  onBackToCurrent,
+  autoMode = false,
 }: SessionListProps) {
   const [items, setItems] = useState<AgentSessionView[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -207,6 +220,21 @@ export function SessionList({
         <span className="text-xs tracking-widest text-ink-500 [writing-mode:vertical-rl]">
           阶段会话
         </span>
+        <button
+          type="button"
+          onClick={onToggleAutoFollow}
+          className={cx(
+            'h-2.5 w-2.5 rounded-full transition',
+            viewingHistorical ? 'bg-amber-400' : autoFollow ? 'bg-emerald-400' : 'bg-ink-300',
+          )}
+          title={
+            viewingHistorical
+              ? '正在查看历史阶段，点击回到当前阶段'
+              : autoFollow
+                ? '自动跟随当前阶段：开启'
+                : '自动跟随当前阶段：已暂停（点击恢复）'
+          }
+        />
         <span className="font-mono text-xs text-ink-300">{items.length}</span>
         {pending > 0 && (
           <span
@@ -225,7 +253,6 @@ export function SessionList({
     <div className="flex min-h-0 flex-col gap-1.5">
       <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-500">
         <span className="text-sm font-semibold text-ink-700">阶段会话</span>
-        <span className="font-mono tabular-nums">{items.length}</span>
         {concurrency && typeof concurrency.in_flight === 'number' && (
           <span className="font-mono tabular-nums">运行 {String(concurrency.in_flight)}</span>
         )}
@@ -264,6 +291,47 @@ export function SessionList({
           刷新
         </button>
       </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-500">
+        <button
+          type="button"
+          onClick={onToggleAutoFollow}
+          className={cx(
+            'chip transition',
+            viewingHistorical
+              ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+              : autoFollow
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                : 'border-line bg-surface text-ink-500 hover:text-ink-900',
+          )}
+          title="开启后会自动跟随当前阶段正在运行 / 待确认的 Agent 会话"
+        >
+          <span
+            className={cx(
+              'h-1.5 w-1.5 rounded-full',
+              viewingHistorical ? 'bg-amber-400' : autoFollow ? 'bg-emerald-400' : 'bg-ink-300',
+            )}
+          />
+          {autoFollow ? '自动跟随当前阶段' : '已暂停自动跟随'}
+        </button>
+        <span>
+          共 {items.length} 个会话 · 待确认 {pending}
+        </span>
+        {autoMode && (
+          <span className="chip border-line bg-surface text-ink-500" title="自动模式下 Agent 不会停靠等审批">
+            自动模式
+          </span>
+        )}
+      </div>
+
+      {viewingHistorical && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-200">
+          <span>正在查看历史阶段</span>
+          <button type="button" className="btn !py-0.5 !text-xs" onClick={onBackToCurrent}>
+            回到当前阶段
+          </button>
+        </div>
+      )}
 
       {projectId && showCreate && (
         <div className="space-y-1.5 rounded-md border border-line bg-panel px-2 py-2">

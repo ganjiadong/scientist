@@ -56,6 +56,8 @@ export interface CliAgentViewportProps {
   onSessionUpdated?: (session: AgentSessionView) => void
   /** 角色中文显示名（可选；缺省展示 role_id） */
   roleDisplayName?: string | null
+  /** 上层已经渲染过「阶段 + 角色」身份时置 true，避免重复头部 */
+  hideHeaderIdentity?: boolean
   /** 已发送一条用户输入（用于上层乐观消息 / 刷新） */
   onSent?: () => void
   /** 顶部额外操作（流水线场景：查看 CLI 任务包） */
@@ -73,6 +75,7 @@ export function CliAgentViewport({
   session,
   onSessionUpdated,
   roleDisplayName,
+  hideHeaderIdentity = false,
   onSent,
   extraHeader,
   compact = false,
@@ -375,7 +378,7 @@ export function CliAgentViewport({
     <div className={cx('flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel', className)}>
       {/* ------------------------------------------------------------ 头部 */}
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line bg-panel px-2.5 py-2">
-        {session ? (
+        {!hideHeaderIdentity && session ? (
           <span className="text-sm font-medium text-ink-700">
             S{session.stage} · {roleDisplayName?.trim() || session.role_id}
           </span>
@@ -416,13 +419,18 @@ export function CliAgentViewport({
 
       {/* -------------------------------------------------------- 诊断抽屉 */}
       {drawer ? (
-        <div className="grid shrink-0 grid-cols-1 gap-2 border-b border-line bg-console-bg px-3 py-2 font-mono text-xs text-ink-500 md:grid-cols-3">
+        <div className="grid shrink-0 grid-cols-1 gap-2 border-b border-line bg-console-bg px-3 py-2 font-mono text-xs text-ink-500 md:grid-cols-4">
           <div>
             <div className="text-ink-300">session</div>
-            <div className="break-all">id {sessionId}</div>
+            <div className="break-all">session_id {sessionId}</div>
+            <div className="break-all">node_id {session?.node_id ?? '—'}</div>
+            <div className="break-all">scope_key {session?.scope_key ?? '—'}</div>
             <div>status {session?.status ?? '—'}</div>
             <div>turn {session?.turn_count ?? 0}</div>
             <div>last_event_seq {lastSeq}</div>
+            <div>created {session ? formatTime(session.created_at) : '—'}</div>
+            <div>updated {session ? formatTime(session.updated_at) : '—'}</div>
+            <div>closed {session?.closed_at ? formatTime(session.closed_at) : '—'}</div>
           </div>
           <div>
             <div className="text-ink-300">cli / runner</div>
@@ -452,12 +460,29 @@ export function CliAgentViewport({
             </label>
           </div>
           <div>
+            <div className="text-ink-300">context</div>
+            <div className="break-all">pipeline {session?.pipeline_id ?? '—'}</div>
+            <div className="break-all">project {session?.project_id ?? '—'}</div>
+            <div className="break-all">parent {session?.parent_session_id ?? '—'}</div>
+            <div>attempt {session?.attempt_no ?? '—'}</div>
+            <div>mode {session?.mode ?? '—'}</div>
+            <div>execution_mode {session?.execution_mode ?? '—'}</div>
+            <div>runtime_profile {session?.runtime_profile ?? '—'}</div>
+            <div className="break-all">workspace {session?.workspace_path ?? '—'}</div>
+            <div className="break-all">allowed {session?.allowed_actions.join(' / ') ?? '—'}</div>
+          </div>
+          <div>
             <div className="text-ink-300">usage / events</div>
             <div>
               in {session?.usage.input_tokens ?? 0} · out {session?.usage.output_tokens ?? 0} · tools{' '}
               {session?.usage.tool_calls ?? 0}
             </div>
-            <div>updated {session ? formatTime(session.updated_at) : '—'}</div>
+            <div>
+              budget{' '}
+              {session?.budget
+                ? `tokens ${session.budget.max_tokens ?? '∞'} · wall ${session.budget.max_wall_ms ?? '∞'}ms`
+                : '继承 run'}
+            </div>
             <div className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap">
               {rawFrames.length === 0 ? '（暂无结构化事件）' : rawFrames.slice(-40).join('\n')}
             </div>

@@ -43,6 +43,8 @@ export interface ContainerStatusBarProps {
   containerRequired?: boolean
   /** 父组件触发的刷新令牌（例如流水线切换 / 容器动作之后） */
   refreshToken?: string | number | null
+  /** 容器启动/停止/重建成功后回调（父组件据此立即刷新流水线详情与终端状态） */
+  onContainerChanged?: () => void
 }
 
 type ContainerTone = 'running' | 'stopped' | 'missing'
@@ -80,6 +82,7 @@ export default function ContainerStatusBar({
   onOpenSession,
   containerRequired = false,
   refreshToken,
+  onContainerChanged,
 }: ContainerStatusBarProps) {
   const [project, setProject] = useState<ProjectDetailResponse | null>(null)
   const [busy, setBusy] = useState<'start' | 'stop' | 'rebuild' | null>(null)
@@ -122,6 +125,7 @@ export default function ContainerStatusBar({
       if (result.error) toast.push(`${result.detail}：${result.error}`, 'error')
       else toast.push(result.detail, 'success')
       await load()
+      if (!result.error) onContainerChanged?.()
     } catch (error) {
       toast.push(errorText(error), 'error')
     } finally {

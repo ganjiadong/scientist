@@ -47,8 +47,9 @@ export function FileExplorer({
   disabled = false,
   readOnly = false,
 }: FileExplorerProps) {
-  const [relDir, setRelDir] = useState('.')
-  const [pattern, setPattern] = useState('*')
+  // 输入框保持空串以展示中文 placeholder；实际请求时回退到 `.` / `*`
+  const [relDir, setRelDir] = useState('')
+  const [pattern, setPattern] = useState('')
   const [entries, setEntries] = useState<FindResult | null>(null)
   const [listing, setListing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -78,7 +79,7 @@ export function FileExplorer({
       setListing(true)
       setError(null)
       try {
-        const result = await onList(dir, glob)
+        const result = await onList(dir.trim() || '.', glob.trim() || '*')
         setEntries(result)
       } catch (caught) {
         setError(errorText(caught))
@@ -213,41 +214,43 @@ export function FileExplorer({
               {rootLabel}
             </span>
           </div>
-          <div className="flex gap-1">
+          <div className="space-y-1.5">
             <input
               className="input !py-1 font-mono text-sm"
               value={relDir}
               onChange={(event) => setRelDir(event.target.value)}
-              placeholder="."
-              title="相对目录"
+              placeholder="目录（默认 .）"
+              title="相对目录（默认 .）"
             />
-            <input
-              className="input !w-20 !py-1 font-mono text-sm"
-              value={pattern}
-              onChange={(event) => setPattern(event.target.value)}
-              placeholder="*"
-              title="glob 模式"
-            />
-            <button
-              type="button"
-              className="btn !px-2 !py-1"
-              onClick={() => void refresh()}
-              disabled={disabled || listing}
-              aria-label="刷新目录"
-            >
-              <RefreshCw className={cx('h-3.5 w-3.5', listing && 'animate-spin')} />
-            </button>
-            {!readOnly && (
+            <div className="flex gap-1.5">
+              <input
+                className="input min-w-0 flex-1 !py-1 font-mono text-sm"
+                value={pattern}
+                onChange={(event) => setPattern(event.target.value)}
+                placeholder="筛选（如 *.py）"
+                title="glob 模式（如 *.py）"
+              />
               <button
                 type="button"
                 className="btn !px-2 !py-1"
-                onClick={() => setCreateOpen(true)}
-                disabled={disabled}
-                aria-label="新建文件"
+                onClick={() => void refresh()}
+                disabled={disabled || listing}
+                aria-label="刷新目录"
               >
-                <FilePlus2 className="h-3.5 w-3.5" />
+                <RefreshCw className={cx('h-3.5 w-3.5', listing && 'animate-spin')} />
               </button>
-            )}
+              {!readOnly && (
+                <button
+                  type="button"
+                  className="btn !px-2 !py-1"
+                  onClick={() => setCreateOpen(true)}
+                  disabled={disabled}
+                  aria-label="新建文件"
+                >
+                  <FilePlus2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
           {hint && <p className="mt-1 text-xs leading-snug text-ink-500">{hint}</p>}
         </div>

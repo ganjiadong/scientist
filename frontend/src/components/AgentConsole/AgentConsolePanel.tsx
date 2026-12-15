@@ -1,5 +1,5 @@
 /**
- * Agent 控制台（当前阶段 Agent）：左列表 / 右详情。
+ * Agent 控制台（阶段会话）：左列表 / 右详情。
  *
  * Phase 2 交互优化：
  * - 默认「自动跟随当前阶段」：轮询发现新的 running / awaiting_input 会话时自动切过去；
@@ -7,7 +7,7 @@
  * - 左侧阶段会话栏可一键折叠（默认 260px）；
  * - 流水线尚未启动且没有会话时，展示大号「立即启动流水线」主按钮。
  */
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Bot, Play } from 'lucide-react'
 
 import type {
@@ -86,10 +86,14 @@ export function AgentConsolePanel({
   /** 上一轮出现过的活跃会话 id：用来识别「新出现」的 running / awaiting_input */
   const seenActiveRef = useRef<Set<string>>(new Set())
 
-  const pendingCount = useMemo(
-    () => items.filter((item) => item.status === 'awaiting_input').length,
-    [items],
-  )
+  // 切换任务 / 项目时彻底重置跟随与会话选择，避免残留上一个任务的上下文
+  useEffect(() => {
+    setAutoFollow(true)
+    setSelectedId(null)
+    setItems([])
+    seenActiveRef.current.clear()
+  }, [pipelineId, projectId])
+
   const currentSession = useMemo(() => pickCurrentSession(items), [items])
   const selectedSession = items.find((item) => item.session_id === selectedId) ?? null
   const selectedRoleName =
@@ -97,6 +101,7 @@ export function AgentConsolePanel({
   const viewingHistorical = Boolean(
     !autoFollow && currentSession && selectedId && selectedId !== currentSession.session_id,
   )
+  const autoMode = executionMode !== undefined && executionMode !== null && executionMode !== 'manual'
 
   const handleItems = (fresh: AgentSessionView[]) => {
     setItems(fresh)
@@ -165,51 +170,7 @@ export function AgentConsolePanel({
   }
 
   return (
-    <div className={cx('flex min-h-0 flex-1 flex-col gap-2', className)}>
-      <div className="flex flex-wrap items-center gap-2 px-0.5">
-        <Bot className="h-4 w-4 text-violet-400" />
-        <span className="text-sm font-semibold text-ink-900">当前阶段 Agent</span>
-        <span className="text-xs text-ink-500">
-          共 {items.length} 个会话 · 待你确认 {pendingCount}
-        </span>
-        <button
-          type="button"
-          onClick={() => {
-            if (autoFollow) {
-              setAutoFollow(false)
-            } else {
-              backToCurrent()
-            }
-          }}
-          className={cx(
-            'chip transition',
-            autoFollow
-              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-              : 'border-line bg-surface text-ink-500 hover:text-ink-900',
-          )}
-          title="开启后会自动跟随当前阶段正在运行 / 待确认的 Agent 会话"
-        >
-          <span className={cx('h-1.5 w-1.5 rounded-full', autoFollow ? 'bg-emerald-400' : 'bg-ink-300')} />
-          {autoFollow ? '自动跟随当前阶段' : '已暂停自动跟随'}
-        </button>
-        {viewingHistorical && (
-          <span className="flex flex-wrap items-center gap-2 text-xs text-amber-200">
-            <span className="chip border-amber-500/40 bg-amber-500/15 text-amber-200">
-              正在查看历史阶段
-            </span>
-            <button type="button" className="btn !py-1 !text-xs" onClick={backToCurrent}>
-              回到当前阶段
-            </button>
-          </span>
-        )}
-      </div>
-
-      {executionMode !== undefined && executionMode !== null && executionMode !== 'manual' && (
-        <div className="rounded-md border border-line bg-surface/40 px-2.5 py-1.5 text-xs leading-relaxed text-ink-500">
-          当前为自动模式；若要逐个 Agent 审批，请切到手动审阅。
-        </div>
-      )}
-
+    <div className={cx('flex min-h-0 flex-1 flex-col', className)}>
       <div className="flex min-h-0 flex-1 gap-2">
         <div
           className={cx(
@@ -225,6 +186,14 @@ export function AgentConsolePanel({
             onItemsChange={handleItems}
             collapsed={listCollapsed}
             onToggleCollapse={() => setListCollapsed((value) => !value)}
+            autoFollow={autoFollow}
+            onToggleAutoFollow={() => {
+              if (autoFollow) setAutoFollow(false)
+              else backToCurrent()
+            }}
+            viewingHistorical={viewingHistorical}
+            onBackToCurrent={backToCurrent}
+            autoMode={autoMode}
           />
         </div>
 

@@ -34,8 +34,11 @@ export interface InteractiveTerminalProps {
 
 /** 父组件可复用的终端动作（快捷命令栏通过它向真 PTY 写入命令）。 */
 export interface InteractiveTerminalHandle {
-  /** 向 PTY 写入一行命令（自动补 `\r`）并把焦点交还终端。 */
-  sendCommand: (cmd: string) => void
+  /**
+   * 向 PTY 写入一行命令（自动补 `\r`）。
+   * @returns 真正写入成功返回 true；WebSocket 未连接 / 发送失败返回 false。
+   */
+  sendCommand: (cmd: string, options?: { focusTerminal?: boolean }) => boolean
 }
 
 /**
@@ -64,7 +67,7 @@ export const InteractiveTerminal = forwardRef<InteractiveTerminalHandle, Interac
   const tipTimerRef = useRef<number | null>(null)
   const lastSizeRef = useRef<{ cols: number; rows: number } | null>(null)
   const connectRef = useRef<(target: string, reconnect: boolean) => void>(() => undefined)
-  const sendRef = useRef<(frame: TerminalClientFrame) => void>(() => undefined)
+  const sendRef = useRef<(frame: TerminalClientFrame) => boolean>(() => false)
 
   const [state, setState] = useState<ConnState>('idle')
   const [mode, setMode] = useState<TerminalMode>('tty')
@@ -107,11 +110,13 @@ export const InteractiveTerminal = forwardRef<InteractiveTerminalHandle, Interac
 
   const sendFrame = useCallback((frame: TerminalClientFrame) => {
     const socket = wsRef.current
-    if (!socket || socket.readyState !== WebSocket.OPEN) return
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false
     try {
       socket.send(JSON.stringify(frame))
+      return true
     } catch {
       /* ignore send on closing socket */
+      return false
     }
   }, [])
   sendRef.current = sendFrame
@@ -119,19 +124,23 @@ export const InteractiveTerminal = forwardRef<InteractiveTerminalHandle, Interac
   useImperativeHandle(
     ref,
     () => ({
-      sendCommand(cmd: string) {
+      sendCommand(cmd: string, options?: { focusTerminal?: boolean }) {
         const text = cmd.trim()
-        if (!text) return
+        if (!text) return false
         const socket = wsRef.current
         if (!socket || socket.readyState !== WebSocket.OPEN) {
           notify('终端未连接，命令未发送（请等待重连或点击「重连」）')
-          return
+          return false
         }
-        sendRef.current({ type: 'input', data: `${text}\r` })
-        termRef.current?.focus()
+        if (!sendRef.current({ type: 'input', data: `${text}\r` })) {
+          notify('命令发送失败，请重试')
+          return false
+        }
+        if (options?.focusTerminal !== false) termRef.current?.focus()
+        return true
       },
     }),
-    [],
+    [notify],
   )
 
   // ---------------------------------------------------------------- 终端初始化

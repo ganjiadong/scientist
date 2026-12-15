@@ -88,7 +88,7 @@ test('AgentConsole：列表 1.2s 轮询摘要（不建 WS），只展示阶段/�
   }
 })
 
-test('AgentConsole：详情 = CLI 原生视口（头部降噪，技术字段进抽屉）', () => {
+test('AgentConsole：详情头部唯一化，诊断入口统一到 CLI 视口', () => {
   const src = readComponent('SessionDetail.tsx')
   assert.equal(src.includes('CliAgentViewport'), true, '详情主体应为 <CliAgentViewport />')
   assert.match(src, /<CliAgentViewport\s+sessionId=/, '视口应接收 sessionId')
@@ -97,13 +97,11 @@ test('AgentConsole：详情 = CLI 原生视口（头部降噪，技术字段进�
     assert.equal(src.includes(label), false, `Phase 3 起不再保留 ${label} 页签`)
   }
   assert.equal(src.includes('SessionTerminal'), false, '不再有独立的容器 bash 页签')
-  assert.equal(src.includes('上下文与诊断'), true, '上下文与原始事件应保留为折叠抽屉（不占主视野）')
   assert.equal(src.includes('fetchAgentSessionApprovals'), true, '应拉取 GET /:id/approvals')
-  // 头部只保留阶段/角色/状态；session_id 等技术字段收进抽屉
+  // 头部只保留阶段/角色/状态；session_id 等技术字段收进唯一一处诊断抽屉
   assert.equal(src.includes('session.session_id.slice'), false, '头部不应再展示 session_id')
-  assert.equal(src.includes('ContextRow label="session_id"'), true, '诊断抽屉应包含 session_id')
-  assert.equal(src.includes('runner_kind'), true, '诊断抽屉应包含 runner_kind')
-  assert.equal(src.includes('last_event_seq'), true, '诊断抽屉应包含 last_event_seq')
+  assert.equal(src.includes('上下文与诊断'), false, 'SessionDetail 不应再渲染第二个诊断入口')
+  assert.equal(src.includes('hideHeaderIdentity'), true, '应让视口隐藏重复的身份头部')
   assert.equal(src.includes('已完成，等待你确认'), true, '待确认横幅文案应清晰')
 })
 
@@ -146,7 +144,13 @@ test('CliViewport：组件套件齐全（结构化流 / 原生 TUI / 状态条 /
   const viewport = read(new URL('CliAgentViewport.tsx', viewportDir))
   assert.equal(viewport.includes('对话流'), true, '应有「对话流」视图')
   assert.equal(viewport.includes('终端画面'), true, '应有「终端画面」视图')
+  assert.equal(viewport.includes('上下文与诊断'), true, '唯一一处诊断入口应在视口')
+  assert.equal(viewport.includes('hideHeaderIdentity'), true, '视口应支持隐藏重复身份头部')
   assert.equal(viewport.includes('session_id'), true, '技术字段应可在抽屉中查看')
+  assert.equal(viewport.includes('runner_kind'), true, '抽屉应包含 runner_kind')
+  assert.equal(viewport.includes('last_event_seq'), true, '抽屉应包含 last_event_seq')
+  // 运行中显式停止按钮与中文 placeholder
+  assert.equal(composer.includes('停止 / 中断'), true, '运行中应显式展示停止按钮')
 })
 
 test('AgentConsole：流式不重渲染 + 只渲染最近 200 条', () => {
@@ -169,7 +173,7 @@ test('AgentConsole：Composer 显示 queued / deferred / started_turn', () => {
   assert.equal(src.includes('sendAgentSessionInput'), true, 'Composer 应走 POST /:id/input')
 })
 
-test('SessionToolbar：按钮态只认后端 status + allowed_actions，且不写 localStorage', () => {
+test('SessionToolbar：生命周期收进「会话控制」下拉，且不写 localStorage', () => {
   const src = readComponent('SessionToolbar.tsx')
   assert.equal(src.includes('localStorage'), false, 'SessionToolbar 不得用 localStorage 存状态')
   for (const action of ["'start'", "'resume'", "'pause'", "'stop'", "'restart'"]) {
@@ -178,6 +182,8 @@ test('SessionToolbar：按钮态只认后端 status + allowed_actions，且不�
   assert.equal(src.includes('allowed_actions'), true, '按钮可用性应由 allowed_actions 推导')
   assert.equal(src.includes('window.confirm'), true, 'running 时停止应二次确认')
   assert.equal(src.includes('approvals'), true, '应有审批徽标数据来源')
+  assert.equal(src.includes('会话控制'), true, '生命周期按钮应收进「会话控制」下拉')
+  assert.equal(src.includes('ApprovalControls'), false, '工具条不应重复渲染审批按钮')
   assert.equal(
     src.includes('AGENT_SESSION_MODE_ENDPOINTS_READY'),
     true,
@@ -201,9 +207,9 @@ test('节点审批台：ApprovalControls 只有 approve / reject 两个门控动
   assert.equal(src.includes('not_awaiting_input'), true, '409 应给可读文案')
 })
 
-test('节点审批台：工具条与详情横幅都渲染 ApprovalControls', () => {
+test('节点审批台：审批按钮只在详情横幅渲染（工具条不重复）', () => {
   const toolbar = readComponent('SessionToolbar.tsx')
-  assert.equal(toolbar.includes('ApprovalControls'), true, '生命周期工具条应渲染审批按钮')
+  assert.equal(toolbar.includes('ApprovalControls'), false, '生命周期工具条不应重复审批按钮')
   const detail = readComponent('SessionDetail.tsx')
   assert.equal(detail.includes('ApprovalControls'), true, '详情顶部横幅应复用同一套审批按钮')
   assert.equal(
@@ -216,6 +222,9 @@ test('节点审批台：工具条与详情横幅都渲染 ApprovalControls', () 
   const approve = readComponent('ApprovalControls.tsx')
   assert.equal(approve.includes('确认并进入下一阶段'), true, 'banner 变体主按钮应为「确认并进入下一阶段」')
   assert.equal(approve.includes('退回并提出修改意见'), true, 'banner 变体次按钮应为「退回并提出修改意见」')
+  // 工作台通过同一个 AgentConsolePanel → SessionDetail 挂载，审批能力不丢失
+  const workbench = read(workbenchPagePath)
+  assert.equal(workbench.includes('AgentConsolePanel'), true, '工作台仍通过 AgentConsolePanel 获得审批能力')
 })
 
 test('节点审批台：容器按 approve/reject 响应切会话并给 toast', () => {
@@ -224,11 +233,9 @@ test('节点审批台：容器按 approve/reject 响应切会话并给 toast', (
   assert.equal(src.includes('已放行，下一节点已就绪'), true, 'approve 有下一节点时的 toast 文案')
   assert.equal(src.includes('已退回重做'), true, 'reject 成功后的 toast 文案')
   assert.equal(src.includes('onPendingCountChange'), true, '列表数据应驱动收起按钮的待审批计数')
-  assert.equal(
-    src.includes('当前为自动模式；若要逐个 Agent 审批，请切到手动审阅'),
-    true,
-    '非 manual 模式应给引导文案',
-  )
+  assert.equal(src.includes('autoMode'), true, '非 manual 模式应把自动模式提示传给左侧栏')
+  const list = readComponent('SessionList.tsx')
+  assert.equal(list.includes('自动模式'), true, '左侧栏应展示自动模式提示')
 })
 
 test('AgentConsole：会话 WS 至多 3 条（LRU）并按 last_seq 补拉', () => {
@@ -297,32 +304,38 @@ test('API：types.ts 补齐会话视图/事件帧类型', () => {
 test('PipelinePage：4 页签 + 主区挂载当前阶段 Agent（无右侧常驻栏）', () => {
   const src = read(pipelinePagePath)
   assert.match(src, /type CenterTab = 'agent' \| 'workspace' \| 'share' \| 'terminal'/, '应为 4 页签结构')
-  assert.match(src, /<AgentConsolePanel\s+pipelineId=/, '主区应挂载 AgentConsolePanel 并传 pipelineId')
+  assert.match(src, /<AgentConsolePanel[\s\S]{0,120}pipelineId=/, '主区应挂载 AgentConsolePanel 并传 pipelineId')
   assert.equal(src.includes('AgentConsoleAside'), false, '不应再有窄栏 AgentConsoleAside')
   assert.equal(src.includes('Agent 对话与成果精修 (旧)'), false, '旧对话页签应已移除')
   assert.equal(src.includes('ModelAndPromptPanel'), false, '模型面板应已收纳为弹窗')
 })
 
-test('PipelinePage：自动跟随与新手指引（源码约束）', () => {
+test('PipelinePage：自动跟随收纳到左侧栏，切换任务时重置', () => {
   const panel = readComponent('AgentConsolePanel.tsx')
   assert.match(panel, /useState\(true\)/, '自动跟随当前阶段应默认开启')
-  assert.equal(panel.includes('自动跟随当前阶段'), true, '应展示自动跟随状态')
-  assert.equal(panel.includes('正在查看历史阶段'), true, '查看历史会话时应提示')
-  assert.equal(panel.includes('回到当前阶段'), true, '应提供一键回到当前阶段')
   assert.equal(panel.includes('onStartPipeline'), true, '空态应支持一键启动流水线')
   assert.equal(panel.includes('立即启动流水线'), true, '空态主按钮文案应明确')
   assert.equal(panel.includes('w-[260px]'), true, '会话栏默认宽度应为 260px')
   assert.equal(panel.includes('listCollapsed'), true, '会话栏应支持折叠/展开')
+  assert.match(panel, /seenActiveRef\.current\.clear\(\)/, '切换任务应清空活跃会话缓存')
+  assert.match(panel, /\[pipelineId, projectId\]/, '应在 pipelineId / projectId 变化时重置')
+  // 自动跟随 / 历史阶段提示收纳在左侧会话栏
+  const list = readComponent('SessionList.tsx')
+  assert.equal(list.includes('自动跟随当前阶段'), true, '左侧栏应展示自动跟随状态')
+  assert.equal(list.includes('正在查看历史阶段'), true, '查看历史会话时应提示')
+  assert.equal(list.includes('回到当前阶段'), true, '应提供一键回到当前阶段')
+  assert.equal(list.includes('共 {items.length} 个会话'), true, '左侧栏应显示会话总数')
+  assert.equal(panel.includes('当前阶段 Agent'), false, 'AgentConsolePanel 不应再有重复大标题行')
 })
 
-test('PipelinePage：绑定容器终端不再有 docker exec 记录，提交后清空输入框', () => {
+test('PipelinePage：绑定容器终端无 docker exec 记录，仅成功发送后清空', () => {
   const src = read(pipelineTerminalTabPath)
   assert.equal(src.includes('InteractiveTerminal'), true, '终端页签应挂载 InteractiveTerminal')
   assert.equal(src.includes('docker exec'), false, '不应再出现 docker exec 记录列表')
   assert.equal(src.includes('listSessionTasks'), false, '不应再轮询 listSessionTasks')
   assert.equal(src.includes('TerminalLogViewer'), false, '不应再挂载 TerminalLogViewer')
-  assert.match(src, /setCmdInput\(''\)/, '提交命令后必须立即清空输入框')
-  assert.match(src, /sendCommand\(cmd\)/, '命令应写入真 PTY')
+  assert.match(src, /if \(!sent\) return\s*\n\s*setCmdInput\(''\)/, '仅在发送成功时清空输入框')
+  assert.match(src, /sendCommand\(cmd, \{ focusTerminal: false \}\)/, '命令应写入真 PTY 且不抢焦点')
 })
 
 test('ExperimentWorkbenchPage：右栏三页签含交互终端与 Agent 控制台', () => {

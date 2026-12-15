@@ -1,9 +1,9 @@
 /**
  * 会话详情（Phase 3 起 = **CLI 原生视口**）
  *
- * 旧版是「对话 / 工具 / 上下文 / 终端 / 事件」五个割裂页签；现在主体统一为
- * `<CliAgentViewport />`（结构化 CLI 块级流 + 原生终端 TUI 双视图 + `/` 命令 + Esc 中断 +
- * 底部状态条），只有真正需要调试的信息收进可折叠的「上下文与诊断」抽屉，不再占主视野。
+ * 头部只保留「阶段 + 角色名 + 中文状态 + 刷新」；`session_id` / `runner_kind` /
+ * `last_event_seq` 等诊断字段统一收进 `<CliAgentViewport />` 的诊断抽屉，
+ * 页面上只有这一处抽屉入口，避免与视口重复渲染两套头部。
  *
  * 数据来源：
  * - `session`：先 `GET /:id`，之后 WS `snapshot` / `session_status` / `turn_finished` 触发重新拉取
@@ -12,14 +12,13 @@
  * - 审批：`GET /:id/approvals`；人工门控走 `POST /:id/approve` / `POST /:id/reject`（`ApprovalControls`）。
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, ChevronDown, ChevronRight, Hourglass, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
+import { Hourglass, Loader2, RefreshCw } from 'lucide-react'
 
 import { fetchAgentSessionApprovals, getAgentSession } from '../../api/agentSessions'
 import { errorText } from '../../api/client'
 import type {
   AgentSessionApprovalsResponse,
   AgentSessionApproveResponse,
-  AgentSessionEventFrame,
   AgentSessionRejectResponse,
   AgentSessionView,
 } from '../../api/types'
@@ -41,9 +40,6 @@ export interface SessionDetailProps {
   onRejected?: (result: AgentSessionRejectResponse) => void
 }
 
-/** 诊断抽屉里保留的事件条数（只放低频事件；高频 delta 不进这里） */
-const EVENT_LOG_LIMIT = 200
-
 const SESSION_STATUS_LABEL: Record<string, string> = {
   created: '待启动',
   running: '进行中',
@@ -62,17 +58,6 @@ function sessionStatusChip(status: string): string {
   return 'border-line bg-surface text-ink-500'
 }
 
-function ContextRow({ label, value }: { label: string; value: string | number | null | undefined }) {
-  return (
-    <div className="flex items-start gap-2 border-b border-line/60 py-1 last:border-0">
-      <span className="w-32 shrink-0 text-xs uppercase tracking-wide text-ink-500">{label}</span>
-      <span className="min-w-0 flex-1 break-all font-mono text-sm text-ink-700">
-        {value === null || value === undefined || value === '' ? '—' : value}
-      </span>
-    </div>
-  )
-}
-
 export function SessionDetail({
   sessionId,
   roleDisplayName,
@@ -80,11 +65,9 @@ export function SessionDetail({
   onRejected,
 }: SessionDetailProps) {
   const [session, setSession] = useState<AgentSessionView | null>(null)
-  const [events, setEvents] = useState<AgentSessionEventFrame[]>([])
   const [approvals, setApprovals] = useState<AgentSessionApprovalsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const [drawerOpen, setDrawerOpen] = useState(false)
 
   const refreshTimerRef = useRef<number | null>(null)
 
@@ -118,7 +101,6 @@ export function SessionDetail({
   useEffect(() => {
     let disposed = false
     setSession(null)
-    setEvents([])
     setApprovals(null)
     setError(null)
     setLoading(true)
@@ -135,10 +117,6 @@ export function SessionDetail({
       },
       onFrame: (frame) => {
         if (disposed) return
-        // 高频增量由 CliAgentViewport 直接消费，这里只留低频诊断事件
-        if (!frame.event_type.endsWith('.delta') && frame.event_type !== 'cli.tool.exec.output') {
-          setEvents((current) => [...current, frame].slice(-EVENT_LOG_LIMIT))
-        }
         if (
           frame.event_type === 'session_status' ||
           frame.event_type === 'turn_finished' ||
@@ -168,7 +146,7 @@ export function SessionDetail({
   if (loading && !session) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center gap-1.5 text-sm text-ink-500">
-        <Loader2 className="h-3 w-3 animate-spin" />
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
         读取会话详情…
       </div>
     )
@@ -189,9 +167,7 @@ export function SessionDetail({
         <span className="text-base font-semibold text-ink-900">
           {roleDisplayName?.trim() || session.role_id}
         </span>
-        <span className="chip border-line bg-surface font-mono text-ink-700">
-          S{session.stage}
-        </span>
+        <span className="chip border-line bg-surface font-mono text-ink-700">S{session.stage}</span>
         <span className={cx('chip', sessionStatusChip(session.status))}>
           {SESSION_STATUS_LABEL[session.status] ?? session.status}
         </span>
@@ -207,20 +183,10 @@ export function SessionDetail({
           <RefreshCw className="h-3.5 w-3.5" />
           刷新
         </button>
-        <button
-          type="button"
-          className="btn btn-ghost !px-2 !py-1 !text-xs"
-          onClick={() => setDrawerOpen((value) => !value)}
-          title="上下文与原始事件（调试用）"
-        >
-          {drawerOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-          <Activity className="h-3.5 w-3.5" />
-          上下文与诊断
-        </button>
         <span className="ml-auto text-xs text-ink-500">更新于 {formatTime(session.updated_at)}</span>
       </div>
 
-      {/* 待审批横幅：只要选中会话在 awaiting_input 就顶在最上面，避免用户找不到审批入口 */}
+      {/* 待审批横幅：唯一一处审批入口（SessionToolbar 不再重复渲染审批按钮） */}
       {session.status === 'awaiting_input' && (
         <div className="rounded-lg border-2 border-amber-500/60 bg-amber-500/15 px-4 py-3">
           <div className="flex flex-wrap items-start gap-3">
@@ -249,8 +215,6 @@ export function SessionDetail({
         onSessionUpdated={setSession}
         approvals={approvals}
         onRefreshApprovals={() => void loadApprovals()}
-        onApproved={onApproved}
-        onRejected={onRejected}
       />
 
       {error && (
@@ -259,79 +223,15 @@ export function SessionDetail({
         </div>
       )}
 
-      {/* 主体：CLI 原生视口（结构化块级流 / 原生终端 TUI 双视图） */}
+      {/* 主体：CLI 原生视口（对话流 / 终端画面 + 唯一一处诊断入口） */}
       <CliAgentViewport
         sessionId={session.session_id}
         session={session}
         roleDisplayName={roleDisplayName}
+        hideHeaderIdentity
         onSessionUpdated={setSession}
         onSent={scheduleRefresh}
       />
-
-      {drawerOpen && (
-        <div className="max-h-64 shrink-0 overflow-auto rounded-md border border-line bg-panel px-2.5 py-2">
-          <div className="mb-1 flex items-center gap-1.5 text-xs uppercase tracking-wide text-ink-500">
-            <ShieldAlert className="h-3.5 w-3.5" />
-            上下文与原始事件（低频；高频 delta 在视口里流式渲染）
-          </div>
-          <ContextRow label="session_id" value={session.session_id} />
-          <ContextRow label="node_id" value={session.node_id} />
-          <ContextRow label="scope_key" value={session.scope_key} />
-          <ContextRow label="status" value={session.status} />
-          <ContextRow label="mode" value={session.mode} />
-          <ContextRow label="allowed" value={session.allowed_actions.join(' / ')} />
-          <ContextRow label="pipeline" value={session.pipeline_id} />
-          <ContextRow label="project" value={session.project_id} />
-          <ContextRow label="parent" value={session.parent_session_id} />
-          <ContextRow label="attempt" value={session.attempt_no} />
-          <ContextRow label="execution_mode" value={session.execution_mode} />
-          <ContextRow label="runtime_profile" value={session.runtime_profile} />
-          <ContextRow label="runner_kind" value={session.runner_kind ?? null} />
-          <ContextRow label="execution_target" value={session.execution_target ?? null} />
-          <ContextRow label="cli_session_id" value={session.cli_session_id ?? null} />
-          <ContextRow label="cli_runner_kind" value={session.cli_runner_kind ?? null} />
-          <ContextRow label="workspace" value={session.workspace_path} />
-          <ContextRow label="container" value={session.container_id} />
-          <ContextRow label="turn_count" value={session.turn_count} />
-          <ContextRow
-            label="usage"
-            value={`in ${session.usage.input_tokens} · out ${session.usage.output_tokens} · tools ${session.usage.tool_calls} · wall ${Math.round(session.usage.wall_ms / 1000)}s`}
-          />
-          <ContextRow
-            label="budget"
-            value={
-              session.budget
-                ? `tokens ${session.budget.max_tokens ?? '∞'} · wall ${session.budget.max_wall_ms ?? '∞'}ms · tools ${session.budget.max_tool_calls ?? '∞'}`
-                : '继承 run'
-            }
-          />
-          <ContextRow label="last_event_seq" value={session.last_event_seq} />
-          <ContextRow label="created" value={formatTime(session.created_at)} />
-          <ContextRow label="closed" value={session.closed_at ? formatTime(session.closed_at) : null} />
-
-          <div className="mt-2 rounded-md border border-line bg-console-bg p-1.5 font-mono text-xs">
-            {events.length === 0 && (
-              <div className="p-1.5 text-ink-500">
-                还没有事件帧（连接建立后先收到 `snapshot`，之后是 `turn_started` / `cli.*` / `turn_finished` 等；
-                高频 `cli.*.delta` 不进此列表，直接在视口里流式渲染）。
-              </div>
-            )}
-            {events.map((frame) => (
-              <div
-                key={`${frame.seq}-${frame.at}`}
-                className="flex items-start gap-1.5 border-b border-line/40 py-0.5 last:border-0"
-              >
-                <span className="w-8 shrink-0 tabular-nums text-ink-300">#{frame.seq}</span>
-                <span className="w-32 shrink-0 truncate text-sky-300">{frame.event_type}</span>
-                <span className="min-w-0 flex-1 break-all text-ink-500">
-                  {JSON.stringify(frame.payload)}
-                </span>
-                <span className="shrink-0 text-ink-300">{frame.at.slice(11, 19)}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   )
 }

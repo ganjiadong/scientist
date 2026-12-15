@@ -256,12 +256,21 @@ export function PipelinePage({
   const [runnerHighlightRole, setRunnerHighlightRole] = useState<string | null>(null)
   const [savingRunners, setSavingRunners] = useState(false)
   const [approvalsPending, setApprovalsPending] = useState(0)
+  /** 「绑定容器终端」首次打开后保活：记录已挂载的 detail.id，切页签只隐藏不卸载 */
+  const [terminalMountId, setTerminalMountId] = useState<string | null>(null)
 
   useEffect(() => {
     if (initialRunId) {
       setRunId(initialRunId)
     }
   }, [initialRunId])
+
+  // 切换任务时卸载旧终端；当前就在终端页签则立即挂载新任务的终端
+  useEffect(() => {
+    const detailId = detail?.id ?? null
+    setTerminalMountId((current) => (current && current !== detailId ? null : current))
+    if (centerTab === 'terminal' && detailId) setTerminalMountId(detailId)
+  }, [centerTab, detail?.id])
 
   const loadRoles = useCallback(async () => {
     try {
@@ -689,6 +698,9 @@ export function PipelinePage({
             onOpenSession={onOpenSession}
             containerRequired={containerRequiredForRun}
             refreshToken={detail?.linked_session_id ?? null}
+            onContainerChanged={() => {
+              if (runId) void loadDetail(runId)
+            }}
           />
           <button
             type="button"
@@ -905,6 +917,7 @@ export function PipelinePage({
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             {centerTab === 'agent' && (
               <AgentConsolePanel
+                key={detail.id}
                 pipelineId={detail.id}
                 containerSessionId={detail.linked_session_id}
                 executionMode={detail.execution_mode}
@@ -941,8 +954,16 @@ export function PipelinePage({
               />
             )}
 
-            {centerTab === 'terminal' && (
-              <LinkedContainerTab detail={detail} onOpenSession={onOpenSession} />
+            {terminalMountId === detail.id && (
+              <div
+                key={detail.id}
+                className={cx(
+                  'flex min-h-0 min-w-0 flex-1 flex-col',
+                  centerTab !== 'terminal' && 'hidden',
+                )}
+              >
+                <LinkedContainerTab detail={detail} onOpenSession={onOpenSession} />
+              </div>
             )}
           </div>
         </>

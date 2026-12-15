@@ -37,7 +37,7 @@ test('PipelinePage：4 个平级页签 + 主区挂载 AgentConsolePanel（不回
     assert.equal(page.includes(label), true, `页面应有「${label}」页签`)
   }
   // 主区直接挂载 Agent 控制台（全宽，不再有右侧常驻栏）
-  assert.match(page, /<AgentConsolePanel\s+pipelineId=/, '主区应挂载 AgentConsolePanel 并传 pipelineId')
+  assert.match(page, /<AgentConsolePanel[\s\S]{0,120}pipelineId=/, '主区应挂载 AgentConsolePanel 并传 pipelineId')
   assert.match(page, /containerSessionId=\{detail\.linked_session_id\}/, '应传容器会话 id')
   assert.equal(page.includes('AgentConsoleAside'), false, '不应再有窄栏 AgentConsoleAside')
   assert.equal(page.includes('ModelAndPromptPanel'), false, '不应再有常驻模型面板（已收纳为弹窗）')
@@ -100,18 +100,48 @@ test('LinkedContainerTab：真 PTY 终端 + 快捷命令，无 docker exec 记�
   for (const legacy of ['docker exec', 'listSessionTasks', 'TerminalLogViewer', 'execCommand']) {
     assert.equal(src.includes(legacy), false, `不应再包含旧实现：${legacy}`)
   }
-  // 输入框初始为空 + 提交后立即清空
+  // 输入框初始为空 + 仅在发送成功时清空
   assert.match(src, /useState\(''\)/, '快捷命令输入框初始值必须为空字符串')
   assert.equal(src.includes("python train.py --mode smoke --epochs 1"), false, '不应再写死示例命令')
-  assert.match(src, /terminalRef\.current\?\.sendCommand\(cmd\)/, '提交应通过 sendCommand 写入 PTY')
-  assert.match(src, /setCmdInput\(''\)/, '提交后必须立即清空输入框')
-  assert.match(src, /inputRef\.current\?\.focus\(\)/, '提交后应把焦点交还输入区')
+  assert.match(
+    src,
+    /sendCommand\(cmd, \{ focusTerminal: false \}\)/,
+    '提交应通过 sendCommand 写入 PTY 且不抢输入框焦点',
+  )
+  assert.match(src, /const sent = .*sendCommand/, '应读取 sendCommand 的布尔返回值')
+  assert.match(src, /if \(!sent\) return\s*\n\s*setCmdInput\(''\)/, '仅在发送成功时清空输入框')
+  assert.match(
+    src,
+    /sendCommand\(cmd, \{ focusTerminal: true \}\)/,
+    '快捷命令应把焦点交给终端',
+  )
+  assert.equal(src.includes('CornerDownLeft'), false, '底部说明行应已移除（信息进 placeholder）')
   // 常用一键快捷命令
   for (const command of ['nvidia-smi', 'ls -la /workspace', 'df -h']) {
     assert.equal(src.includes(command), true, `应提供快捷命令「${command}」`)
   }
   const lines = src.split('\n').length
   assert.ok(lines < 320, `LinkedContainerTab 行数应保持精简（实际 ${lines}）`)
+})
+
+test('PipelinePage：终端页签首次打开后保活，切换任务重置挂载', () => {
+  const page = read('PipelinePage.tsx')
+  assert.equal(page.includes('terminalMountId'), true, '应记录已挂载终端的任务 id')
+  assert.match(
+    page,
+    /centerTab !== 'terminal' && 'hidden'/,
+    '切走终端页签时应隐藏而不是卸载',
+  )
+  assert.match(page, /terminalMountId === detail\.id/, '仅当前任务挂载终端')
+  assert.match(page, /<AgentConsolePanel[\s\S]{0,80}key=\{detail\.id\}/, 'AgentConsolePanel 应以任务 id 为 key')
+})
+
+test('ContainerStatusBar：容器动作成功后通知父组件刷新详情', () => {
+  const bar = read('pipeline/ContainerStatusBar.tsx')
+  assert.match(bar, /onContainerChanged\?: \(\) => void/, '应提供 onContainerChanged 回调')
+  assert.match(bar, /if \(!result\.error\) onContainerChanged\?\.\(\)/, '动作成功后应触发回调')
+  const page = read('PipelinePage.tsx')
+  assert.match(page, /onContainerChanged=\{\(\) => \{[\s\S]*?loadDetail\(runId\)/, '页面应刷新流水线详情')
 })
 
 test('FileExplorer：readOnly 向后兼容（onSave 可选，只读时隐藏写入口）', () => {
@@ -123,15 +153,25 @@ test('FileExplorer：readOnly 向后兼容（onSave 可选，只读时隐藏写�
   assert.match(src, /createOpen && !readOnly/, '只读时应隐藏新建文件表单')
   assert.match(src, /onRollback && !readOnly/, '只读时应隐藏回滚入口')
   assert.match(src, /readOnly=\{!view \|\| previewOnly\}/, '内容区在只读模式下应不可编辑')
+  assert.equal(src.includes('目录（默认 .）'), true, '目录输入框应有中文 placeholder')
+  assert.equal(src.includes('筛选（如 *.py）'), true, '通配符输入框应有中文 placeholder')
 })
 
-test('InteractiveTerminal：forwardRef 暴露 sendCommand（写入 PTY + 聚焦）', () => {
+test('InteractiveTerminal：forwardRef 暴露可返回成功状态的 sendCommand', () => {
   const src = readFile('frontend/src/components/InteractiveTerminal.tsx')
   assert.equal(src.includes('forwardRef'), true, '应使用 forwardRef 暴露命令能力')
   assert.equal(src.includes('useImperativeHandle'), true, '应使用 useImperativeHandle')
-  assert.match(src, /sendCommand\(cmd: string\)/, '句柄应暴露 sendCommand')
+  assert.match(
+    src,
+    /sendCommand: \(cmd: string, options\?: \{ focusTerminal\?: boolean \}\) => boolean/,
+    'sendCommand 应返回 boolean 并支持 focusTerminal 选项',
+  )
+  assert.match(src, /sendCommand\(cmd: string, options\?: \{ focusTerminal\?: boolean \}\)/, '实现签名应一致')
   assert.match(src, /data: `\$\{text\}\\r`/, 'sendCommand 应自动补回车')
-  assert.match(src, /termRef\.current\?\.focus\(\)/, 'sendCommand 应聚焦终端')
+  assert.match(src, /options\?\.focusTerminal !== false/, '仅在未显式禁用时聚焦终端')
+  assert.match(src, /return false/, '未连接/发送失败应返回 false')
+  assert.match(src, /return true/, '发送成功应返回 true')
+  assert.match(src, /\[notify\]/, 'useImperativeHandle 依赖应包含 notify')
   assert.match(src, /fontSize: 14/, 'xterm 字号应提升到 14')
   assert.match(src, /lineHeight: 1\.35/, 'xterm 行高应提升到 1.35')
 })

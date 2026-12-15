@@ -9,7 +9,7 @@
  * 写入 PTY（自动补 `\r`），并在提交后立即清空输入框、把焦点交还输入区。
  */
 import { useRef, useState } from 'react'
-import { ArrowUpRight, Box, CornerDownLeft, Send, Terminal as TerminalIcon } from 'lucide-react'
+import { ArrowUpRight, Box, Send, Terminal as TerminalIcon } from 'lucide-react'
 
 import type { PipelineDetailResponse } from '../../api/types'
 import InteractiveTerminal, {
@@ -42,19 +42,19 @@ export default function LinkedContainerTab({ detail, onOpenSession }: LinkedCont
   const sess = detail.linked_session
   const running = sess?.status === 'running'
 
-  /** 提交一行命令：写入 PTY 后立刻清空输入框并把焦点交还输入区 */
+  /** 提交一行命令：只有真正写入 PTY 才清空输入框，焦点保持在输入区 */
   const submitCommand = () => {
     const cmd = cmdInput.trim()
     if (!cmd) return
-    terminalRef.current?.sendCommand(cmd)
-    setCmdInput('')
+    const sent = terminalRef.current?.sendCommand(cmd, { focusTerminal: false }) ?? false
     inputRef.current?.focus()
+    if (!sent) return
+    setCmdInput('')
   }
 
-  /** 快捷命令直接执行（保留用户正在输入的内容，不覆盖草稿） */
+  /** 快捷命令直接执行（保留用户正在输入的内容，并把焦点交给终端） */
   const runQuickCommand = (cmd: string) => {
-    terminalRef.current?.sendCommand(cmd)
-    inputRef.current?.focus()
+    terminalRef.current?.sendCommand(cmd, { focusTerminal: true })
   }
 
   if (!detail.linked_session_id || !sess) {
@@ -155,7 +155,9 @@ export default function LinkedContainerTab({ detail, onOpenSession }: LinkedCont
                 submitCommand()
               }
             }}
-            placeholder={running ? '输入命令，回车发送到容器终端' : '容器运行后即可下发命令'}
+            placeholder={
+              running ? '输入命令，回车发送（发送成功后自动清空）' : '容器运行后即可下发命令'
+            }
             disabled={!running}
             spellCheck={false}
           />
@@ -170,10 +172,6 @@ export default function LinkedContainerTab({ detail, onOpenSession }: LinkedCont
             发送
           </button>
         </div>
-        <span className="inline-flex w-full items-center gap-1 text-xs text-ink-300">
-          <CornerDownLeft className="h-3 w-3" />
-          命令会直接写入容器 PTY 执行；发送后输入框立即清空，可继续输入下一条。
-        </span>
       </div>
     </div>
   )
