@@ -14,8 +14,8 @@ export default function ContextCostCard({
 }) {
   return (
       <div className="mt-1.5 rounded border border-line bg-surface/50 px-2.5 py-1.5">
-        <div className="mb-1 text-[10px] font-semibold text-ink-900">上下文与成本</div>
-        <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-ink-700 tabular-nums">
+        <div className="mb-1 text-xs font-semibold text-ink-900">上下文与成本</div>
+        <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-xs text-ink-700 tabular-nums">
           <span>估算 tokens {step.context_estimated_tokens ?? '—'}</span>
           <span>
             实际输入 {step.prompt_tokens ?? step.usage?.input_tokens ?? 0}
@@ -30,7 +30,7 @@ export default function ContextCostCard({
             {step.cost_estimated ? ' · 估算计价' : ''}
           </span>
         </div>
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 font-mono text-[9px] text-ink-500 tabular-nums">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 font-mono text-xs text-ink-500 tabular-nums">
           <span>
             run 累计 $
             {steps.reduce((sum, item) => sum + (item.cost_usd ?? 0), 0).toFixed(4)}

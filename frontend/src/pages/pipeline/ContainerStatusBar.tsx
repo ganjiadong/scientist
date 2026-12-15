@@ -1,11 +1,25 @@
 /**
- * Agent 流程页顶部的「项目 1:1 容器常驻状态条」。
+ * 「项目 1:1 容器」状态胶囊 + 轻量 Popover。
  *
- * 目的：在流水线页面就能启停/重建容器、看到 GPU 与工作区路径，不必频繁跳回独立实验工作台。
- * 当有角色配置为 `in_container` 执行、但容器未运行时给出高亮警告（严格失败语义的前置提醒）。
+ * 旧版是占满一整行的控制条；重构后只保留一个胶囊（状态点 + GPU 卡数），
+ * 点击后弹出启动/停止/重建/探测 CLI/打开工作台等操作，把主屏空间让给
+ * 「当前阶段 Agent」等核心页签。
  */
 import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, Box, Check, Copy, Loader2, Play, RotateCcw, ScanSearch, Square, ArrowUpRight } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Box,
+  Check,
+  ChevronDown,
+  Copy,
+  Loader2,
+  Play,
+  RotateCcw,
+  ScanSearch,
+  Square,
+} from 'lucide-react'
+
 import { copyToClipboard } from '../../lib/clipboard'
 import {
   getProject,
@@ -39,6 +53,12 @@ const TONE_STYLE: Record<ContainerTone, string> = {
   missing: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
 }
 
+const TONE_DOT: Record<ContainerTone, string> = {
+  running: 'bg-emerald-400',
+  stopped: 'bg-amber-400',
+  missing: 'bg-rose-400',
+}
+
 const TONE_LABEL: Record<ContainerTone, string> = {
   running: '运行中',
   stopped: '已停止',
@@ -64,6 +84,7 @@ export default function ContainerStatusBar({
   const [project, setProject] = useState<ProjectDetailResponse | null>(null)
   const [busy, setBusy] = useState<'start' | 'stop' | 'rebuild' | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [open, setOpen] = useState(false)
   /** 容器内 CLI 探测结果（用户点「探测容器 CLI」才有；切换项目/重启容器时清空） */
   const [cliProbe, setCliProbe] = useState<ProjectRunnerProbeResponse | null>(null)
   const [probing, setProbing] = useState(false)
@@ -124,7 +145,7 @@ export default function ContainerStatusBar({
       toast.push(
         ready.length > 0
           ? `容器内已就绪 ${ready.length} 个 CLI：${ready.join(' · ')}`
-          : '容器内没有发现可用的外部 CLI：先在宿主机运行 ./scripts/setup-tooling.sh，再重建/重启项目容器', 
+          : '容器内没有发现可用的外部 CLI：先在宿主机运行 ./scripts/setup-tooling.sh，再重建/重启项目容器',
         ready.length > 0 ? 'success' : 'info',
       )
     } catch (error) {
@@ -168,147 +189,197 @@ export default function ContainerStatusBar({
   }
 
   return (
-    <div
-      className={cx(
-        'card flex flex-wrap items-center gap-2 px-2.5 py-1.5',
-        warnContainerRequired && 'border-amber-500/45 bg-amber-500/10',
-      )}
-    >
-      <Box className={cx('h-3.5 w-3.5 shrink-0', tone === 'running' ? 'text-emerald-400' : 'text-ink-500')} />
-      <span className="text-[11px] font-semibold text-ink-900">项目容器</span>
-      <span className="truncate font-mono text-[10px] text-ink-500" title={project?.container_name ?? ''}>
-        {project?.container_name || '（尚未创建）'}
-      </span>
-      <span className={cx('chip !py-0 text-[10px]', TONE_STYLE[tone])}>{TONE_LABEL[tone]}</span>
-      <span
+    <div className="relative">
+      {/* 胶囊：绿点运行中 / 黄点已停止 + GPU 卡数；点击展开操作面板 */}
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
         className={cx(
-          'chip !py-0 font-mono text-[10px]',
-          gpuIds.length > 0
-            ? 'border-sky-500/35 bg-sky-500/15 text-sky-300'
-            : 'border-line bg-surface text-ink-500',
+          'inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium transition',
+          TONE_STYLE[tone],
+          open && 'ring-2 ring-sky-500/25',
         )}
-        title="容器分配的 GPU"
+        title="项目 1:1 容器：点击查看状态并执行启动/停止/重建/探测 CLI"
       >
-        {gpuIds.length > 0 ? `GPU ${gpuIds.join(',')}` : 'CPU'}
-      </span>
-      {cliProbe && cliProbe.container_running && (
+        <span className={cx('h-2 w-2 rounded-full', TONE_DOT[tone])} />
+        <Box className="h-3.5 w-3.5" />
+        容器 {TONE_LABEL[tone]}
+        <span className="font-mono text-xs opacity-80">
+          GPU {gpuIds.length > 0 ? gpuIds.length : 0}
+        </span>
+        {warnContainerRequired && <AlertTriangle className="h-3.5 w-3.5 text-amber-300" />}
+        <ChevronDown className={cx('h-3.5 w-3.5 transition', open && 'rotate-180')} />
+      </button>
+
+      {open && (
         <>
-          <span className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-ink-500">
-          <span className="text-ink-700">容器内 CLI:</span>
-          {cliProbe.items.map((item) => (
-            <span
-              key={item.kind}
-              className={cx(
-                'chip !py-0 text-[10px]',
-                item.available
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                  : 'border-line bg-surface text-ink-500',
+          <div className="fixed inset-0 z-20" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-full z-30 mt-2 w-[24rem] rounded-lg border border-line bg-panel p-3 text-sm shadow-card">
+            <div className="flex items-center gap-2">
+              <span className={cx('chip', TONE_STYLE[tone])}>
+                <span className={cx('h-1.5 w-1.5 rounded-full', TONE_DOT[tone])} />
+                {TONE_LABEL[tone]}
+              </span>
+              <span
+                className="min-w-0 flex-1 truncate font-mono text-xs text-ink-500"
+                title={project?.container_name ?? ''}
+              >
+                {project?.container_name || '（尚未创建容器）'}
+              </span>
+            </div>
+
+            <div className="mt-2 space-y-1 text-xs text-ink-500">
+              <div className="flex items-center justify-between gap-2">
+                <span>GPU</span>
+                <span className="font-mono text-ink-700">
+                  {gpuIds.length > 0 ? gpuIds.join(',') : 'CPU'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>镜像</span>
+                <span className="truncate font-mono text-ink-700" title={project?.container_spec?.image ?? ''}>
+                  {project?.container_spec?.image ?? '—'}
+                </span>
+              </div>
+              {workspacePath && (
+                <div className="flex items-center justify-between gap-2">
+                  <span>/workspace</span>
+                  <span className="truncate font-mono text-ink-700" title={workspacePath}>
+                    {workspacePath}
+                  </span>
+                </div>
               )}
-              title={item.message ?? `${item.kind}`}
-            >
-              {item.kind} {item.available ? '✓' : '✗'}
-              {item.available && item.version ? ` ${item.version.slice(0, 24)}` : ''}
-            </span>
-          ))}
-          </span>
-          {missingCli.length > 0 && (
-            <span className="flex flex-wrap items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200">
-              <span>容器内缺 {missingCli.join(' / ')}</span>
-              <code className="font-mono text-amber-100">{installHint}</code>
+            </div>
+
+            {warnContainerRequired && (
+              <div className="mt-2 flex items-start gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-200">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                当前有角色配置为容器内执行，请先启动容器。
+              </div>
+            )}
+            {loadError && (
+              <div className="mt-2 truncate text-xs text-rose-300" title={loadError}>
+                容器状态读取失败：{loadError}
+              </div>
+            )}
+
+            {cliProbe && cliProbe.container_running && (
+              <div className="mt-2 rounded border border-line bg-surface/40 p-2">
+                <div className="mb-1 text-xs font-medium text-ink-700">容器内 CLI</div>
+                <div className="flex flex-wrap gap-1">
+                  {cliProbe.items.map((item) => (
+                    <span
+                      key={item.kind}
+                      className={cx(
+                        'chip font-mono',
+                        item.available
+                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                          : 'border-line bg-surface text-ink-500',
+                      )}
+                      title={item.message ?? item.kind}
+                    >
+                      {item.kind} {item.available ? '✓' : '✗'}
+                      {item.available && item.version ? ` ${item.version.slice(0, 18)}` : ''}
+                    </span>
+                  ))}
+                </div>
+                {missingCli.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-amber-200">
+                    <span>缺少 {missingCli.join(' / ')}</span>
+                    <code className="font-mono text-amber-100">{installHint}</code>
+                    <button
+                      type="button"
+                      className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
+                      onClick={() => void copyInstallHint()}
+                      title="复制宿主机一键准备命令（所有项目共享同一份 CLI 工具链）"
+                    >
+                      {copiedHint ? (
+                        <Check className="h-3 w-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedHint ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                className="btn btn-ghost !px-1 !py-0 !text-[10px]"
-                onClick={() => void copyInstallHint()}
-                title="复制宿主机一键准备命令（在所有项目间共享同一份 CLI 工具链）"
+                className="btn !py-1.5"
+                disabled={busy !== null || tone === 'running'}
+                onClick={() => void runAction('start')}
+                title="启动本项目 1:1 容器（已停止/未创建时可用）"
               >
-                {copiedHint ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                {copiedHint ? '已复制' : '复制'}
+                {busy === 'start' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                启动
               </button>
-              <span className="text-amber-300/80">（跑完重建/重启容器即可全项目共享）</span>
-            </span>
-          )}
+              <button
+                type="button"
+                className="btn !py-1.5"
+                disabled={busy !== null || tone !== 'running'}
+                onClick={() => void runAction('stop')}
+                title="停止容器（工作区保留）"
+              >
+                {busy === 'stop' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Square className="h-3.5 w-3.5" />
+                )}
+                停止
+              </button>
+              <button
+                type="button"
+                className="btn !py-1.5"
+                disabled={busy !== null}
+                onClick={() => void runAction('rebuild')}
+                title="按项目容器配置重建（模板 / GPU / 环境变更后使用）"
+              >
+                {busy === 'rebuild' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                重建
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost !py-1.5"
+                disabled={probing || tone !== 'running'}
+                onClick={() => void runCliProbe()}
+                title="探测容器内可用的 CLI；工具链来自宿主机 .tooling 只读挂载 /opt/pf-tools"
+              >
+                {probing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ScanSearch className="h-3.5 w-3.5" />
+                )}
+                探测 CLI
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="btn mt-2 w-full justify-center !py-1.5"
+              disabled={!sessionId}
+              onClick={() => {
+                setOpen(false)
+                if (sessionId) onOpenSession(sessionId)
+              }}
+              title="打开独立实验工作台（终端 / 文件 / 任务日志）"
+            >
+              <ArrowUpRight className="h-3.5 w-3.5" />
+              打开独立工作台
+            </button>
+          </div>
         </>
       )}
-      {workspacePath && (
-        <span
-          className="hidden max-w-[22rem] truncate font-mono text-[10px] text-ink-500 lg:inline"
-          title={`/workspace ← ${workspacePath}`}
-        >
-          /workspace ← {workspacePath}
-        </span>
-      )}
-      {warnContainerRequired && (
-        <span className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
-          <AlertTriangle className="h-2.5 w-2.5" />
-          当前有角色配置为容器内执行，请先启动容器
-        </span>
-      )}
-      {loadError && (
-        <span className="truncate text-[10px] text-rose-300" title={loadError}>
-          容器状态读取失败
-        </span>
-      )}
-
-      <div className="ml-auto flex items-center gap-1.5">
-        <button
-          type="button"
-          className="btn btn-ghost !py-0.5 text-[10px]"
-          disabled={probing || tone !== 'running'}
-          onClick={() => void runCliProbe()}
-          title="探测容器内可用的 CLI（codex / claude / dsh / antigravity / 自定义）；工具链来自宿主机 .tooling 只读挂载 /opt/pf-tools"
-        >
-          {probing ? (
-            <Loader2 className="h-3 w-3 animate-spin" />
-          ) : (
-            <ScanSearch className="h-3 w-3" />
-          )}
-          探测容器 CLI
-        </button>
-        <button
-          type="button"
-          className="btn !py-0.5 text-[10px]"
-          disabled={busy !== null || tone === 'running'}
-          onClick={() => void runAction('start')}
-          title="启动本项目 1:1 容器（已停止/未创建时可用）"
-        >
-          {busy === 'start' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
-          启动
-        </button>
-        <button
-          type="button"
-          className="btn !py-0.5 text-[10px]"
-          disabled={busy !== null || tone !== 'running'}
-          onClick={() => void runAction('stop')}
-          title="停止容器（工作区保留）"
-        >
-          {busy === 'stop' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
-          停止
-        </button>
-        <button
-          type="button"
-          className="btn !py-0.5 text-[10px]"
-          disabled={busy !== null}
-          onClick={() => void runAction('rebuild')}
-          title="按项目容器配置重建（模板 / GPU / 环境变更后使用）"
-        >
-          {busy === 'rebuild' ? (
-            <Loader2 className="h-3 w-3 animate-spin" />
-          ) : (
-            <RotateCcw className="h-3 w-3" />
-          )}
-          重建
-        </button>
-        <button
-          type="button"
-          className="chip border-sky-500/35 bg-sky-500/15 font-mono text-[10px] text-sky-300 hover:bg-sky-500/25"
-          disabled={!sessionId}
-          onClick={() => sessionId && onOpenSession(sessionId)}
-          title="打开独立实验工作台（终端 / 文件 / 任务日志）"
-        >
-          <ArrowUpRight className="h-3 w-3" />
-          打开独立工作台
-        </button>
-      </div>
     </div>
   )
 }

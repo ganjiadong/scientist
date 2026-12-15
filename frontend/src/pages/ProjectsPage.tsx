@@ -235,10 +235,10 @@ function ContainerSpecEditor({
 
       {/* 1:1 容器镜像与资源 */}
       <div className="rounded-md border border-line bg-surface/50 p-2.5 space-y-2">
-        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-900">
+        <div className="flex items-center gap-1.5 text-sm font-semibold text-ink-900">
           <Boxes className="h-3.5 w-3.5 text-sky-400" />
           <span>1:1 容器镜像、资源与安全沙箱</span>
-          <span className="ml-auto font-mono text-[10px] font-normal text-ink-500">
+          <span className="ml-auto font-mono text-xs font-normal text-ink-500">
             自动挂载 /share (rw) 与 /workspace (rw)
           </span>
         </div>
@@ -247,7 +247,7 @@ function ContainerSpecEditor({
           <div className="col-span-2">
             <label className="label">Docker 镜像</label>
             <input
-              className="input font-mono text-[11px]"
+              className="input font-mono text-sm"
               value={form.image}
               onChange={(event) => onChange({ ...form, image: event.target.value })}
               placeholder="pytorch/pytorch:2.3.0-cuda12.1-cudnn8-devel"
@@ -256,7 +256,7 @@ function ContainerSpecEditor({
           <div>
             <label className="label">shm_size</label>
             <input
-              className="input font-mono text-[11px]"
+              className="input font-mono text-sm"
               value={form.shm_size}
               onChange={(event) => onChange({ ...form, shm_size: event.target.value })}
               placeholder="16g"
@@ -265,7 +265,7 @@ function ContainerSpecEditor({
           <div>
             <label className="label">mem_limit（可选）</label>
             <input
-              className="input font-mono text-[11px]"
+              className="input font-mono text-sm"
               value={form.mem_limit}
               onChange={(event) => onChange({ ...form, mem_limit: event.target.value })}
               placeholder="不限制"
@@ -276,7 +276,7 @@ function ContainerSpecEditor({
         <div>
           <label className="label">shell_prefix（环境激活前缀，可选）</label>
           <input
-            className="input font-mono text-[11px]"
+            className="input font-mono text-sm"
             value={form.shell_prefix}
             onChange={(event) => onChange({ ...form, shell_prefix: event.target.value })}
             placeholder="source /opt/conda/etc/profile.d/conda.sh && conda activate py310 && "
@@ -287,19 +287,19 @@ function ContainerSpecEditor({
         <div className="rounded border border-line bg-panel/60 p-2">
           <div className="mb-1.5 flex items-center gap-2">
             <Cpu className="h-3.5 w-3.5 text-sky-400" />
-            <span className="text-[11px] font-semibold text-ink-900">
+            <span className="text-sm font-semibold text-ink-900">
               GPU 挂载选择（留空 = 纯 CPU 模式）
             </span>
             <button
               type="button"
-              className="btn ml-auto !px-2 !py-0.5 text-[10px]"
+              className="btn ml-auto !px-2 !py-0.5 text-xs"
               onClick={() => onChange({ ...form, gpu_ids: [] })}
             >
               仅用 CPU
             </button>
           </div>
           {gpuLeases && !gpuLeases.nvidia_available ? (
-            <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+            <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-xs text-amber-200">
               未检测到 NVIDIA 显卡（{gpuLeases.probe_error ?? 'nvidia-smi 不可用'}），将以 CPU 模式运行容器。
             </div>
           ) : gpuLeases && gpuLeases.devices.length > 0 ? (
@@ -316,7 +316,7 @@ function ContainerSpecEditor({
                     disabled={disabled}
                     onClick={() => toggleGpu(dev.id)}
                     className={cx(
-                      'rounded border px-2 py-1 text-left text-[10px] transition disabled:cursor-not-allowed disabled:opacity-45',
+                      'rounded border px-2 py-1 text-left text-xs transition disabled:cursor-not-allowed disabled:opacity-45',
                       chosen
                         ? 'border-sky-400 bg-sky-500/20 text-sky-200'
                         : 'border-line bg-surface text-ink-700 hover:border-slate-600',
@@ -344,7 +344,7 @@ function ContainerSpecEditor({
                               : '空闲'}
                       </span>
                     </div>
-                    <div className="truncate text-[9px] text-ink-500">
+                    <div className="truncate text-xs text-ink-500">
                       {dev.memory_used_mb}/{dev.memory_total_mb}M · {dev.name}
                     </div>
                   </button>
@@ -352,17 +352,17 @@ function ContainerSpecEditor({
               })}
             </div>
           ) : (
-            <div className="text-[10px] text-ink-500">暂无 GPU 探测信息，可手动留空使用 CPU 模式。</div>
+            <div className="text-xs text-ink-500">暂无 GPU 探测信息，可手动留空使用 CPU 模式。</div>
           )}
         </div>
 
         {/* 网络代理 */}
         <div className="rounded border border-line bg-panel/60 p-2 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-semibold text-ink-900">容器网络代理配置</span>
+            <span className="text-sm font-semibold text-ink-900">容器网络代理配置</span>
             <button
               type="button"
-              className="btn ml-auto !px-2 !py-0.5 text-[10px]"
+              className="btn ml-auto !px-2 !py-0.5 text-xs"
               onClick={fillHostGatewayProxy}
             >
               填充宿主机网关代理 (host.docker.internal:7890)
@@ -372,7 +372,7 @@ function ContainerSpecEditor({
             <div>
               <label className="label">HTTP_PROXY</label>
               <input
-                className="input font-mono text-[10px]"
+                className="input font-mono text-xs"
                 value={form.proxy.http_proxy}
                 onChange={(e) =>
                   onChange({ ...form, proxy: { ...form.proxy, http_proxy: e.target.value } })
@@ -383,7 +383,7 @@ function ContainerSpecEditor({
             <div>
               <label className="label">HTTPS_PROXY</label>
               <input
-                className="input font-mono text-[10px]"
+                className="input font-mono text-xs"
                 value={form.proxy.https_proxy}
                 onChange={(e) =>
                   onChange({ ...form, proxy: { ...form.proxy, https_proxy: e.target.value } })
@@ -394,7 +394,7 @@ function ContainerSpecEditor({
             <div>
               <label className="label">ALL_PROXY</label>
               <input
-                className="input font-mono text-[10px]"
+                className="input font-mono text-xs"
                 value={form.proxy.all_proxy}
                 onChange={(e) =>
                   onChange({ ...form, proxy: { ...form.proxy, all_proxy: e.target.value } })
@@ -405,7 +405,7 @@ function ContainerSpecEditor({
             <div>
               <label className="label">NO_PROXY</label>
               <input
-                className="input font-mono text-[10px]"
+                className="input font-mono text-xs"
                 value={form.proxy.no_proxy}
                 onChange={(e) =>
                   onChange({ ...form, proxy: { ...form.proxy, no_proxy: e.target.value } })
@@ -796,7 +796,7 @@ export function ProjectsPage({
         <div className="flex items-center gap-2 border-b border-line px-3 py-2">
           <Boxes className="h-3.5 w-3.5 text-sky-400" />
           <span className="text-xs font-semibold text-ink-900">科研项目（1:1 容器）</span>
-          <span className="font-mono text-[11px] text-ink-500 tabular-nums">{projects.length}</span>
+          <span className="font-mono text-sm text-ink-500 tabular-nums">{projects.length}</span>
           <button
             type="button"
             className="btn ml-auto !px-1.5 !py-1"
@@ -808,7 +808,7 @@ export function ProjectsPage({
         </div>
         <div className="min-h-0 flex-1 space-y-1 overflow-auto p-1.5">
           {projects.length === 0 && (
-            <div className="p-2 text-[11px] text-ink-500">还没有项目，点击右上角 + 新建</div>
+            <div className="p-2 text-sm text-ink-500">还没有项目，点击右上角 + 新建</div>
           )}
           {projects.map((project) => {
             const gpus = project.container_spec?.gpu_ids ?? []
@@ -840,12 +840,12 @@ export function ProjectsPage({
                         : `容器状态: ${project.container_status}`
                     }
                   />
-                  <span className="truncate text-[12px] font-medium">{project.name}</span>
-                  <span className="ml-auto shrink-0 rounded border border-line bg-canvas px-1 py-0 font-mono text-[9px] text-ink-500">
+                  <span className="truncate text-sm font-medium">{project.name}</span>
+                  <span className="ml-auto shrink-0 rounded border border-line bg-canvas px-1 py-0 font-mono text-xs text-ink-500">
                     {gpus.length > 0 ? `GPU ${gpus.join(',')}` : 'CPU'}
                   </span>
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
+                <div className="mt-0.5 truncate font-mono text-xs text-ink-500">
                   {project.container_name} · {project.description || project.task_dir_path}
                 </div>
               </button>
@@ -873,15 +873,15 @@ export function ProjectsPage({
               {detail && (
                 <>
                   <StatusBadge status={detail.container_status} />
-                  <span className="chip border-line bg-surface font-mono text-[10px] text-sky-300">
+                  <span className="chip border-line bg-surface font-mono text-xs text-sky-300">
                     {detail.container_name}
                   </span>
                   {detail.config_dirty && (
-                    <span className="chip border-amber-500/45 bg-amber-500/15 text-[10px] text-amber-200">
+                    <span className="chip border-amber-500/45 bg-amber-500/15 text-xs text-amber-200">
                       配置待重建生效
                     </span>
                   )}
-                  <span className="text-[11px] text-ink-500">
+                  <span className="text-sm text-ink-500">
                     镜像 <span className="font-mono text-ink-700">{detail.container_spec.image}</span> · GPU{' '}
                     <span className="font-mono text-ink-700">
                       {detail.container_spec.gpu_ids.join(',') || 'CPU'}
@@ -990,7 +990,7 @@ export function ProjectsPage({
             </div>
 
             {detail?.config_dirty && (
-              <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+              <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                 <span>
                   该项目的容器镜像、GPU、代理或环境变量已修改，当前运行中的容器仍沿用旧参数。点击「应用配置并重建容器」即可无损保留{' '}
@@ -1008,7 +1008,7 @@ export function ProjectsPage({
             )}
 
             {error && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-[11px] text-rose-300">
+              <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-sm text-rose-300">
                 {error}
               </div>
             )}
@@ -1023,8 +1023,8 @@ export function ProjectsPage({
                       宿主机 ↔ 容器磁盘自动挂载映射
                     </span>
                   </div>
-                  <table className="w-full text-left text-[11px]">
-                    <thead className="border-b border-line bg-surface/60 text-[10px] text-ink-500">
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-line bg-surface/60 text-xs text-ink-500">
                       <tr>
                         <th className="px-3 py-1.5">容器路径</th>
                         <th className="px-2 py-1.5">权限</th>
@@ -1037,15 +1037,15 @@ export function ProjectsPage({
                           {detail.workspace.container_workspace}
                         </td>
                         <td className="px-2 py-2">
-                          <span className="chip border-emerald-500/35 bg-emerald-500/10 !py-0 font-mono text-[9px] text-emerald-300">
+                          <span className="chip border-emerald-500/35 bg-emerald-500/10 !py-0 font-mono text-xs text-emerald-300">
                             rw
                           </span>
                         </td>
                         <td className="px-3 py-2">
-                          <div className="break-all font-mono text-[10px] text-ink-900">
+                          <div className="break-all font-mono text-xs text-ink-900">
                             {detail.workspace.task_dir}
                           </div>
-                          <div className="mt-0.5 text-[10px] text-ink-500">
+                          <div className="mt-0.5 text-xs text-ink-500">
                             本项目独立 task 目录，所有阶段产出与代码均在此目录内由各 Agent 共享
                           </div>
                         </td>
@@ -1055,15 +1055,15 @@ export function ProjectsPage({
                           {detail.workspace.container_share}
                         </td>
                         <td className="px-2 py-2">
-                          <span className="chip border-emerald-500/35 bg-emerald-500/10 !py-0 font-mono text-[9px] text-emerald-300">
+                          <span className="chip border-emerald-500/35 bg-emerald-500/10 !py-0 font-mono text-xs text-emerald-300">
                             rw
                           </span>
                         </td>
                         <td className="px-3 py-2">
-                          <div className="break-all font-mono text-[10px] text-ink-900">
+                          <div className="break-all font-mono text-xs text-ink-900">
                             {detail.workspace.shared_dir}
                           </div>
-                          <div className="mt-0.5 text-[10px] text-ink-500">
+                          <div className="mt-0.5 text-xs text-ink-500">
                             跨任务共享缓存目录（HF_HOME / TORCH_HOME / datasets 自动指向 /share）
                           </div>
                         </td>
@@ -1079,25 +1079,25 @@ export function ProjectsPage({
                       外部 CLI &amp; Agent 沙箱执行规范（docker exec）
                     </span>
                   </div>
-                  <p className="text-[11px] leading-relaxed text-ink-500">
+                  <p className="text-sm leading-relaxed text-ink-500">
                     Codex CLI / Claude Code / Antigravity CLI 运行在宿主机，LLM API Key 仅存宿主机 SQLite（不注入容器）；所有 Agent 代码改动、调研脚本与训练任务均通过{' '}
                     <code className="font-mono text-sky-300">docker exec</code> 在容器{' '}
                     <code className="font-mono text-sky-300">{detail.container_name}</code> 内隔离执行。
                   </p>
                   <div className="flex items-center gap-2 rounded border border-line bg-console-bg px-2.5 py-2">
-                    <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[11px] text-emerald-300">
+                    <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-sm text-emerald-300">
                       {detail.workspace.external_cli_cmd}
                     </code>
                     <button
                       type="button"
-                      className="btn shrink-0 !px-2 !py-1 text-[10px]"
+                      className="btn shrink-0 !px-2 !py-1 text-xs"
                       onClick={copyCliCmd}
                     >
                       {copiedCli ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                       {copiedCli ? '已复制' : '复制'}
                     </button>
                   </div>
-                  <div className="flex flex-wrap gap-1.5 text-[10px]">
+                  <div className="flex flex-wrap gap-1.5 text-xs">
                     {detail.container_spec.proxy.http_proxy && (
                       <span className="chip border-line bg-surface font-mono text-ink-700">
                         HTTP_PROXY={detail.container_spec.proxy.http_proxy}
@@ -1111,7 +1111,7 @@ export function ProjectsPage({
                     {(detail.container_session?.effective_config.security_flags ?? []).map((flag) => (
                       <span
                         key={flag}
-                        className="chip border-emerald-500/30 bg-emerald-500/10 font-mono text-[9px] text-emerald-300"
+                        className="chip border-emerald-500/30 bg-emerald-500/10 font-mono text-xs text-emerald-300"
                       >
                         {flag}
                       </span>
@@ -1127,27 +1127,27 @@ export function ProjectsPage({
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <Cpu className="h-3.5 w-3.5 text-sky-400" />
                   <span className="text-xs font-semibold text-ink-900">本机 GPU 实时状态与占卡调度</span>
-                  <span className="font-mono text-[11px] text-ink-500 tabular-nums">
+                  <span className="font-mono text-sm text-ink-500 tabular-nums">
                     {(gpuLeases.devices ?? []).filter((d) => d.busy).length}/{gpuLeases.device_count ?? 0} 卡忙碌
                   </span>
                   {gpuLeases.driver_version && (
-                    <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
+                    <span className="chip border-line bg-surface font-mono text-xs text-ink-700">
                       Driver {gpuLeases.driver_version}
                     </span>
                   )}
                   {gpuLeases.cuda_version && (
-                    <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
+                    <span className="chip border-line bg-surface font-mono text-xs text-ink-700">
                       CUDA {gpuLeases.cuda_version}
                     </span>
                   )}
                 </div>
 
                 {!gpuLeases.nvidia_available ? (
-                  <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
                     未检测到可用 NVIDIA GPU 环境：{gpuLeases.probe_error ?? 'nvidia-smi 不可用'}。仍可使用 CPU 模式运行容器。
                   </div>
                 ) : (gpuLeases.devices ?? []).length === 0 ? (
-                  <div className="rounded-md border border-line bg-surface/50 px-3 py-2 text-[11px] text-ink-500">
+                  <div className="rounded-md border border-line bg-surface/50 px-3 py-2 text-sm text-ink-500">
                     nvidia-smi 未返回任何 GPU 设备。
                   </div>
                 ) : (
@@ -1170,12 +1170,12 @@ export function ProjectsPage({
                           )}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono text-[11px] font-semibold text-ink-900">
+                            <span className="font-mono text-sm font-semibold text-ink-900">
                               GPU {dev.id}
                             </span>
                             <span
                               className={cx(
-                                'font-mono text-[10px] font-medium',
+                                'font-mono text-xs font-medium',
                                 dev.busy_reason === 'platform'
                                   ? 'text-sky-300'
                                   : dev.busy_reason === 'external'
@@ -1191,12 +1191,12 @@ export function ProjectsPage({
                             </span>
                           </div>
 
-                          <div className="mt-0.5 truncate text-[10px] text-ink-500" title={dev.name}>
+                          <div className="mt-0.5 truncate text-xs text-ink-500" title={dev.name}>
                             {dev.name}
                           </div>
 
                           <div className="mt-1.5 space-y-1">
-                            <div className="flex items-center justify-between font-mono text-[10px] text-ink-700 tabular-nums">
+                            <div className="flex items-center justify-between font-mono text-xs text-ink-700 tabular-nums">
                               <span>
                                 显存 {dev.memory_used_mb}/{dev.memory_total_mb} MiB
                               </span>
@@ -1221,7 +1221,7 @@ export function ProjectsPage({
                           </div>
 
                           {dev.owner_session_id ? (
-                            <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
+                            <div className="mt-1.5 flex items-center gap-1.5 text-xs">
                               <button
                                 type="button"
                                 className="font-mono text-sky-300 hover:underline"
@@ -1240,7 +1240,7 @@ export function ProjectsPage({
                               )}
                             </div>
                           ) : dev.external_busy ? (
-                            <div className="mt-1.5 space-y-0.5 text-[10px] text-amber-200">
+                            <div className="mt-1.5 space-y-0.5 text-xs text-amber-200">
                               {dev.external_processes.length > 0 ? (
                                 dev.external_processes.slice(0, 2).map((proc) => (
                                   <div
@@ -1258,7 +1258,7 @@ export function ProjectsPage({
                               )}
                             </div>
                           ) : (
-                            <div className="mt-1.5 text-[10px] text-ink-300">可绑定至项目容器</div>
+                            <div className="mt-1.5 text-xs text-ink-300">可绑定至项目容器</div>
                           )}
                         </div>
                       )
@@ -1274,7 +1274,7 @@ export function ProjectsPage({
                 <div className="mb-2 flex items-center gap-2">
                   <Workflow className="h-3.5 w-3.5 text-sky-400" />
                   <span className="text-xs font-semibold text-ink-900">项目内 Agent 流水线任务</span>
-                  <span className="font-mono text-[10px] text-ink-500">({pipelines.length})</span>
+                  <span className="font-mono text-xs text-ink-500">({pipelines.length})</span>
                 </div>
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                   {pipelines.map((run) => (
@@ -1289,7 +1289,7 @@ export function ProjectsPage({
                         <span className="truncate text-xs font-medium text-ink-900">{run.title}</span>
                         <ArrowUpRight className="ml-auto h-3 w-3 shrink-0 text-sky-400" />
                       </div>
-                      <div className="flex items-center justify-between font-mono text-[10px] text-ink-500">
+                      <div className="flex items-center justify-between font-mono text-xs text-ink-500">
                         <span>Stage {run.current_stage}</span>
                         <span>{formatTime(run.updated_at)}</span>
                       </div>
@@ -1304,7 +1304,7 @@ export function ProjectsPage({
               <div className="mb-1.5 flex items-center gap-1.5">
                 <FolderPlus className="h-3.5 w-3.5 text-sky-400" />
                 <span className="text-xs font-semibold text-ink-900">新建研究方案</span>
-                <span className="text-[10px] text-ink-500">
+                <span className="text-xs text-ink-500">
                   方案记录挂接在当前项目的 task_dir/research/proposals 下，共享给 1:1 容器内 Agent
                 </span>
               </div>
@@ -1323,7 +1323,7 @@ export function ProjectsPage({
                 <div className="min-w-[220px] flex-1">
                   <label className="label">文档路径</label>
                   <input
-                    className="input font-mono text-[11px]"
+                    className="input font-mono text-sm"
                     placeholder="research/proposals/xxx.md"
                     value={proposalForm.doc_path}
                     onChange={(event) =>
@@ -1373,14 +1373,14 @@ export function ProjectsPage({
                   </span>
                   {group.proposal && <StatusBadge status={group.proposal.status} />}
                   {group.proposal?.doc_path && (
-                    <span className="truncate font-mono text-[10px] text-ink-500">
+                    <span className="truncate font-mono text-xs text-ink-500">
                       {group.proposal.doc_path}
                     </span>
                   )}
                   {group.proposal && (
                     <div className="ml-auto flex items-center gap-1.5">
                       <select
-                        className="input !w-28 !py-0.5 text-[11px]"
+                        className="input !w-28 !py-0.5 text-sm"
                         value={group.proposal.status}
                         onChange={(event) =>
                           void changeProposalStatus(group.proposal as ProposalView, event.target.value)
@@ -1394,7 +1394,7 @@ export function ProjectsPage({
                       </select>
                       <button
                         type="button"
-                        className="btn !px-1.5 !py-0.5 text-[10px]"
+                        className="btn !px-1.5 !py-0.5 text-xs"
                         onClick={() => openEditProposal(group.proposal as ProposalView)}
                         title="编辑方案"
                       >
@@ -1402,7 +1402,7 @@ export function ProjectsPage({
                       </button>
                       <button
                         type="button"
-                        className="btn btn-danger !px-1.5 !py-0.5 text-[10px]"
+                        className="btn btn-danger !px-1.5 !py-0.5 text-xs"
                         onClick={() => setDeleteProposalTarget(group.proposal)}
                         title="删除方案"
                       >
@@ -1413,7 +1413,7 @@ export function ProjectsPage({
                 </div>
                 <div className="grid gap-2 p-2.5 md:grid-cols-2 xl:grid-cols-3">
                   {group.sessions.length === 0 && (
-                    <div className="px-1 py-1 text-[11px] text-ink-500">
+                    <div className="px-1 py-1 text-sm text-ink-500">
                       {group.proposal ? '与项目共享同一 1:1 容器执行实验' : '暂无绑定容器'}
                     </div>
                   )}
@@ -1424,19 +1424,19 @@ export function ProjectsPage({
                     >
                       <div className="flex items-center gap-1.5">
                         <StatusBadge status={session.status} />
-                        <span className="truncate font-mono text-[10px] text-ink-500">
+                        <span className="truncate font-mono text-xs text-ink-500">
                           {session.id}
                         </span>
                         <button
                           type="button"
-                          className="btn ml-auto !px-1.5 !py-0.5 text-[10px]"
+                          className="btn ml-auto !px-1.5 !py-0.5 text-xs"
                           onClick={() => onOpenSession(session.id)}
                         >
                           工作台
                           <ArrowUpRight className="h-3 w-3" />
                         </button>
                       </div>
-                      <div className="mt-1.5 space-y-0.5 text-[10px] text-ink-700">
+                      <div className="mt-1.5 space-y-0.5 text-xs text-ink-700">
                         <div className="truncate font-mono">
                           容器名 {detail?.container_name ?? '—'} · ID {(session.container_id ?? '—').slice(0, 12)}
                         </div>
@@ -1455,7 +1455,7 @@ export function ProjectsPage({
                 <p className="label">最近时间线事件</p>
                 <div className="space-y-0.5">
                   {recentEvents.map((text, index) => (
-                    <div key={`${index}-${text}`} className="truncate font-mono text-[10px] text-ink-500">
+                    <div key={`${index}-${text}`} className="truncate font-mono text-xs text-ink-500">
                       {text}
                     </div>
                   ))}
@@ -1625,7 +1625,7 @@ export function ProjectsPage({
             <div className="font-semibold">
               即将删除项目「{detail?.name ?? projectId}」
             </div>
-            <p className="text-[11px] leading-relaxed text-rose-200/85">
+            <p className="text-sm leading-relaxed text-rose-200/85">
               删除项目将同步销毁该项目对应的 1:1 容器（{detail?.container_name}）、清空全部流水线任务、研究方案及独立任务目录{' '}
               <code className="font-mono">{detail?.task_dir_path}</code>（跨任务共享缓存目录{' '}
               <code className="font-mono">/share</code> 不受影响）。
@@ -1670,7 +1670,7 @@ export function ProjectsPage({
           <div>
             <label className="label">文档路径</label>
             <input
-              className="input font-mono text-[11px]"
+              className="input font-mono text-sm"
               value={editProposalForm.doc_path}
               onChange={(event) =>
                 setEditProposalForm({ ...editProposalForm, doc_path: event.target.value })

@@ -167,7 +167,7 @@ export default function App() {
               <p className="mt-1 text-xs leading-relaxed text-ink-500">
                 服务端已启用动态 IP 白名单过滤。{ipBlockedDetail || '当前客户端 IP 未被允许访问此控制台。'}
               </p>
-              <div className="mt-3 rounded-md border border-line bg-console-bg p-3 font-mono text-[11px] text-ink-700">
+              <div className="mt-3 rounded-md border border-line bg-console-bg p-3 font-mono text-sm text-ink-700">
                 如需放行，请在部署机器编辑存储根目录下的{' '}
                 <span className="text-sky-400">.meta/security.json</span> 添加您的 IP/CIDR 或将{' '}
                 <span className="text-sky-400">"enabled": false</span>，保存后即刻热生效，无需重启服务。

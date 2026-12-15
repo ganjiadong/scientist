@@ -21,13 +21,13 @@ export default function StepEvidencePanel({
   const gpuIds = repro && Array.isArray(repro.gpu_ids) ? (repro.gpu_ids as string[]) : []
   return (
     <details className="mt-1.5 rounded border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1.5">
-      <summary className="cursor-pointer text-[10px] font-semibold text-emerald-300">
+      <summary className="cursor-pointer text-xs font-semibold text-emerald-300">
         <ShieldCheck className="mr-1 inline h-3 w-3" />
         证据（指标台账 {metrics.length} 条）
       </summary>
       <div className="mt-1 space-y-1">
         {metrics.length === 0 ? (
-          <div className="text-[10px] text-ink-500">
+          <div className="text-xs text-ink-500">
             本步没有解析出指标：评测代码需要打印 [PF_METRIC] 或写
             artifacts/**/metrics.json。
           </div>
@@ -35,10 +35,10 @@ export default function StepEvidencePanel({
           metrics.map((metric) => (
             <div
               key={metric.metric_id}
-              className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[10px]"
+              className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-xs"
             >
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="chip !px-1 !py-0 text-[9px] border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
+                <span className="chip !px-1 !py-0 text-xs border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
                   {metric.name}
                 </span>
                 <span className="tabular-nums text-ink-900">{metric.value}</span>
@@ -51,7 +51,7 @@ export default function StepEvidencePanel({
                   {metric.source === 'stdout_marker' ? 'stdout' : 'file'}
                 </span>
               </div>
-              <div className="mt-0.5 text-[9px] text-ink-500">
+              <div className="mt-0.5 text-xs text-ink-500">
                 task={metric.source_ref} · protocol {metric.protocol_hash.slice(0, 12)} · config{' '}
                 {metric.config_hash.slice(0, 8)} · code {metric.code_git_sha.slice(0, 8) || 'n/a'} ·{' '}
                 {metric.metric_id}
@@ -60,10 +60,10 @@ export default function StepEvidencePanel({
           ))
         )}
         {spillPaths.length > 0 && (
-          <div className="text-[9px] text-ink-500">spill 日志：{spillPaths.join(', ')}</div>
+          <div className="text-xs text-ink-500">spill 日志：{spillPaths.join(', ')}</div>
         )}
         {repro ? (
-          <div className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[9px] text-ink-500">
+          <div className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-xs text-ink-500">
             <div className="text-ink-700">repro.json</div>
             <div>cmd: {String(repro.command ?? 'n/a')}</div>
             <div>
@@ -77,7 +77,7 @@ export default function StepEvidencePanel({
             </div>
           </div>
         ) : (
-          <div className="text-[9px] text-ink-500">本步没有 repro.json（未产生指标）。</div>
+          <div className="text-xs text-ink-500">本步没有 repro.json（未产生指标）。</div>
         )}
       </div>
     </details>

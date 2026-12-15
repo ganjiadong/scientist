@@ -21,11 +21,14 @@ export interface FileExplorerProps {
   hint?: string
   onList: (relDir: string, pattern: string) => Promise<FindResult>
   onView: (relPath: string) => Promise<ViewFileResult>
-  onSave: (payload: PatchPayload) => Promise<ApplyPatchResult>
+  /** 保存能力；`readOnly` 模式下可省略 */
+  onSave?: (payload: PatchPayload) => Promise<ApplyPatchResult>
   onGrep?: (pattern: string) => Promise<GrepResult>
   onSaved?: (result: ApplyPatchResult) => void
   onRollback?: (commitSha: string) => Promise<void>
   disabled?: boolean
+  /** 只读预览（跨任务共享目录 /share 等）：隐藏新建、保存、回滚，内容区不可编辑 */
+  readOnly?: boolean
 }
 
 /**
@@ -42,6 +45,7 @@ export function FileExplorer({
   onSaved,
   onRollback,
   disabled = false,
+  readOnly = false,
 }: FileExplorerProps) {
   const [relDir, setRelDir] = useState('.')
   const [pattern, setPattern] = useState('*')
@@ -128,7 +132,7 @@ export function FileExplorer({
   }
 
   const save = async () => {
-    if (!selected || !view) return
+    if (!selected || !view || !onSave || readOnly) return
     setSaving(true)
     setError(null)
     try {
@@ -152,7 +156,7 @@ export function FileExplorer({
   /** 回滚整个 /workspace 到某个 git 快照（相当于原时间线的 file_patched 回滚）。 */
   const rollbackTo = async (commitSha: string) => {
     const sha = commitSha.trim()
-    if (!onRollback || !sha) return
+    if (!onRollback || !sha || readOnly) return
     setRolling(true)
     setError(null)
     try {
@@ -170,7 +174,7 @@ export function FileExplorer({
 
   const create = async () => {
     const relPath = createPath.trim()
-    if (!relPath) return
+    if (!relPath || !onSave || readOnly) return
     setSaving(true)
     setError(null)
     try {
@@ -194,14 +198,16 @@ export function FileExplorer({
   }
 
   const dirty = view !== null && draft !== original
-  const readOnly = view ? view.truncated : false
+  /** 单文件超出查看上限时只能预览（与 readOnly 模式叠加） */
+  const truncatedPreview = view ? view.truncated : false
+  const previewOnly = readOnly || truncatedPreview
 
   return (
     <div className="flex h-full min-h-0 gap-2">
       {/* 左：文件树 + 检索 */}
       <div className="flex w-64 shrink-0 flex-col gap-2">
         <div className="card p-2">
-          <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-ink-700">
+          <div className="mb-1 flex items-center gap-1 text-sm font-medium text-ink-700">
             <FolderTree className="h-3.5 w-3.5" />
             <span className="truncate" title={rootLabel}>
               {rootLabel}
@@ -209,14 +215,14 @@ export function FileExplorer({
           </div>
           <div className="flex gap-1">
             <input
-              className="input !py-1 font-mono text-[11px]"
+              className="input !py-1 font-mono text-sm"
               value={relDir}
               onChange={(event) => setRelDir(event.target.value)}
               placeholder="."
               title="相对目录"
             />
             <input
-              className="input !w-20 !py-1 font-mono text-[11px]"
+              className="input !w-20 !py-1 font-mono text-sm"
               value={pattern}
               onChange={(event) => setPattern(event.target.value)}
               placeholder="*"
@@ -224,31 +230,33 @@ export function FileExplorer({
             />
             <button
               type="button"
-              className="btn !px-1.5 !py-1"
+              className="btn !px-2 !py-1"
               onClick={() => void refresh()}
               disabled={disabled || listing}
               aria-label="刷新目录"
             >
-              <RefreshCw className={cx('h-3 w-3', listing && 'animate-spin')} />
+              <RefreshCw className={cx('h-3.5 w-3.5', listing && 'animate-spin')} />
             </button>
-            <button
-              type="button"
-              className="btn !px-1.5 !py-1"
-              onClick={() => setCreateOpen(true)}
-              disabled={disabled}
-              aria-label="新建文件"
-            >
-              <FilePlus2 className="h-3 w-3" />
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                className="btn !px-2 !py-1"
+                onClick={() => setCreateOpen(true)}
+                disabled={disabled}
+                aria-label="新建文件"
+              >
+                <FilePlus2 className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
-          {hint && <p className="mt-1 text-[10px] leading-snug text-ink-500">{hint}</p>}
+          {hint && <p className="mt-1 text-xs leading-snug text-ink-500">{hint}</p>}
         </div>
 
         <div className="card min-h-0 flex-1 overflow-auto p-1">
-          {disabled && <div className="p-2 text-[11px] text-ink-500">当前上下文不可用</div>}
-          {!disabled && !entries && <div className="p-2 text-[11px] text-ink-500">加载中…</div>}
+          {disabled && <div className="p-2 text-sm text-ink-500">当前上下文不可用</div>}
+          {!disabled && !entries && <div className="p-2 text-sm text-ink-500">加载中…</div>}
           {entries && entries.entries.length === 0 && (
-            <div className="p-2 text-[11px] text-ink-500">目录为空</div>
+            <div className="p-2 text-sm text-ink-500">目录为空</div>
           )}
           {entries?.entries.map((entry) => (
             <button
@@ -256,7 +264,7 @@ export function FileExplorer({
               type="button"
               onClick={() => void openFile(entry.path)}
               className={cx(
-                'flex w-full items-center gap-1 truncate rounded px-1.5 py-1 text-left font-mono text-[11px] transition',
+                'flex w-full items-center gap-1 truncate rounded px-1.5 py-1 text-left font-mono text-sm transition',
                 selected === entry.path
                   ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/30'
                   : 'text-ink-700 hover:bg-surface',
@@ -266,7 +274,7 @@ export function FileExplorer({
               <span className="truncate">{entry.path}</span>
               <span
                 className={cx(
-                  'ml-auto shrink-0 text-[10px]',
+                  'ml-auto shrink-0 text-xs',
                   selected === entry.path ? 'text-sky-300/70' : 'text-ink-300',
                 )}
               >
@@ -275,7 +283,7 @@ export function FileExplorer({
             </button>
           ))}
           {entries?.truncated && (
-            <div className="px-1.5 py-1 text-[10px] text-amber-400">结果已截断</div>
+            <div className="px-1.5 py-1 text-xs text-amber-400">结果已截断</div>
           )}
         </div>
 
@@ -283,11 +291,11 @@ export function FileExplorer({
           <div className="card p-2">
             <div className="mb-1 flex items-center gap-1">
               <Search className="h-3.5 w-3.5 text-ink-500" />
-              <span className="text-[11px] font-medium text-ink-700">全文检索</span>
+              <span className="text-sm font-medium text-ink-700">全文检索</span>
             </div>
             <div className="flex gap-1">
               <input
-                className="input !py-1 font-mono text-[11px]"
+                className="input !py-1 font-mono text-sm"
                 value={grepPattern}
                 onChange={(event) => setGrepPattern(event.target.value)}
                 onKeyDown={(event) => {
@@ -307,13 +315,13 @@ export function FileExplorer({
             {grep && (
               <div className="mt-1 max-h-40 overflow-auto rounded border border-line">
                 {grep.matches.length === 0 && (
-                  <div className="px-1.5 py-1 text-[10px] text-ink-500">无命中</div>
+                  <div className="px-1.5 py-1 text-xs text-ink-500">无命中</div>
                 )}
                 {grep.matches.map((match) => (
                   <button
                     key={`${match.path}-${match.line_number}-${match.text.slice(0, 8)}`}
                     type="button"
-                    className="block w-full truncate px-1.5 py-0.5 text-left font-mono text-[10px] text-ink-700 hover:bg-canvas"
+                    className="block w-full truncate px-1.5 py-0.5 text-left font-mono text-xs text-ink-700 hover:bg-canvas"
                     onClick={() => void openFile(match.path)}
                     title={`${match.path}:${match.line_number}`}
                   >
@@ -323,7 +331,7 @@ export function FileExplorer({
                     {match.text.trim()}
                   </button>
                 ))}
-                <div className="px-1.5 py-0.5 text-[10px] text-ink-300">引擎 {grep.engine}</div>
+                <div className="px-1.5 py-0.5 text-xs text-ink-300">引擎 {grep.engine}</div>
               </div>
             )}
           </div>
@@ -332,36 +340,43 @@ export function FileExplorer({
 
       {/* 右：查看 / 编辑 */}
       <div className="flex min-w-0 flex-1 flex-col gap-2">
-        <div className="card flex items-center gap-2 px-2 py-1.5">
-          <span className="truncate font-mono text-[11px] text-ink-700" title={selected ?? ''}>
+        <div className="card flex items-center gap-2 px-3 py-2">
+          <span className="truncate font-mono text-sm text-ink-700" title={selected ?? ''}>
             {selected ?? '未选择文件'}
           </span>
-          {view && (
-            <span className="shrink-0 text-[10px] text-ink-500">
-              {view.total_lines} 行 · {formatBytes(view.size_bytes)}
-              {readOnly ? ' · 只读（超出单次查看上限）' : ''}
+          {readOnly && (
+            <span className="chip shrink-0 border-amber-500/40 bg-amber-500/15 text-amber-200">
+              只读预览
             </span>
           )}
-          <div className="ml-auto flex items-center gap-1">
-            {dirty && <span className="text-[10px] text-amber-400">未保存</span>}
-            <button
-              type="button"
-              className="btn btn-primary !py-1"
-              disabled={!view || !dirty || saving || readOnly}
-              onClick={() => void save()}
-            >
-              <Save className={cx('h-3 w-3', saving && 'animate-pulse')} />
-              保存
-            </button>
+          {view && (
+            <span className="shrink-0 text-xs text-ink-500">
+              {view.total_lines} 行 · {formatBytes(view.size_bytes)}
+              {truncatedPreview ? ' · 只读（超出单次查看上限）' : ''}
+            </span>
+          )}
+          <div className="ml-auto flex items-center gap-2">
+            {dirty && !readOnly && <span className="text-xs text-amber-400">未保存</span>}
+            {!readOnly && onSave && (
+              <button
+                type="button"
+                className="btn btn-primary !py-1.5"
+                disabled={!view || !dirty || saving || truncatedPreview}
+                onClick={() => void save()}
+              >
+                <Save className={cx('h-3.5 w-3.5', saving && 'animate-pulse')} />
+                保存
+              </button>
+            )}
           </div>
         </div>
 
-        {onRollback && (
+        {onRollback && !readOnly && (
           <div className="card flex flex-wrap items-center gap-1 px-2 py-1.5">
             <GitCommitHorizontal className="h-3.5 w-3.5 text-ink-500" />
-            <span className="text-[11px] font-medium text-ink-700">回滚 /workspace</span>
+            <span className="text-sm font-medium text-ink-700">回滚 /workspace</span>
             <input
-              className="input !w-44 !py-0.5 font-mono text-[10px]"
+              className="input !w-44 !py-0.5 font-mono text-xs"
               value={manualSha}
               onChange={(event) => setManualSha(event.target.value)}
               placeholder="commit sha"
@@ -377,7 +392,7 @@ export function FileExplorer({
               回滚到此快照
             </button>
             {lastSave?.commit_sha && (
-              <span className="text-[10px] text-ink-500">
+              <span className="text-xs text-ink-500">
                 最近保存快照{' '}
                 <code className="font-mono text-sky-300">{lastSave.commit_sha.slice(0, 10)}</code>
               </span>
@@ -385,7 +400,7 @@ export function FileExplorer({
           </div>
         )}
 
-        {onRollback && lastSave?.commit_sha && (
+        {onRollback && !readOnly && lastSave?.commit_sha && (
           <DiffCard
             path={lastSave.path}
             diff={lastSave.diff}
@@ -396,16 +411,16 @@ export function FileExplorer({
         )}
 
         {error && (
-          <div className="flex items-start gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1.5 text-[11px] text-rose-300">
+          <div className="flex items-start gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1.5 text-sm text-rose-300">
             <X className="mt-0.5 h-3 w-3 shrink-0" />
             <span className="whitespace-pre-wrap break-words">{error}</span>
           </div>
         )}
 
-        {createOpen && (
+        {createOpen && !readOnly && (
           <div className="card space-y-1 px-2 py-2">
             <div className="flex items-center gap-1">
-              <span className="text-[11px] font-medium text-ink-700">新建文件</span>
+              <span className="text-sm font-medium text-ink-700">新建文件</span>
               <button
                 type="button"
                 className="btn btn-ghost ml-auto !px-1 !py-0.5"
@@ -415,13 +430,13 @@ export function FileExplorer({
               </button>
             </div>
             <input
-              className="input font-mono text-[11px]"
+              className="input font-mono text-sm"
               placeholder="相对路径，如 notes/idea.md"
               value={createPath}
               onChange={(event) => setCreatePath(event.target.value)}
             />
             <textarea
-              className="input h-24 resize-y font-mono text-[11px]"
+              className="input h-24 resize-y font-mono text-sm"
               placeholder="初始内容（可留空）"
               value={createBody}
               onChange={(event) => setCreateBody(event.target.value)}
@@ -441,11 +456,11 @@ export function FileExplorer({
 
         <div className="card min-h-0 flex-1 overflow-hidden">
           <textarea
-            className="h-full w-full resize-none border-0 bg-console-bg p-3 font-mono text-[11px] leading-[1.6] text-ink-900 outline-none placeholder:text-ink-300"
+            className="h-full w-full resize-none border-0 bg-console-bg p-3 font-mono text-sm leading-[1.6] text-ink-900 outline-none placeholder:text-ink-300"
             spellCheck={false}
             value={draft}
-            placeholder="从左侧选择一个文件查看/编辑"
-            readOnly={!view || readOnly}
+            placeholder={readOnly ? '从左侧选择一个文件查看（只读）' : '从左侧选择一个文件查看/编辑'}
+            readOnly={!view || previewOnly}
             onChange={(event) => setDraft(event.target.value)}
           />
         </div>

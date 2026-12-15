@@ -109,10 +109,10 @@ function RunnerProbeCard({ probe }: { probe: AgentRunnerProbeView }) {
         ) : (
           <XCircle className="h-3 w-3 shrink-0 text-slate-500" />
         )}
-        <span className="truncate text-[11px] font-semibold text-ink-900">{probe.display_name}</span>
+        <span className="truncate text-sm font-semibold text-ink-900">{probe.display_name}</span>
         <span
           className={cx(
-            'ml-auto shrink-0 rounded border px-1 py-0 text-[9px]',
+            'ml-auto shrink-0 rounded border px-1 py-0 text-xs',
             probe.available
               ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
               : 'border-slate-500/40 bg-slate-500/15 text-slate-300',
@@ -121,7 +121,7 @@ function RunnerProbeCard({ probe }: { probe: AgentRunnerProbeView }) {
           {probe.available ? '可用' : '未安装'}
         </span>
       </div>
-      <div className="mt-1 truncate font-mono text-[10px] text-ink-500" title={probe.binary ?? '未找到二进制'}>
+      <div className="mt-1 truncate font-mono text-xs text-ink-500" title={probe.binary ?? '未找到二进制'}>
         {probe.binary ?? '—'}
         {probe.version ? ` · v${probe.version}` : ''}
       </div>
@@ -130,7 +130,7 @@ function RunnerProbeCard({ probe }: { probe: AgentRunnerProbeView }) {
           {tags.map((tag) => (
             <span
               key={tag}
-              className="rounded border border-line bg-surface px-1 py-0 text-[9px] text-ink-700"
+              className="rounded border border-line bg-surface px-1 py-0 text-xs text-ink-700"
             >
               {tag}
             </span>
@@ -138,7 +138,7 @@ function RunnerProbeCard({ probe }: { probe: AgentRunnerProbeView }) {
         </div>
       )}
       {probe.message && (
-        <div className="mt-1 line-clamp-2 text-[10px] leading-tight text-amber-300/90" title={probe.message}>
+        <div className="mt-1 line-clamp-2 text-xs leading-tight text-amber-300/90" title={probe.message}>
           {probe.message}
         </div>
       )}
@@ -277,12 +277,12 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <Terminal className="h-3.5 w-3.5 text-sky-400" />
           <span className="text-xs font-semibold text-ink-900">CLI 运行时探测</span>
-          <span className="font-mono text-[10px] text-ink-500">
+          <span className="font-mono text-xs text-ink-500">
             {availableCount}/{probes.length || 6} 可用
           </span>
           {config?.env_default && (
             <span
-              className="chip border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-200"
+              className="chip border-amber-500/40 bg-amber-500/15 text-xs text-amber-200"
               title="环境变量覆盖了全局默认槽位（优先于配置中心保存的值）"
             >
               <AlertTriangle className="h-2.5 w-2.5" />
@@ -291,7 +291,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
           )}
           <button
             type="button"
-            className="btn ml-auto !py-1 text-[11px]"
+            className="btn ml-auto !py-1 text-sm"
             onClick={() => void reprobe()}
             disabled={probing || loading}
           >
@@ -304,12 +304,12 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
             <RunnerProbeCard key={probe.kind} probe={probe} />
           ))}
           {probes.length === 0 && (
-            <div className="col-span-3 py-4 text-center text-[11px] text-ink-500">
+            <div className="col-span-3 py-4 text-center text-sm text-ink-500">
               {loading ? '正在探测本机 CLI…' : '暂无探测结果，点击「重新探测」'}
             </div>
           )}
         </div>
-        <div className="mt-2 text-[10px] leading-tight text-ink-500">
+        <div className="mt-2 text-xs leading-tight text-ink-500">
           外部 CLI 使用本项目配置的 LLM 端点：临时环境只作用于该步骤子进程，不会写入宿主机
           <span className="font-mono"> ~/.codex </span>/
           <span className="font-mono">~/.claude</span>；本地模型可留空 API Key（自动注入占位值）。
@@ -321,11 +321,11 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <Cpu className="h-3.5 w-3.5 text-sky-400" />
           <span className="text-xs font-semibold text-ink-900">全局默认 Runner</span>
-          <span className="text-[10px] text-ink-500">
+          <span className="text-xs text-ink-500">
             未单独配置的分组 / 角色都用这一档；默认 Codex（CLI-Only，所有 Agent 都跑外部 CLI）
           </span>
           {defaultProbe && !defaultProbe.available && (
-            <span className="chip border-amber-500/45 bg-amber-500/15 text-[10px] text-amber-200">
+            <span className="chip border-amber-500/45 bg-amber-500/15 text-xs text-amber-200">
               <AlertTriangle className="h-2.5 w-2.5" />
               该 CLI 未安装，执行时会显式失败并给出安装指引（不会静默降级）
             </span>
@@ -336,7 +336,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
           <div>
             <label className="label">执行引擎 kind</label>
             <select
-              className="input !py-1 font-mono text-[11px]"
+              className="input !py-1 font-mono text-sm"
               value={defaultDraft.kind}
               onChange={(event) => patchDefault({ kind: event.target.value as AgentRunnerKindView })}
             >
@@ -346,14 +346,14 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
                 </option>
               ))}
             </select>
-            <div className="mt-0.5 text-[10px] leading-tight text-ink-500">
+            <div className="mt-0.5 text-xs leading-tight text-ink-500">
               {RUNNER_KIND_OPTIONS.find((option) => option.kind === defaultDraft.kind)?.hint ?? ''}
             </div>
           </div>
           <div>
             <label className="label">执行位置 execution_target</label>
             <select
-              className="input !py-1 font-mono text-[11px]"
+              className="input !py-1 font-mono text-sm"
               value={defaultDraft.execution_target ?? 'host_workspace'}
               onChange={(event) =>
                 patchDefault({
@@ -367,7 +367,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
                 </option>
               ))}
             </select>
-            <div className="mt-0.5 text-[10px] leading-tight text-ink-500">
+            <div className="mt-0.5 text-xs leading-tight text-ink-500">
               {targetInContainer
                 ? '项目 1:1 容器内执行；本地回环端点会自动改写为 host.docker.internal'
                 : '直接在当前宿主机工作区执行'}
@@ -376,7 +376,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
           <div>
             <label className="label">沙箱 sandbox</label>
             <select
-              className="input !py-1 font-mono text-[11px]"
+              className="input !py-1 font-mono text-sm"
               value={defaultDraft.sandbox ?? ''}
               onChange={(event) => {
                 const value = event.target.value as AgentRunnerSandboxView | ''
@@ -389,7 +389,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
                 </option>
               ))}
             </select>
-            <div className="mt-0.5 text-[10px] leading-tight text-ink-500">
+            <div className="mt-0.5 text-xs leading-tight text-ink-500">
               只读角色始终按 read_only 执行，不受这里影响
             </div>
           </div>
@@ -400,13 +400,13 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
           open={advancedOpen}
           onToggle={(event) => setAdvancedOpen((event.target as HTMLDetailsElement).open)}
         >
-          <summary className="cursor-pointer text-[11px] font-semibold text-ink-900">高级 CLI 参数</summary>
+          <summary className="cursor-pointer text-sm font-semibold text-ink-900">高级 CLI 参数</summary>
           <div className="mt-2 space-y-2">
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="label">自定义可执行路径 binary（可选）</label>
                 <input
-                  className="input font-mono text-[11px]"
+                  className="input font-mono text-sm"
                   value={defaultDraft.binary ?? ''}
                   onChange={(event) => patchDefault({ binary: event.target.value })}
                   placeholder="留空 = 使用默认命令名（claude / codex / dsh / antigravity）"
@@ -415,7 +415,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
               <div>
                 <label className="label">附加命令行参数 extra_args（空格分隔，可加引号）</label>
                 <input
-                  className="input font-mono text-[11px]"
+                  className="input font-mono text-sm"
                   value={extraArgsText}
                   onChange={(event) => setExtraArgsText(event.target.value)}
                   placeholder="--no-telemetry --max-turns 8"
@@ -426,17 +426,17 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
               <div>
                 <label className="label">命令模板 command_template（custom_cli 必填）</label>
                 <textarea
-                  className="input h-16 resize-y font-mono text-[11px]"
+                  className="input h-16 resize-y font-mono text-sm"
                   value={defaultDraft.command_template ?? ''}
                   onChange={(event) => patchDefault({ command_template: event.target.value })}
                   placeholder="my-agent --prompt {{prompt_file}} --out {{output_file}} --model {{model}}"
                 />
-                <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-ink-500">
+                <div className="mt-1 flex flex-wrap items-center gap-1 text-xs text-ink-500">
                   可用占位符：
                   {COMMAND_TEMPLATE_PLACEHOLDERS.map((placeholder) => (
                     <span
                       key={placeholder}
-                      className="rounded border border-line bg-surface px-1 py-0 font-mono text-[10px] text-ink-700"
+                      className="rounded border border-line bg-surface px-1 py-0 font-mono text-xs text-ink-700"
                     >
                       {placeholder}
                     </span>
@@ -461,7 +461,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
       <div className="card p-3">
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-ink-900">按能力分组批量配置</span>
-          <span className="text-[10px] text-ink-500">
+          <span className="text-xs text-ink-500">
             「继承全局默认」= 该分组不单独指定；覆盖只影响该分组内的角色
           </span>
         </div>
@@ -474,11 +474,11 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
                 className="flex flex-wrap items-end gap-2 rounded border border-line bg-panel px-2.5 py-1.5"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="text-[11px] font-semibold text-ink-900">{group.label}</div>
-                  <div className="truncate text-[10px] text-ink-500">{group.hint}</div>
+                  <div className="text-sm font-semibold text-ink-900">{group.label}</div>
+                  <div className="truncate text-xs text-ink-500">{group.hint}</div>
                 </div>
                 <select
-                  className="input !w-44 !py-1 font-mono text-[10px]"
+                  className="input !w-44 !py-1 font-mono text-xs"
                   value={draft?.kind ?? ''}
                   onChange={(event) => {
                     const value = event.target.value
@@ -498,7 +498,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
                   ))}
                 </select>
                 <select
-                  className="input !w-32 !py-1 font-mono text-[10px]"
+                  className="input !w-32 !py-1 font-mono text-xs"
                   disabled={!draft}
                   value={draft?.execution_target ?? 'host_workspace'}
                   onChange={(event) =>
@@ -520,7 +520,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
                   ))}
                 </select>
                 <select
-                  className="input !w-40 !py-1 font-mono text-[10px]"
+                  className="input !w-40 !py-1 font-mono text-xs"
                   disabled={!draft}
                   value={draft?.sandbox ?? ''}
                   onChange={(event) => {
@@ -541,7 +541,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
                 </select>
                 <span
                   className={cx(
-                    'rounded border px-1.5 py-0.5 text-[9px]',
+                    'rounded border px-1.5 py-0.5 text-xs',
                     draft
                       ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
                       : 'border-line bg-surface text-ink-500',
@@ -559,7 +559,7 @@ export default function RunnerConfigPanel({ toast, onConfigChanged }: RunnerConf
 
       {/* 底部操作 */}
       <div className="card flex flex-wrap items-center gap-2 p-2.5">
-        <span className="text-[10px] text-ink-500">
+        <span className="text-xs text-ink-500">
           保存后立即对后续步骤生效；运行中的流水线可用 `PATCH /api/v1/pipelines/:runId/agent-models`
           单独覆盖。
         </span>

@@ -60,16 +60,16 @@ export function AppHeader({
             className="h-7 w-7 shrink-0 rounded-md border border-line object-cover"
           />
         ) : (
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-sky-400/40 bg-sky-500/15 font-mono text-[11px] font-bold text-sky-300">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-sky-400/40 bg-sky-500/15 font-mono text-sm font-bold text-sky-300">
             PF
           </span>
         )}
         <span className="text-sm font-semibold tracking-tight text-ink-900">Paper Factory</span>
-        <span className="hidden text-[11px] text-ink-500 xl:inline">科研实验工厂</span>
+        <span className="hidden text-sm text-ink-500 xl:inline">科研实验工厂</span>
       </div>
 
       <div className="ml-1 flex items-center gap-1.5">
-        <span className="text-[11px] text-ink-500">项目</span>
+        <span className="text-sm text-ink-500">项目</span>
         <select
           className="input !w-48 !py-1"
           value={projectId ?? ''}
@@ -101,7 +101,7 @@ export function AppHeader({
         })}
       </nav>
 
-      <div className="ml-auto flex items-center gap-2 text-[11px]">
+      <div className="ml-auto flex items-center gap-2 text-sm">
         <button
           type="button"
           onClick={() => onSelectView('config')}
@@ -145,7 +145,7 @@ export function AppHeader({
 
         {health && !health.docker_available && (
           <span
-            className="hidden rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 font-mono text-[10px] text-rose-300 md:inline"
+            className="hidden rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 font-mono text-xs text-rose-300 md:inline"
             title={health.docker_error ?? 'Docker Engine 不可用'}
           >
             Docker 离线
@@ -154,7 +154,7 @@ export function AppHeader({
 
         {clientIp && (
           <span
-            className="hidden font-mono text-[11px] text-ink-500 lg:inline"
+            className="hidden font-mono text-sm text-ink-500 lg:inline"
             title="当前访问来源 IP"
           >
             {clientIp}

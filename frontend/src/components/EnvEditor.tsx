@@ -92,7 +92,7 @@ export function EnvEditor({
           {secret && (
             <button
               type="button"
-              className="btn btn-ghost !px-1.5 !py-0.5 text-[11px]"
+              className="btn btn-ghost !px-1.5 !py-0.5 text-sm"
               onClick={() => setReveal((value) => !value)}
             >
               {reveal ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
@@ -102,25 +102,25 @@ export function EnvEditor({
           {pasteBlock && (
             <button
               type="button"
-              className="btn btn-ghost !px-1.5 !py-0.5 text-[11px]"
+              className="btn btn-ghost !px-1.5 !py-0.5 text-sm"
               onClick={() => setShowBulk((value) => !value)}
             >
               <ClipboardPaste className="h-3 w-3" />
               粘贴 .env
             </button>
           )}
-          <button type="button" className="btn btn-ghost !px-1.5 !py-0.5 text-[11px]" onClick={addRow}>
+          <button type="button" className="btn btn-ghost !px-1.5 !py-0.5 text-sm" onClick={addRow}>
             <Plus className="h-3 w-3" />
             添加
           </button>
         </div>
       </div>
-      {hint && <p className="mb-1 text-[11px] text-ink-500">{hint}</p>}
+      {hint && <p className="mb-1 text-sm text-ink-500">{hint}</p>}
 
       {showBulk && (
         <div className="mb-2 rounded-md border border-line bg-canvas p-2">
           <textarea
-            className="input h-24 resize-y font-mono text-[11px]"
+            className="input h-24 resize-y font-mono text-sm"
             placeholder={'HF_TOKEN=hf_xxx\nCUDA_VISIBLE_DEVICES=0'}
             value={bulk}
             onChange={(event) => setBulk(event.target.value)}
@@ -138,20 +138,20 @@ export function EnvEditor({
 
       <div className="space-y-1">
         {rows.length === 0 && (
-          <div className="rounded-md border border-dashed border-line px-2 py-1.5 text-[11px] text-ink-500">
+          <div className="rounded-md border border-dashed border-line px-2 py-1.5 text-sm text-ink-500">
             暂无条目
           </div>
         )}
         {rows.map((row, index) => (
           <div key={`${index}-${row.key}`} className="flex items-center gap-1">
             <input
-              className={cx('input !w-2/5 font-mono text-[11px]')}
+              className={cx('input !w-2/5 font-mono text-sm')}
               placeholder="KEY"
               value={row.key}
               onChange={(event) => updateRow(index, { key: event.target.value })}
             />
             <input
-              className="input flex-1 font-mono text-[11px]"
+              className="input flex-1 font-mono text-sm"
               placeholder="VALUE"
               type={secret && !reveal ? 'password' : 'text'}
               value={row.value}

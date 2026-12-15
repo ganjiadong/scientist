@@ -168,7 +168,7 @@ export default function PipelineCreateModal({
         <div>
           <div className="mb-1 flex flex-wrap items-center gap-2">
             <label className="label !mb-0">科研规模预设</label>
-            <span className="text-[10px] text-ink-500">
+            <span className="text-xs text-ink-500">
               选定后仍可在下方「高级预算参数」逐项微调
             </span>
           </div>
@@ -191,8 +191,8 @@ export default function PipelineCreateModal({
                     <Sparkles className={cx('h-3.5 w-3.5', active ? 'text-sky-300' : 'text-ink-500')} />
                     {preset.label}
                   </div>
-                  <div className="mt-1 text-[10px] leading-relaxed text-ink-500">{preset.hint}</div>
-                  <div className="mt-1 font-mono text-[10px] text-ink-500">{preset.badge}</div>
+                  <div className="mt-1 text-xs leading-relaxed text-ink-500">{preset.hint}</div>
+                  <div className="mt-1 font-mono text-xs text-ink-500">{preset.badge}</div>
                 </button>
               )
             })}
@@ -217,7 +217,7 @@ export default function PipelineCreateModal({
                 <MessageSquare className="h-3.5 w-3.5 text-amber-400" />
                 手动审阅对话模式（Manual）
               </div>
-              <div className="mt-1 text-[10px] leading-relaxed text-ink-500">
+              <div className="mt-1 text-xs leading-relaxed text-ink-500">
                 Agent 内部流程全自动完成；每个 Agent 完成产出后暂停，支持您与其多轮追问、修订产出，满意后手动放行下一 Agent。
               </div>
             </button>
@@ -236,7 +236,7 @@ export default function PipelineCreateModal({
                 <Play className="h-3.5 w-3.5 text-sky-400" />
                 全自动模式（Auto）
               </div>
-              <div className="mt-1 text-[10px] leading-relaxed text-ink-500">
+              <div className="mt-1 text-xs leading-relaxed text-ink-500">
                 Agent 内部与 Agent 之间全部自动推进，从研究构思、编码实验、消融对比一路直达 Stage 6 CoE 审计报告。
               </div>
             </button>
@@ -251,16 +251,16 @@ export default function PipelineCreateModal({
               1:1 项目沙箱容器自动绑定（docker exec）
             </span>
             {projectDetail && (
-              <span className="ml-auto chip border-line bg-surface font-mono text-[10px] text-sky-300">
+              <span className="ml-auto chip border-line bg-surface font-mono text-xs text-sky-300">
                 {projectDetail.container_name} · {projectDetail.container_status}
               </span>
             )}
           </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-ink-500">
+          <p className="mt-1 text-sm leading-relaxed text-ink-500">
             本流水线所有 Stage（Stage 1~6）的调研脚本、代码补丁、训练与消融实验均自动执行在所属项目的 1:1 隔离容器中；若容器当前处于停止状态，启动流水线时将自动拉起容器。
           </p>
           {projectDetail && (
-            <div className="mt-2 grid grid-cols-2 gap-2 rounded border border-line bg-panel/80 px-2.5 py-2 font-mono text-[10px] text-ink-700">
+            <div className="mt-2 grid grid-cols-2 gap-2 rounded border border-line bg-panel/80 px-2.5 py-2 font-mono text-xs text-ink-700">
               <div className="truncate">镜像：{projectDetail.container_spec.image}</div>
               <div>GPU：{projectDetail.container_spec.gpu_ids.join(',') || 'CPU'}</div>
               <div className="truncate" title={projectDetail.workspace.task_dir}>
@@ -275,14 +275,14 @@ export default function PipelineCreateModal({
 
         {/* 本次流水线的 CLI Runner 覆盖 */}
         <details className="rounded border border-line bg-canvas/40 px-2.5 py-1.5">
-          <summary className="cursor-pointer text-[11px] font-medium text-ink-700">
+          <summary className="cursor-pointer text-sm font-medium text-ink-700">
             本次流水线的 CLI Runner 覆盖（可选，默认继承配置中心）
           </summary>
           <div className="mt-1.5 grid grid-cols-2 gap-2">
             <label className="block">
-              <span className="text-[10px] text-ink-500">执行引擎</span>
+              <span className="text-xs text-ink-500">执行引擎</span>
               <select
-                className="input !py-0.5 font-mono text-[10px]"
+                className="input !py-0.5 font-mono text-xs"
                 value={runnerKind}
                 onChange={(event) => setRunnerKind(event.target.value as AgentRunnerKindView | '')}
               >
@@ -295,9 +295,9 @@ export default function PipelineCreateModal({
               </select>
             </label>
             <label className="block">
-              <span className="text-[10px] text-ink-500">执行位置</span>
+              <span className="text-xs text-ink-500">执行位置</span>
               <select
-                className="input !py-0.5 font-mono text-[10px]"
+                className="input !py-0.5 font-mono text-xs"
                 disabled={!runnerKind}
                 value={runnerTarget}
                 onChange={(event) =>
@@ -312,21 +312,21 @@ export default function PipelineCreateModal({
               </select>
             </label>
           </div>
-          <p className="mt-1 text-[10px] leading-relaxed text-ink-500">
+          <p className="mt-1 text-xs leading-relaxed text-ink-500">
             仅覆盖「全局默认槽位」；分组 / 单角色的 Runner 绑定仍以配置中心为准，可在流水线页「运行时覆盖」里继续微调。
           </p>
         </details>
 
         <details>
-          <summary className="cursor-pointer text-[11px] font-medium text-ink-700">
+          <summary className="cursor-pointer text-sm font-medium text-ink-700">
             初始模型选配（按能力分组，可留空跟随全局默认）
           </summary>
           <div className="mt-1.5 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
             {(roles?.groups ?? []).map((group) => (
               <label key={group.key} className="block">
-                <span className="text-[10px] text-ink-500">{group.label}</span>
+                <span className="text-xs text-ink-500">{group.label}</span>
                 <select
-                  className="input !py-0.5 font-mono text-[10px]"
+                  className="input !py-0.5 font-mono text-xs"
                   value={groupProfiles[group.key] ?? ''}
                   onChange={(event) =>
                     setGroupProfiles((previous) => ({
@@ -349,10 +349,10 @@ export default function PipelineCreateModal({
         </details>
 
         <details>
-          <summary className="cursor-pointer text-[11px] font-medium text-ink-700">
+          <summary className="cursor-pointer text-sm font-medium text-ink-700">
             高级预算参数（14 项）
             {activePreset !== 'standard' && (
-              <span className="ml-1.5 font-mono text-[10px] text-sky-300">
+              <span className="ml-1.5 font-mono text-xs text-sky-300">
                 {BUDGET_PRESETS.find((item) => item.key === activePreset)?.label}
               </span>
             )}
@@ -360,7 +360,7 @@ export default function PipelineCreateModal({
           <div className="mt-1.5 grid grid-cols-4 gap-1.5">
             {BUDGET_FIELDS.map((field) => (
               <label key={field.key} className="block">
-                <span className="text-[10px] text-ink-500">{field.label}</span>
+                <span className="text-xs text-ink-500">{field.label}</span>
                 <input
                   className="input !py-0.5"
                   type="number"

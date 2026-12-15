@@ -1,9 +1,8 @@
 /**
- * 第 5 步（收口优化轮）的结构不变式：
- * - 审批横幅在「没有流程态告警但有未处理审批」时仍要出现（running 时不漏看）；
- * - `pipelineEngine` / `store` 瘦身后仍导出既有公共符号，且页面不再把子组件写回大文件。
+ * 「Agent 流程」页重构（4 页签 / 主区 Agent 控制台 / 真 PTY 终端）的结构不变式。
  *
  * 纯源码断言（与 `agentConsoleInvariants` 同一风格）：不启动服务、不依赖 DOM。
+ * 拦的是「旧模块回流 / 4 页签被改回 / 终端又变回 docker exec 记录 / 输入框不清空」。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -15,25 +14,49 @@ const read = (relPath: string): string =>
 const readFile = (relPath: string): string =>
   fs.readFileSync(new URL(`../../${relPath}`, import.meta.url), 'utf8')
 
-test('ActionNeededBanner：running + 有待审批时也显示横幅（跳到策略与审批）', () => {
+test('ActionNeededBanner：running + 有待审批时也显示横幅（跳到当前阶段 Agent）', () => {
   const src = read('pipeline/ActionNeededBanner.tsx')
-  // 无流程态告警的分支里，必须有 approvalsPending 判定与策略页入口
+  // 无流程态告警的分支里，必须有 approvalsPending 判定与当前阶段 Agent 入口
   const noModeBranch = src.slice(src.indexOf('if (!mode) {'), src.indexOf('const style = MODE_STYLE[mode]'))
   assert.ok(noModeBranch.length > 0, '应存在「无流程态告警」的独立分支')
   assert.match(noModeBranch, /approvalsPending <= 0\) return null/, '没有待审批时仍要隐藏横幅')
   assert.equal(noModeBranch.includes('待处理审批'), true, '应提示待审批条数')
-  assert.equal(noModeBranch.includes('onOpenPolicy'), true, '应能一键跳到策略与审批页签')
-  assert.equal(noModeBranch.includes('前往策略与审批'), true, '按钮文案应明确')
+  assert.equal(noModeBranch.includes('onFocusAgent'), true, '应能一键切回「当前阶段 Agent」页签')
+  assert.equal(noModeBranch.includes('前往当前阶段 Agent'), true, '按钮文案应明确')
+  assert.equal(noModeBranch.includes('onOpenPolicy'), false, '不应再跳转已移除的「策略」页签')
+  assert.equal(noModeBranch.includes('前往策略与审批'), false, '不应再出现旧策略入口')
 })
 
-test('PipelinePage：子组件仍在 pages/pipeline/ 下被引用（不回流成巨石文件）', () => {
+test('PipelinePage：4 个平级页签 + 主区挂载 AgentConsolePanel（不回流巨石文件）', () => {
   const page = read('PipelinePage.tsx')
+  // 页签类型与默认值
+  assert.match(page, /type CenterTab = 'agent' \| 'workspace' \| 'share' \| 'terminal'/, '应为 4 页签类型')
+  assert.match(page, /useState<CenterTab>\('agent'\)/, '默认页签应为「当前阶段 Agent」')
+  // 4 个页签文案都在
+  for (const label of ['当前阶段 Agent', '任务工作目录', '任务共享目录', '绑定容器终端']) {
+    assert.equal(page.includes(label), true, `页面应有「${label}」页签`)
+  }
+  // 主区直接挂载 Agent 控制台（全宽，不再有右侧常驻栏）
+  assert.match(page, /<AgentConsolePanel\s+pipelineId=/, '主区应挂载 AgentConsolePanel 并传 pipelineId')
+  assert.match(page, /containerSessionId=\{detail\.linked_session_id\}/, '应传容器会话 id')
+  assert.equal(page.includes('AgentConsoleAside'), false, '不应再有窄栏 AgentConsoleAside')
+  assert.equal(page.includes('ModelAndPromptPanel'), false, '不应再有常驻模型面板（已收纳为弹窗）')
+  assert.equal(page.includes('AgentChatTab'), false, '不应再挂载旧对话页签')
+  assert.equal(page.includes('LiveLogsTab'), false, '不应再挂载实时日志页签')
+  assert.equal(page.includes('CoeAuditTab'), false, '不应再挂载 CoE 审计页签')
+  assert.equal(page.includes('PolicyTab'), false, '不应再挂载策略页签')
+  assert.equal(page.includes('WorkflowBoard'), false, '不应再挂载 R4 看板')
+  assert.equal(page.includes('Agent 对话与成果精修 (旧)'), false, '旧对话页签文案应消失')
+  // 抽出的子组件仍从 pages/pipeline/ 引用
   for (const moduleName of [
     'ContainerStatusBar',
     'PipelineCreateModal',
     'PipelineRunnerModal',
     'ActionNeededBanner',
-    'AgentChatTab',
+    'LinkedContainerTab',
+    'StageBar',
+    'GoalModal',
+    'ModelPromptModal',
   ]) {
     assert.match(
       page,
@@ -43,7 +66,74 @@ test('PipelinePage：子组件仍在 pages/pipeline/ 下被引用（不回流成
     assert.match(page, new RegExp(`<${moduleName}\\s`), `PipelinePage 应挂载 ${moduleName}`)
   }
   const lines = page.split('\n').length
-  assert.ok(lines < 2600, `PipelinePage 行数应保持在合理范围（实际 ${lines}）`)
+  assert.ok(lines < 1600, `PipelinePage 行数应保持在合理范围（实际 ${lines}）`)
+})
+
+test('PipelinePage：目录页签映射到正确 API，共享目录只读', () => {
+  const page = read('PipelinePage.tsx')
+  // 任务工作目录：pipeline files API
+  for (const fn of ['pipelineFindFiles', 'pipelineViewFile', 'pipelinePatchFile', 'pipelineGrep']) {
+    assert.equal(page.includes(fn), true, `任务工作目录应使用 ${fn}`)
+  }
+  // 任务共享目录：/api/v1/storage/share/files/* + readOnly
+  assert.equal(page.includes('findShareFiles'), true, '共享目录应使用 findShareFiles')
+  assert.equal(page.includes('viewShareFile'), true, '共享目录应使用 viewShareFile')
+  assert.match(page, /readOnly\s*\n\s*rootLabel="\/share/, '共享目录 FileExplorer 应为 readOnly')
+  assert.equal(page.includes('/share（跨任务共享目录）'), true, '共享目录应显示 /share 根标签')
+  // 终端页签挂载抽出的 LinkedContainerTab
+  assert.match(page, /<LinkedContainerTab\s+detail=\{detail\}/, '终端页签应挂载 LinkedContainerTab')
+  // 顶部状态感知主按钮与更多菜单
+  for (const label of ['启动任务', '暂停', '重试当前步骤', '继续', '确认并继续']) {
+    assert.equal(page.includes(label), true, `主按钮应根据状态显示「${label}」`)
+  }
+  for (const label of ['单步执行', '重启任务', '编辑任务', '模型与 Prompt 设置', 'Runner 覆盖', '查看任务目标', '取消任务', '删除任务']) {
+    assert.equal(page.includes(label), true, `「更多操作」应收纳「${label}」`)
+  }
+})
+
+test('LinkedContainerTab：真 PTY 终端 + 快捷命令，无 docker exec 记录', () => {
+  const src = read('pipeline/LinkedContainerTab.tsx')
+  assert.equal(src.includes('InteractiveTerminal'), true, '应挂载 InteractiveTerminal')
+  assert.match(src, /<InteractiveTerminal[\s\S]*?sessionId=\{sess\.id\}/, '终端应绑定容器会话 id')
+  assert.equal(src.includes('containerReady={running}'), true, '容器运行中才建立终端连接')
+  // 旧实现必须消失
+  for (const legacy of ['docker exec', 'listSessionTasks', 'TerminalLogViewer', 'execCommand']) {
+    assert.equal(src.includes(legacy), false, `不应再包含旧实现：${legacy}`)
+  }
+  // 输入框初始为空 + 提交后立即清空
+  assert.match(src, /useState\(''\)/, '快捷命令输入框初始值必须为空字符串')
+  assert.equal(src.includes("python train.py --mode smoke --epochs 1"), false, '不应再写死示例命令')
+  assert.match(src, /terminalRef\.current\?\.sendCommand\(cmd\)/, '提交应通过 sendCommand 写入 PTY')
+  assert.match(src, /setCmdInput\(''\)/, '提交后必须立即清空输入框')
+  assert.match(src, /inputRef\.current\?\.focus\(\)/, '提交后应把焦点交还输入区')
+  // 常用一键快捷命令
+  for (const command of ['nvidia-smi', 'ls -la /workspace', 'df -h']) {
+    assert.equal(src.includes(command), true, `应提供快捷命令「${command}」`)
+  }
+  const lines = src.split('\n').length
+  assert.ok(lines < 320, `LinkedContainerTab 行数应保持精简（实际 ${lines}）`)
+})
+
+test('FileExplorer：readOnly 向后兼容（onSave 可选，只读时隐藏写入口）', () => {
+  const src = readFile('frontend/src/components/FileExplorer.tsx')
+  assert.match(src, /onSave\?: \(payload: PatchPayload\)/, 'onSave 应为可选属性')
+  assert.match(src, /readOnly\?: boolean/, '应新增 readOnly 可选属性')
+  assert.equal(src.includes('只读预览'), true, '只读模式应有清晰徽标')
+  assert.match(src, /!readOnly && onSave/, '只读时应隐藏保存按钮')
+  assert.match(src, /createOpen && !readOnly/, '只读时应隐藏新建文件表单')
+  assert.match(src, /onRollback && !readOnly/, '只读时应隐藏回滚入口')
+  assert.match(src, /readOnly=\{!view \|\| previewOnly\}/, '内容区在只读模式下应不可编辑')
+})
+
+test('InteractiveTerminal：forwardRef 暴露 sendCommand（写入 PTY + 聚焦）', () => {
+  const src = readFile('frontend/src/components/InteractiveTerminal.tsx')
+  assert.equal(src.includes('forwardRef'), true, '应使用 forwardRef 暴露命令能力')
+  assert.equal(src.includes('useImperativeHandle'), true, '应使用 useImperativeHandle')
+  assert.match(src, /sendCommand\(cmd: string\)/, '句柄应暴露 sendCommand')
+  assert.match(src, /data: `\$\{text\}\\r`/, 'sendCommand 应自动补回车')
+  assert.match(src, /termRef\.current\?\.focus\(\)/, 'sendCommand 应聚焦终端')
+  assert.match(src, /fontSize: 14/, 'xterm 字号应提升到 14')
+  assert.match(src, /lineHeight: 1\.35/, 'xterm 行高应提升到 1.35')
 })
 
 test('后端瘦身：pipelineEngine / store 仍导出既有公共符号', () => {

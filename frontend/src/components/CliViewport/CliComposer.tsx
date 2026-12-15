@@ -21,6 +21,16 @@ export interface CliSlashCommand {
   description: string
 }
 
+const SESSION_STATUS_LABEL: Record<string, string> = {
+  created: '待启动',
+  running: '进行中',
+  idle: '已完成',
+  awaiting_input: '待你确认',
+  paused: '已暂停',
+  stopped: '已完成',
+  failed: '失败',
+}
+
 /** 内置命令表（`/help` 与补全菜单共用一份） */
 export const CLI_SLASH_COMMANDS: readonly CliSlashCommand[] = [
   { name: 'runner', args: '<codex|claude_code|dsh|antigravity|custom_cli>', description: '热切换 CLI（会话运行中需先中断）' },
@@ -216,7 +226,7 @@ export function CliComposer({
               key={command.name}
               type="button"
               className={cx(
-                'flex w-full items-center gap-2 px-2 py-1 text-left font-mono text-[11px]',
+                'flex w-full items-center gap-2 px-2 py-1 text-left font-mono text-sm',
                 index === active ? 'bg-surface text-sky-300' : 'text-ink-700 hover:bg-surface/60',
               )}
               onMouseDown={(event) => {
@@ -227,7 +237,7 @@ export function CliComposer({
               <SquareSlash className="h-3 w-3 shrink-0 text-ink-500" />
               <span className="shrink-0">/{command.name}</span>
               {command.args ? <span className="shrink-0 text-ink-300">{command.args}</span> : null}
-              <span className="ml-auto truncate text-[10px] text-ink-500">{command.description}</span>
+              <span className="ml-auto truncate text-xs text-ink-500">{command.description}</span>
             </button>
           ))}
           {files.map((file, index) => (
@@ -235,7 +245,7 @@ export function CliComposer({
               key={file}
               type="button"
               className={cx(
-                'flex w-full items-center gap-2 px-2 py-1 text-left font-mono text-[11px]',
+                'flex w-full items-center gap-2 px-2 py-1 text-left font-mono text-sm',
                 index === active ? 'bg-surface text-sky-300' : 'text-ink-700 hover:bg-surface/60',
               )}
               onMouseDown={(event) => {
@@ -247,7 +257,7 @@ export function CliComposer({
             </button>
           ))}
           {loadingFiles ? (
-            <div className="flex items-center gap-1.5 px-2 py-1 font-mono text-[10px] text-ink-500">
+            <div className="flex items-center gap-1.5 px-2 py-1 font-mono text-xs text-ink-500">
               <Loader2 className="h-3 w-3 animate-spin" />
               检索工作区文件…
             </div>
@@ -258,12 +268,14 @@ export function CliComposer({
       <div className="flex items-end gap-2 px-2 py-1.5">
         <textarea
           ref={areaRef}
-          className="input min-h-[38px] max-h-40 flex-1 resize-y font-mono !text-[12px] leading-[1.5]"
+          className="input min-h-[38px] max-h-40 flex-1 resize-y font-mono text-sm leading-[1.5]"
           rows={draft.includes('\n') ? undefined : 1}
           value={draft}
           placeholder={
             placeholder ??
-            (running ? '运行中：直接输入 = 插话（下一个检查点生效）' : '输入指令；/ 唤起命令，@ 引用文件')
+            (running
+              ? '运行中：输入补充指令或修改意见，回车发送（下一个检查点生效）'
+              : '直接输入指令或修改意见，回车发送')
           }
           onChange={(event) => {
             setDraft(event.target.value)
@@ -276,12 +288,12 @@ export function CliComposer({
         {running ? (
           <button
             type="button"
-            className="btn btn-danger shrink-0 !py-1.5"
+            className="btn btn-danger shrink-0 !py-2"
             onClick={() => void onInterrupt()}
-            title="向 CLI 子进程发 SIGINT（Esc / Ctrl+C）"
+            title="向 CLI 子进程发 SIGINT（也可以按 Esc / Ctrl+C）"
           >
-            <StopCircle className="h-3.5 w-3.5" />
-            中断 (Esc / Ctrl+C)
+            <StopCircle className="h-4 w-4" />
+            停止 / 中断
           </button>
         ) : null}
         <button
@@ -296,7 +308,7 @@ export function CliComposer({
         </button>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 px-2 pb-1 font-mono text-[10px] text-ink-300">
+      <div className="flex flex-wrap items-center gap-2 px-2 pb-1 font-mono text-xs text-ink-300">
         <span className="inline-flex items-center gap-1">
           <CornerDownLeft className="h-3 w-3" />
           Enter 发送 · Shift+Enter 换行
@@ -308,7 +320,8 @@ export function CliComposer({
         {error ? <span className="ml-auto text-rose-300">{error}</span> : null}
         {!notice && !error && !canSend ? (
           <span className="ml-auto text-ink-300">
-            当前状态 {session?.status ?? '—'} 不接受输入（可用 /interrupt 或先 resume）
+            当前状态「{SESSION_STATUS_LABEL[session?.status ?? ''] ?? session?.status ?? '—'}」不接受输入
+            （可先点「恢复」或使用 /interrupt）
           </span>
         ) : null}
       </div>

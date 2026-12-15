@@ -318,13 +318,13 @@ export function ExperimentWorkbenchPage({
         <span className="text-xs font-semibold text-ink-900">
           {projectDetail?.name ?? projectId}
         </span>
-        <span className="chip border-line bg-surface font-mono text-[10px] text-sky-300">
+        <span className="chip border-line bg-surface font-mono text-xs text-sky-300">
           {projectDetail?.container_name ?? `pf_${projectId}`}
         </span>
         <StatusBadge status={containerStatus} />
 
         {projectDetail?.config_dirty && (
-          <span className="chip border-amber-500/45 bg-amber-500/15 text-[10px] text-amber-200">
+          <span className="chip border-amber-500/45 bg-amber-500/15 text-xs text-amber-200">
             <AlertTriangle className="h-3 w-3 text-amber-400" />
             配置已修改待重建
           </span>
@@ -383,11 +383,11 @@ export function ExperimentWorkbenchPage({
           刷新
         </button>
 
-        <div className="ml-auto flex flex-wrap items-center gap-2 text-[10px] text-ink-500">
+        <div className="ml-auto flex flex-wrap items-center gap-2 text-xs text-ink-500">
           {activePipeline && onOpenPipeline && (
             <button
               type="button"
-              className="btn !border-sky-500/35 !bg-sky-500/15 !py-0.5 !text-[10px] !text-sky-300"
+              className="btn !border-sky-500/35 !bg-sky-500/15 !py-0.5 !text-xs !text-sky-300"
               onClick={() => onOpenPipeline(activePipeline.id)}
             >
               <Workflow className="h-3 w-3" />
@@ -402,7 +402,7 @@ export function ExperimentWorkbenchPage({
             GPU {(detail?.gpu_ids ?? projectDetail?.container_spec?.gpu_ids ?? []).join(',') || 'CPU'}
           </span>
           {(proxyCfg?.http_proxy || proxyCfg?.https_proxy) && (
-            <span className="chip border-line bg-surface !py-0 font-mono text-[9px] text-ink-700">
+            <span className="chip border-line bg-surface !py-0 font-mono text-xs text-ink-700">
               Proxy 已启用
             </span>
           )}
@@ -416,7 +416,7 @@ export function ExperimentWorkbenchPage({
       </div>
 
       {error && (
-        <div className="mx-3 mt-2 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[11px] text-rose-300">
+        <div className="mx-3 mt-2 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-sm text-rose-300">
           {error}
         </div>
       )}
@@ -469,20 +469,20 @@ export function ExperimentWorkbenchPage({
             <div className="flex min-h-0 flex-1 gap-2 p-2">
               <div className="flex w-60 shrink-0 flex-col gap-2">
                 <div className="card p-2">
-                  <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-ink-700">
+                  <div className="mb-1 flex items-center gap-1 text-sm font-medium text-ink-700">
                     <FolderArchive className="h-3.5 w-3.5 text-violet-400" />
                     <span>/share（只读检视）</span>
                   </div>
                   <div className="flex gap-1">
                     <input
-                      className="input !py-1 font-mono text-[11px]"
+                      className="input !py-1 font-mono text-sm"
                       value={shareDir}
                       onChange={(e) => setShareDir(e.target.value)}
                       placeholder="."
                       title="相对路径（如 huggingface 或 datasets）"
                     />
                     <input
-                      className="input !w-16 !py-1 font-mono text-[11px]"
+                      className="input !w-16 !py-1 font-mono text-sm"
                       value={shareGlob}
                       onChange={(e) => setShareGlob(e.target.value)}
                       placeholder="*"
@@ -498,15 +498,15 @@ export function ExperimentWorkbenchPage({
                       <RefreshCw className={cx('h-3 w-3', shareLoading && 'animate-spin')} />
                     </button>
                   </div>
-                  <p className="mt-1 text-[10px] leading-snug text-ink-500">
+                  <p className="mt-1 text-xs leading-snug text-ink-500">
                     宿主机共享目录在容器内以 <code className="font-mono text-violet-300">/share</code> (rw) 挂载供下载 HF 模型与数据集；此处界面仅提供安全只读检视。
                   </p>
                 </div>
 
                 <div className="card min-h-0 flex-1 overflow-auto p-1">
-                  {shareLoading && <div className="p-2 text-[11px] text-ink-500">检索 /share 中…</div>}
+                  {shareLoading && <div className="p-2 text-sm text-ink-500">检索 /share 中…</div>}
                   {!shareLoading && shareEntries && shareEntries.entries.length === 0 && (
-                    <div className="p-2 text-[11px] text-ink-500">
+                    <div className="p-2 text-sm text-ink-500">
                       共享缓存目录暂无文件（容器内运行 huggingface / datasets 后自动写入）
                     </div>
                   )}
@@ -516,7 +516,7 @@ export function ExperimentWorkbenchPage({
                       type="button"
                       onClick={() => void openShareFile(entry.path)}
                       className={cx(
-                        'flex w-full items-center gap-1 truncate rounded px-1.5 py-1 text-left font-mono text-[11px] transition',
+                        'flex w-full items-center gap-1 truncate rounded px-1.5 py-1 text-left font-mono text-sm transition',
                         shareSelected === entry.path
                           ? 'bg-violet-500/20 text-violet-200 ring-1 ring-violet-500/35'
                           : 'text-ink-700 hover:bg-surface',
@@ -524,7 +524,7 @@ export function ExperimentWorkbenchPage({
                       title={entry.path}
                     >
                       <span className="truncate">{entry.path}</span>
-                      <span className="ml-auto shrink-0 text-[10px] text-ink-300">
+                      <span className="ml-auto shrink-0 text-xs text-ink-300">
                         {formatBytes(entry.size_bytes)}
                       </span>
                     </button>
@@ -534,23 +534,23 @@ export function ExperimentWorkbenchPage({
 
               <div className="flex min-w-0 flex-1 flex-col gap-2">
                 <div className="card flex items-center gap-2 px-2.5 py-1.5">
-                  <span className="truncate font-mono text-[11px] text-ink-700">
+                  <span className="truncate font-mono text-sm text-ink-700">
                     {shareSelected ? `/share/${shareSelected}` : '未选择文件'}
                   </span>
                   {shareView && (
-                    <span className="ml-auto shrink-0 text-[10px] text-ink-500">
+                    <span className="ml-auto shrink-0 text-xs text-ink-500">
                       {shareView.total_lines} 行 · {formatBytes(shareView.size_bytes)} · 只读
                     </span>
                   )}
                 </div>
                 {shareError && (
-                  <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-[11px] text-rose-300">
+                  <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-sm text-rose-300">
                     {shareError}
                   </div>
                 )}
                 <div className="card min-h-0 flex-1 overflow-hidden">
                   <textarea
-                    className="h-full w-full resize-none border-0 bg-console-bg p-3 font-mono text-[11px] leading-[1.6] text-ink-900 outline-none placeholder:text-ink-300"
+                    className="h-full w-full resize-none border-0 bg-console-bg p-3 font-mono text-sm leading-[1.6] text-ink-900 outline-none placeholder:text-ink-300"
                     readOnly
                     spellCheck={false}
                     value={shareView ? stripLineNumbers(shareView.content) : ''}
@@ -589,7 +589,7 @@ export function ExperimentWorkbenchPage({
               <Bot className="h-3.5 w-3.5" />
               Agent
             </button>
-            <span className="ml-auto text-[10px] text-ink-500">
+            <span className="ml-auto text-xs text-ink-500">
               {rightTab === 'agent'
                 ? '该项目下全部 Agent 会话（含 standalone 调试会话）'
                 : rightTab === 'terminal'
@@ -603,16 +603,16 @@ export function ExperimentWorkbenchPage({
           <div className="card space-y-1.5 px-2.5 py-2">
             <div className="flex items-center gap-1.5">
               <TerminalSquare className="h-3.5 w-3.5 text-sky-400" />
-              <span className="text-[11px] font-medium text-ink-900">
+              <span className="text-sm font-medium text-ink-900">
                 docker exec 容器内指令执行
               </span>
-              <span className="text-[10px] text-ink-500">
+              <span className="text-xs text-ink-500">
                 所有命令均严格封装于当前项目 1:1 容器内执行；若容器尚未启动将拒绝执行并提示先启动
               </span>
             </div>
             <div className="flex items-center gap-1.5">
               <input
-                className="input flex-1 font-mono text-[11px]"
+                className="input flex-1 font-mono text-sm"
                 placeholder="例如 nvidia-smi && python workspace/train.py --epochs 1"
                 value={execForm.cmd}
                 disabled={!activeSessionId}
@@ -622,14 +622,14 @@ export function ExperimentWorkbenchPage({
                 }}
               />
               <input
-                className="input !w-32 font-mono text-[11px]"
+                className="input !w-32 font-mono text-sm"
                 value={execForm.cwd}
                 disabled={!activeSessionId}
                 onChange={(event) => setExecForm({ ...execForm, cwd: event.target.value })}
                 title="容器内工作目录（/workspace 或 /share）"
               />
               <input
-                className="input !w-20 font-mono text-[11px]"
+                className="input !w-20 font-mono text-sm"
                 type="number"
                 min={0}
                 max={600000}
@@ -657,7 +657,7 @@ export function ExperimentWorkbenchPage({
             </div>
             <div className="flex items-center gap-1.5">
               <select
-                className="input !w-80 !py-1 font-mono text-[10px]"
+                className="input !w-80 !py-1 font-mono text-xs"
                 value={activeTaskId ?? ''}
                 onChange={(event) => {
                   const next = event.target.value
@@ -688,7 +688,7 @@ export function ExperimentWorkbenchPage({
                 Kill Task
               </button>
               {activeTask && (
-                <span className="truncate text-[10px] text-ink-500" title={activeTask.cwd}>
+                <span className="truncate text-xs text-ink-500" title={activeTask.cwd}>
                   [{sourceLabel(activeTask.source_role)}] {activeTask.status} · {activeTask.cwd}
                 </span>
               )}

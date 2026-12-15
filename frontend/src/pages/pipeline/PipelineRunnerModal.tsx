@@ -176,7 +176,7 @@ export default function PipelineRunnerModal({
       }
     >
       <div className="max-h-[70vh] space-y-3 overflow-auto pr-1">
-        <div className="rounded border border-line bg-canvas/40 px-2.5 py-2 text-[11px] text-ink-500">
+        <div className="rounded border border-line bg-canvas/40 px-2.5 py-2 text-sm text-ink-500">
           生效顺序：<span className="font-mono text-ink-700">流水线[角色] &gt; 流水线[分组] &gt; 配置中心[角色] &gt; 配置中心[分组] &gt; 默认 &gt; 默认引擎 claude_code</span>
           。当前草稿：默认{defaultKind ? `=${runnerKindLabel(defaultKind)}` : '=继承'} · 分组覆盖 {overriddenGroupCount} 项 · 单角色覆盖 {overriddenRoleCount} 项
         </div>
@@ -186,7 +186,7 @@ export default function PipelineRunnerModal({
           <label className="block">
             <span className="label">本流水线默认 Runner</span>
             <select
-              className="input !py-1 font-mono text-[11px]"
+              className="input !py-1 font-mono text-sm"
               value={defaultKind}
               onChange={(event) => setDefaultKind(event.target.value as AgentRunnerKindView | '')}
             >
@@ -201,7 +201,7 @@ export default function PipelineRunnerModal({
           <label className="block">
             <span className="label">默认执行位置</span>
             <select
-              className="input !py-1 font-mono text-[11px]"
+              className="input !py-1 font-mono text-sm"
               disabled={!defaultKind}
               value={defaultTarget}
               onChange={(event) =>
@@ -219,7 +219,7 @@ export default function PipelineRunnerModal({
 
         {/* 4 个分组 */}
         <div>
-          <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-ink-900">
+          <div className="mb-1 flex items-center gap-1.5 text-sm font-semibold text-ink-900">
             <Sliders className="h-3 w-3 text-sky-400" /> 按能力分组覆盖
           </div>
           <div className="space-y-1">
@@ -230,11 +230,11 @@ export default function PipelineRunnerModal({
                   key={group.key}
                   className="flex flex-wrap items-center gap-2 rounded border border-line bg-panel px-2.5 py-1"
                 >
-                  <span className="min-w-[7rem] text-[11px] font-medium text-ink-900">
+                  <span className="min-w-[7rem] text-sm font-medium text-ink-900">
                     {group.label}
                   </span>
                   <select
-                    className="input !w-44 !py-0.5 font-mono text-[10px]"
+                    className="input !w-44 !py-0.5 font-mono text-xs"
                     value={draft?.kind ?? ''}
                     onChange={(event) => {
                       const value = event.target.value
@@ -257,7 +257,7 @@ export default function PipelineRunnerModal({
                     ))}
                   </select>
                   <select
-                    className="input !w-28 !py-0.5 font-mono text-[10px]"
+                    className="input !w-28 !py-0.5 font-mono text-xs"
                     disabled={!draft}
                     value={draft?.execution_target ?? 'host_workspace'}
                     onChange={(event) =>
@@ -278,7 +278,7 @@ export default function PipelineRunnerModal({
                       </option>
                     ))}
                   </select>
-                  <span className="ml-auto font-mono text-[10px] text-ink-500">{group.hint}</span>
+                  <span className="ml-auto font-mono text-xs text-ink-500">{group.hint}</span>
                 </div>
               )
             })}
@@ -288,11 +288,11 @@ export default function PipelineRunnerModal({
         {/* 单角色 */}
         <div>
           <div className="mb-1 flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-semibold text-ink-900">单角色覆盖（26 个角色）</span>
+            <span className="text-sm font-semibold text-ink-900">单角色覆盖（26 个角色）</span>
             <div className="ml-auto flex items-center gap-1">
               <Search className="h-3 w-3 text-ink-500" />
               <input
-                className="input !w-44 !py-0.5 text-[10px]"
+                className="input !w-44 !py-0.5 text-xs"
                 value={filter}
                 onChange={(event) => setFilter(event.target.value)}
                 placeholder="按角色 id / 名称过滤"
@@ -300,7 +300,7 @@ export default function PipelineRunnerModal({
             </div>
           </div>
           {highlightRoleId && (
-            <div className="mb-1.5 flex items-center gap-1.5 rounded border border-rose-500/45 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200">
+            <div className="mb-1.5 flex items-center gap-1.5 rounded border border-rose-500/45 bg-rose-500/15 px-2 py-1 text-xs text-rose-200">
               <AlertTriangle className="h-3 w-3" />
               已定位到本次失败 / 阻塞的角色：
               <span className="font-mono">{highlightRoleId}</span>
@@ -318,9 +318,9 @@ export default function PipelineRunnerModal({
                     : 'border border-transparent',
                 )}
               >
-                <span className="min-w-[9rem] truncate text-[11px] text-ink-900">
+                <span className="min-w-[9rem] truncate text-sm text-ink-900">
                   {role.display_name}
-                  <span className="ml-1 font-mono text-[10px] text-ink-300">{role.role_id}</span>
+                  <span className="ml-1 font-mono text-xs text-ink-300">{role.role_id}</span>
                 </span>
                 <RoleRunnerBinding
                   roleId={role.role_id}
@@ -334,7 +334,7 @@ export default function PipelineRunnerModal({
               </div>
             ))}
             {roleItems.length === 0 && (
-              <div className="py-3 text-center text-[11px] text-ink-500">没有匹配的角色</div>
+              <div className="py-3 text-center text-sm text-ink-500">没有匹配的角色</div>
             )}
           </div>
         </div>

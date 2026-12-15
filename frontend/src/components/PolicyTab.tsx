@@ -82,32 +82,32 @@ export default function PolicyTab({ runId }: { runId: string }) {
             key={option.key}
             type="button"
             onClick={() => setFilter(option.key)}
-            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+            className={`rounded border px-1.5 py-0.5 font-mono text-xs ${
               filter === option.key ? decisionChip(option.key === 'all' ? 'allow' : option.key) : 'border-line text-ink-500'
             }`}
           >
             {option.label}
           </button>
         ))}
-        <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-ink-500 tabular-nums">
+        <span className="ml-auto flex items-center gap-1 font-mono text-xs text-ink-500 tabular-nums">
           {blocked > 0 ? <ShieldAlert className="h-3 w-3 text-rose-300" /> : <ShieldCheck className="h-3 w-3 text-emerald-300" />}
           {rows.length} / {items.length} 条 · 被拒 {blocked}
         </span>
-        <button type="button" className="btn btn-ghost h-6 px-1.5 text-[10px]" onClick={() => void load()} disabled={loading}>
+        <button type="button" className="btn btn-ghost h-6 px-1.5 text-xs" onClick={() => void load()} disabled={loading}>
           <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
           刷新
         </button>
       </div>
 
       {error && (
-        <div className="rounded border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300">
+        <div className="rounded border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-sm text-rose-300">
           加载策略决策失败：{error}
         </div>
       )}
 
       <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-line bg-panel">
-        <table className="w-full text-left text-[11px]">
-          <thead className="sticky top-0 bg-surface text-[10px] uppercase tracking-wide text-ink-500">
+        <table className="w-full text-left text-sm">
+          <thead className="sticky top-0 bg-surface text-xs uppercase tracking-wide text-ink-500">
             <tr>
               <th className="px-2 py-1.5 font-medium">时间</th>
               <th className="px-2 py-1.5 font-medium">类型</th>
@@ -127,20 +127,20 @@ export default function PolicyTab({ runId }: { runId: string }) {
             )}
             {rows.map((item) => (
               <tr key={item.decision_id} className={`border-t border-line/60 ${decisionClass(item.decision)}`}>
-                <td className="whitespace-nowrap px-2 py-1 font-mono text-[10px] text-ink-500 tabular-nums">
+                <td className="whitespace-nowrap px-2 py-1 font-mono text-xs text-ink-500 tabular-nums">
                   {timeOf(item.created_at)}
                 </td>
-                <td className="whitespace-nowrap px-2 py-1 font-mono text-[10px]">{item.kind}</td>
-                <td className="max-w-[22rem] truncate px-2 py-1 font-mono text-[10px]" title={item.subject}>
+                <td className="whitespace-nowrap px-2 py-1 font-mono text-xs">{item.kind}</td>
+                <td className="max-w-[22rem] truncate px-2 py-1 font-mono text-xs" title={item.subject}>
                   {item.subject}
                 </td>
                 <td className="whitespace-nowrap px-2 py-1">
-                  <span className={`chip border font-mono text-[10px] ${decisionChip(item.decision)}`}>{item.decision}</span>
+                  <span className={`chip border font-mono text-xs ${decisionChip(item.decision)}`}>{item.decision}</span>
                 </td>
-                <td className="whitespace-nowrap px-2 py-1 font-mono text-[10px] text-ink-500">
+                <td className="whitespace-nowrap px-2 py-1 font-mono text-xs text-ink-500">
                   {item.matched_rule ?? '—'}
                 </td>
-                <td className="px-2 py-1 text-[10px] leading-snug text-ink-700">
+                <td className="px-2 py-1 text-xs leading-snug text-ink-700">
                   {item.justification ?? '—'}
                   {item.decided_by !== 'policy' && (
                     <span className="ml-1 text-ink-500">（{item.decided_by}{item.scope ? ` · ${item.scope}` : ''}）</span>

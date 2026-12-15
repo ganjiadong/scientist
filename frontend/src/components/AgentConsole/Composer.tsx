@@ -76,20 +76,20 @@ export function Composer({ session, onOptimistic, onSent }: ComposerProps) {
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center gap-1.5 text-[10px] text-ink-500">
+      <div className="flex items-center gap-1.5 text-xs text-ink-500">
         <span className="font-mono">#{session.session_id.slice(0, 8)}</span>
-        <span className={cx('chip !px-1 !text-[9px]', running ? 'border-amber-500/35 bg-amber-500/15 text-amber-300' : 'border-line bg-surface text-ink-500')}>
+        <span className={cx('chip !px-1 !text-xs', running ? 'border-amber-500/35 bg-amber-500/15 text-amber-300' : 'border-line bg-surface text-ink-500')}>
           {running ? '运行中：插话会在下一个检查点生效' : '空闲：发送即开启新 turn'}
         </span>
         {session.pause_requested && (
-          <span className="chip !px-1 !text-[9px] border-amber-500/35 bg-amber-500/15 text-amber-300">
+          <span className="chip !px-1 !text-xs border-amber-500/35 bg-amber-500/15 text-amber-300">
             已请求暂停（当前 turn 跑完才停）
           </span>
         )}
       </div>
 
       <textarea
-        className="input min-h-[64px] w-full resize-y font-mono text-[11px] leading-[1.55]"
+        className="input min-h-[64px] w-full resize-y font-mono text-sm leading-[1.55]"
         placeholder={
           canInput
             ? '给这个 Agent 发消息（Ctrl/⌘ + Enter 发送；运行中可点「插话」把指令塞进当前 turn）'
@@ -133,7 +133,7 @@ export function Composer({ session, onOptimistic, onSent }: ComposerProps) {
           <button
             key={command.label}
             type="button"
-            className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+            className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
             disabled={!canInput}
             onClick={() => setDraft(command.text)}
             title={command.text}
@@ -145,12 +145,12 @@ export function Composer({ session, onOptimistic, onSent }: ComposerProps) {
       </div>
 
       {notice && (
-        <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300">
+        <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">
           {notice}
         </div>
       )}
       {error && (
-        <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">
+        <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-xs text-rose-300">
           {error}
         </div>
       )}

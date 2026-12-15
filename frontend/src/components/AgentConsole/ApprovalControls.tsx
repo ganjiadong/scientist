@@ -104,7 +104,7 @@ export function ApprovalControls({
   if (!canApprove && !canReject) {
     if (!banner) return null
     return (
-      <span className="text-[10px] text-ink-500">
+      <span className="text-xs text-ink-500">
         该会话不在审批状态（`allowed_actions` 里没有 approve / reject）
       </span>
     )
@@ -117,38 +117,38 @@ export function ApprovalControls({
           type="button"
           className={cx(
             'btn border-emerald-500/50 bg-emerald-500 font-semibold text-slate-950 hover:bg-emerald-400',
-            banner ? '!py-1 !text-[11px]' : '!py-1',
+            banner ? '!py-2 !text-sm' : '!py-1',
           )}
           disabled={busy !== null}
           onClick={() => void approve()}
           title="POST /:id/approve（放行当前节点，推进 pipeline）"
         >
           {busy === 'approve' ? (
-            <Loader2 className="h-3 w-3 animate-spin" />
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
-            <Check className="h-3 w-3" />
+            <Check className="h-3.5 w-3.5" />
           )}
-          通过并继续
+          {banner ? '确认并进入下一阶段' : '通过并继续'}
         </button>
       )}
 
       {canReject && (
         <button
           type="button"
-          className="btn !py-1"
+          className={cx('btn', banner ? '!py-2 !text-sm' : '!py-1')}
           disabled={busy !== null}
           onClick={() => setNoteOpen((value) => !value)}
           title="POST /:id/reject（退回当前节点并要求重做，可附上不满意之处）"
         >
-          <Undo2 className="h-3 w-3" />
-          退回重做
+          <Undo2 className="h-3.5 w-3.5" />
+          {banner ? '退回并提出修改意见' : '退回重做'}
         </button>
       )}
 
       {canReject && noteOpen && (
         <>
           <input
-            className="input min-w-[140px] flex-1 !py-0.5 text-[11px]"
+            className="input min-w-[140px] flex-1 !py-0.5 text-sm"
             placeholder="哪里不满意（可选）"
             value={note}
             disabled={busy !== null}
@@ -193,7 +193,7 @@ export function ApprovalControls({
       )}
 
       {error && (
-        <div className="flex w-full items-start gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">
+        <div className="flex w-full items-start gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-xs text-rose-300">
           <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
           <span className="min-w-0 flex-1 break-all">{error}</span>
         </div>

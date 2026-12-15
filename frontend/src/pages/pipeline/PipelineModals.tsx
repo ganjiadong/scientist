@@ -99,13 +99,13 @@ export function EditPipelineModal({
           </label>
         </div>
         <details>
-          <summary className="cursor-pointer text-[11px] font-medium text-ink-700">
+          <summary className="cursor-pointer text-sm font-medium text-ink-700">
             预算参数（硬预算守卫）
           </summary>
           <div className="mt-1.5 grid grid-cols-4 gap-1.5">
             {BUDGET_FIELDS.map((field) => (
               <label key={field.key} className="block">
-                <span className="text-[10px] text-ink-500">{field.label}</span>
+                <span className="text-xs text-ink-500">{field.label}</span>
                 <input
                   className="input !py-0.5"
                   type="number"
@@ -184,7 +184,7 @@ export function RestartPipelineModal({
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
           <div className="space-y-1">
             <div className="font-semibold">即将重置任务「{title}」</div>
-            <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-amber-200/90">
+            <ul className="list-disc space-y-0.5 pl-4 text-sm text-amber-200/90">
               <li>清空全部历史步骤产出、Agent 多轮对话记录、CoE 报告与实时日志；</li>
               <li>
                 保持项目 1:1 隔离容器继续绑定，跨任务共享缓存 <code className="font-mono">/share</code>{' '}
@@ -261,7 +261,7 @@ export function DeletePipelineModal({
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
         <div className="space-y-1">
           <div className="font-semibold">即将删除流水线任务「{title}」</div>
-          <p className="text-[11px] leading-relaxed text-rose-200/85">
+          <p className="text-sm leading-relaxed text-rose-200/85">
             删除将终止任务运行、清理绑定容器会话及任务独立工作目录{' '}
             <code className="font-mono">{workspacePath}</code> 下的全部历史文件。
           </p>

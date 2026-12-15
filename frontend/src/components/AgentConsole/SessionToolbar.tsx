@@ -52,6 +52,16 @@ const STATUS_STYLE: Record<string, string> = {
   failed: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
 }
 
+const STATUS_LABEL: Record<string, string> = {
+  created: '待启动',
+  running: '进行中',
+  idle: '已完成',
+  awaiting_input: '待你确认',
+  paused: '已暂停',
+  stopped: '已完成',
+  failed: '失败',
+}
+
 const EXECUTION_MODES = ['auto', 'manual']
 const RUNTIME_PROFILES = ['default', 'fast', 'careful']
 
@@ -114,17 +124,17 @@ export function SessionToolbar({
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-1">
-        <span className={cx('chip font-mono text-[10px]', STATUS_STYLE[session.status] ?? 'border-line bg-surface text-ink-500')}>
+        <span className={cx('chip font-mono text-xs', STATUS_STYLE[session.status] ?? 'border-line bg-surface text-ink-500')}>
           <span className="h-1.5 w-1.5 rounded-full bg-current" />
-          {session.status}
+          {STATUS_LABEL[session.status] ?? session.status}
         </span>
         {session.pause_requested && (
-          <span className="chip border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-200">
+          <span className="chip border-amber-500/40 bg-amber-500/15 text-xs text-amber-200">
             暂停已请求
           </span>
         )}
         {session.in_flight && (
-          <span className="chip border-sky-500/35 bg-sky-500/15 text-[10px] text-sky-300">
+          <span className="chip border-sky-500/35 bg-sky-500/15 text-xs text-sky-300">
             turn 进行中 #{session.turn_count}
           </span>
         )}
@@ -194,75 +204,95 @@ export function SessionToolbar({
           重启
         </button>
 
-        {AGENT_SESSION_MODE_ENDPOINTS_READY && (
-          <>
-            {/* R5 端点就绪后才会渲染（当前 `server/routes/agentSessions.ts` 还没注册 PATCH） */}
-            <select
-              className="input !w-24 !py-0.5 font-mono text-[10px]"
-              value={session.execution_mode ?? ''}
-              disabled={busy !== null}
-              title="PATCH /:id/mode（R5）"
-              onChange={(event) => {
-                const next = event.target.value
-                void run('mode', async () => (await patchAgentSessionMode(session.session_id, next)).session)
-              }}
-            >
-              <option value="">继承 run</option>
-              {EXECUTION_MODES.map((mode) => (
-                <option key={mode} value={mode}>
-                  {mode}
-                </option>
-              ))}
-            </select>
-            <select
-              className="input !w-24 !py-0.5 font-mono text-[10px]"
-              value={session.runtime_profile ?? ''}
-              disabled={busy !== null}
-              title="PATCH /:id/profile（R5）"
-              onChange={(event) => {
-                const next = event.target.value
-                void run('profile', async () => (await patchAgentSessionProfile(session.session_id, next || null)).session)
-              }}
-            >
-              <option value="">继承 run</option>
-              {RUNTIME_PROFILES.map((profile) => (
-                <option key={profile} value={profile}>
-                  {profile}
-                </option>
-              ))}
-            </select>
-          </>
+        {pendingApprovals > 0 && (
+          <button
+            type="button"
+            className="btn !py-1 border-amber-500/40 bg-amber-500/15 text-amber-200"
+            title="查看该会话的人工审批请求"
+            onClick={() => {
+              setShowApprovals((value) => !value)
+              onRefreshApprovals?.()
+            }}
+          >
+            <ShieldAlert className="h-3.5 w-3.5" />
+            待审批
+            <span className="font-mono tabular-nums">{pendingApprovals}</span>
+          </button>
         )}
 
-        <button
-          type="button"
-          className={cx(
-            'btn !py-1',
-            pendingApprovals > 0 && 'border-amber-500/40 bg-amber-500/15 text-amber-200',
-          )}
-          title="GET /:id/approvals（R5 前服务端固定返回 0）"
-          onClick={() => {
-            setShowApprovals((value) => !value)
-            onRefreshApprovals?.()
-          }}
-        >
-          <ShieldAlert className="h-3 w-3" />
-          审批
-          <span className="font-mono tabular-nums">{pendingApprovals}</span>
-        </button>
-
-        <span className="ml-auto font-mono text-[10px] text-ink-500">
-          {session.mode} · turn {session.turn_count} · seq {session.last_event_seq}
-        </span>
+        {/* 高级控制收进折叠区：模式 / 档位 / 审批明细不属于日常视线 */}
+        <details className="ml-auto">
+          <summary className="cursor-pointer select-none rounded px-1.5 py-1 text-xs text-ink-500 hover:text-ink-900">
+            高级控制
+          </summary>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 rounded-md border border-line bg-surface/40 p-2">
+            {AGENT_SESSION_MODE_ENDPOINTS_READY && (
+              <>
+                <label className="flex items-center gap-1.5 text-xs text-ink-500">
+                  执行模式
+                  <select
+                    className="input !w-28 !py-1 font-mono text-xs"
+                    value={session.execution_mode ?? ''}
+                    disabled={busy !== null}
+                    title="PATCH /:id/mode"
+                    onChange={(event) => {
+                      const next = event.target.value
+                      void run('mode', async () => (await patchAgentSessionMode(session.session_id, next)).session)
+                    }}
+                  >
+                    <option value="">继承 run</option>
+                    {EXECUTION_MODES.map((mode) => (
+                      <option key={mode} value={mode}>
+                        {mode}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 text-xs text-ink-500">
+                  运行档位
+                  <select
+                    className="input !w-28 !py-1 font-mono text-xs"
+                    value={session.runtime_profile ?? ''}
+                    disabled={busy !== null}
+                    title="PATCH /:id/profile"
+                    onChange={(event) => {
+                      const next = event.target.value
+                      void run('profile', async () => (await patchAgentSessionProfile(session.session_id, next || null)).session)
+                    }}
+                  >
+                    <option value="">继承 run</option>
+                    {RUNTIME_PROFILES.map((profile) => (
+                      <option key={profile} value={profile}>
+                        {profile}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </>
+            )}
+            <button
+              type="button"
+              className="btn !py-1"
+              title="查看该会话的人工审批请求"
+              onClick={() => {
+                setShowApprovals((value) => !value)
+                onRefreshApprovals?.()
+              }}
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              审批 <span className="font-mono tabular-nums">{pendingApprovals}</span>
+            </button>
+          </div>
+        </details>
       </div>
 
       {showApprovals && (
-        <div className="rounded-md border border-line bg-surface/60 px-2 py-1.5 text-[10px] text-ink-500">
+        <div className="rounded-md border border-line bg-surface/60 px-2 py-1.5 text-xs text-ink-500">
           {approvals && approvals.items.length > 0 ? (
             <ul className="space-y-1">
               {approvals.items.map((item) => (
                 <li key={item.approval_id} className="flex items-center gap-1.5">
-                  <span className="chip border-line bg-panel !px-1 font-mono text-[9px]">{item.kind}</span>
+                  <span className="chip border-line bg-panel !px-1 font-mono text-xs">{item.kind}</span>
                   <span className="truncate font-mono">{item.tool_call_id}</span>
                   <span className="ml-auto shrink-0">{item.status}</span>
                 </li>
@@ -278,7 +308,7 @@ export function SessionToolbar({
       )}
 
       {error && (
-        <div className="flex items-start gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">
+        <div className="flex items-start gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-xs text-rose-300">
           <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
           <span className="min-w-0 flex-1 break-all">{error}</span>
         </div>

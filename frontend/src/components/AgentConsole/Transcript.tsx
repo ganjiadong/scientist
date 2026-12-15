@@ -248,7 +248,7 @@ export function Transcript({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-ink-500">
+      <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-500">
         <span className={cx('chip', badge)}>
           <Radio className="h-3 w-3" />
           {conn === 'open' ? '事件流已连接' : conn === 'reconnecting' ? '事件流重连中…' : conn === 'connecting' ? '连接中…' : conn === 'closed' ? '会话已关闭' : conn === 'error' ? '事件流异常' : '未连接'}
@@ -261,7 +261,7 @@ export function Transcript({
         )}
         <button
           type="button"
-          className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+          className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
           onClick={() => void loadOlder()}
           disabled={!hasMore || loadingOlder || loading}
           title="按 before_seq 向前翻页"
@@ -272,20 +272,20 @@ export function Transcript({
       </div>
 
       {error && (
-        <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">
+        <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-xs text-rose-300">
           {error}
         </div>
       )}
 
       <div ref={boxRef} className="min-h-0 flex-1 space-y-2 overflow-auto rounded-md border border-line bg-console-bg p-2">
         {loading && (
-          <div className="flex items-center gap-1.5 text-[11px] text-ink-500">
+          <div className="flex items-center gap-1.5 text-sm text-ink-500">
             <Loader2 className="h-3 w-3 animate-spin" />
             拉取 transcript…
           </div>
         )}
         {!loading && visible.length === 0 && pendingVisible.length === 0 && (
-          <div className="p-2 text-[11px] text-ink-500">
+          <div className="p-2 text-sm text-ink-500">
             {view === 'tools'
               ? '该会话还没有工具调用记录（工具调用随 turn 落库，见 `agent_messages.kind`）。'
               : '还没有消息。用下面的输入框发送第一条指令。'}
@@ -301,7 +301,7 @@ export function Transcript({
             <div
               key={message.message_id}
               className={cx(
-                'rounded-md border px-2 py-1.5 text-[11px]',
+                'rounded-md border px-2 py-1.5 text-sm',
                 tool
                   ? 'border-line bg-surface/50'
                   : message.role === 'user'
@@ -309,21 +309,21 @@ export function Transcript({
                     : 'border-line bg-panel',
               )}
             >
-              <div className="mb-0.5 flex items-center gap-1.5 text-[10px] text-ink-500">
+              <div className="mb-0.5 flex items-center gap-1.5 text-xs text-ink-500">
                 <span className="font-mono tabular-nums">#{message.seq}</span>
                 <span className="font-medium text-ink-700">
                   {ROLE_LABEL[message.role] ?? message.role}
                 </span>
                 {tool && (
-                  <span className={cx('chip !px-1 !text-[9px]', isToolCall ? 'border-violet-500/35 bg-violet-500/15 text-violet-300' : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300')}>
+                  <span className={cx('chip !px-1 !text-xs', isToolCall ? 'border-violet-500/35 bg-violet-500/15 text-violet-300' : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300')}>
                     {isToolCall ? 'tool_call' : 'tool_result'}
                   </span>
                 )}
-                <span className="ml-auto font-mono text-[9px] text-ink-300">{message.created_at}</span>
+                <span className="ml-auto font-mono text-xs text-ink-300">{message.created_at}</span>
                 {tool && (
                   <button
                     type="button"
-                    className="inline-flex items-center gap-0.5 rounded border border-line px-1 text-[9px] text-ink-500 hover:text-ink-900"
+                    className="inline-flex items-center gap-0.5 rounded border border-line px-1 text-xs text-ink-500 hover:text-ink-900"
                     onClick={() => toggle(message.message_id)}
                   >
                     {open ? <ChevronDown className="h-2.5 w-2.5" /> : <ChevronRight className="h-2.5 w-2.5" />}
@@ -333,7 +333,7 @@ export function Transcript({
               </div>
               <div
                 className={cx(
-                  'whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.55]',
+                  'whitespace-pre-wrap break-words font-mono text-sm leading-[1.55]',
                   collapsedByDefault ? 'max-h-16 overflow-hidden text-ink-500' : 'text-ink-900',
                 )}
               >
@@ -347,15 +347,15 @@ export function Transcript({
         {pendingVisible.map((item) => (
           <div
             key={item.local_id}
-            className="rounded-md border border-dashed border-sky-500/35 bg-sky-500/5 px-2 py-1.5 text-[11px]"
+            className="rounded-md border border-dashed border-sky-500/35 bg-sky-500/5 px-2 py-1.5 text-sm"
           >
-            <div className="mb-0.5 flex items-center gap-1.5 text-[10px] text-ink-500">
+            <div className="mb-0.5 flex items-center gap-1.5 text-xs text-ink-500">
               <span className="font-mono">pending</span>
               <span className="font-medium text-ink-700">用户</span>
               <Loader2 className="h-2.5 w-2.5 animate-spin" />
-              <span className="ml-auto font-mono text-[9px] text-ink-300">{item.at}</span>
+              <span className="ml-auto font-mono text-xs text-ink-300">{item.at}</span>
             </div>
-            <div className="whitespace-pre-wrap break-words font-mono text-[11px] text-ink-700">
+            <div className="whitespace-pre-wrap break-words font-mono text-sm text-ink-700">
               {item.text}
             </div>
           </div>
@@ -364,7 +364,7 @@ export function Transcript({
         {/* 流式增量：只写文本节点，不参与 React 渲染 */}
         <div
           ref={liveRef}
-          className="whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.55] text-sky-200 empty:hidden"
+          className="whitespace-pre-wrap break-words font-mono text-sm leading-[1.55] text-sky-200 empty:hidden"
         />
       </div>
     </div>

@@ -23,7 +23,7 @@ import type {
   AgentSessionRejectResponse,
   AgentSessionView,
 } from '../../api/types'
-import { formatTime } from '../../lib/format'
+import { cx, formatTime } from '../../lib/format'
 import CliAgentViewport from '../CliViewport/CliAgentViewport'
 import ApprovalControls from './ApprovalControls'
 import SessionToolbar from './SessionToolbar'
@@ -33,6 +33,8 @@ export interface SessionDetailProps {
   sessionId: string
   /** 已知的容器会话 id（工作台传；Phase 3 起 TUI 由视口自己解析，保留以兼容调用方） */
   containerSessionId?: string | null
+  /** 角色中文显示名（上层已有角色表时传入；缺省回退 role_id） */
+  roleDisplayName?: string | null
   /** 「通过并继续」成功：容器层按 `next_session` 切会话 + toast */
   onApproved?: (result: AgentSessionApproveResponse) => void
   /** 「退回重做」成功：容器层按 `result.session.session_id` 切会话 + toast */
@@ -42,18 +44,41 @@ export interface SessionDetailProps {
 /** 诊断抽屉里保留的事件条数（只放低频事件；高频 delta 不进这里） */
 const EVENT_LOG_LIMIT = 200
 
+const SESSION_STATUS_LABEL: Record<string, string> = {
+  created: '待启动',
+  running: '进行中',
+  idle: '已完成',
+  awaiting_input: '待你确认',
+  paused: '已暂停',
+  stopped: '已完成',
+  failed: '失败',
+}
+
+function sessionStatusChip(status: string): string {
+  if (status === 'awaiting_input') return 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+  if (status === 'running') return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+  if (status === 'failed') return 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+  if (status === 'paused') return 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+  return 'border-line bg-surface text-ink-500'
+}
+
 function ContextRow({ label, value }: { label: string; value: string | number | null | undefined }) {
   return (
     <div className="flex items-start gap-2 border-b border-line/60 py-1 last:border-0">
-      <span className="w-28 shrink-0 text-[10px] uppercase tracking-wide text-ink-500">{label}</span>
-      <span className="min-w-0 flex-1 break-all font-mono text-[11px] text-ink-700">
+      <span className="w-32 shrink-0 text-xs uppercase tracking-wide text-ink-500">{label}</span>
+      <span className="min-w-0 flex-1 break-all font-mono text-sm text-ink-700">
         {value === null || value === undefined || value === '' ? '—' : value}
       </span>
     </div>
   )
 }
 
-export function SessionDetail({ sessionId, onApproved, onRejected }: SessionDetailProps) {
+export function SessionDetail({
+  sessionId,
+  roleDisplayName,
+  onApproved,
+  onRejected,
+}: SessionDetailProps) {
   const [session, setSession] = useState<AgentSessionView | null>(null)
   const [events, setEvents] = useState<AgentSessionEventFrame[]>([])
   const [approvals, setApprovals] = useState<AgentSessionApprovalsResponse | null>(null)
@@ -142,7 +167,7 @@ export function SessionDetail({ sessionId, onApproved, onRejected }: SessionDeta
 
   if (loading && !session) {
     return (
-      <div className="flex min-h-0 flex-1 items-center justify-center gap-1.5 text-[11px] text-ink-500">
+      <div className="flex min-h-0 flex-1 items-center justify-center gap-1.5 text-sm text-ink-500">
         <Loader2 className="h-3 w-3 animate-spin" />
         读取会话详情…
       </div>
@@ -151,7 +176,7 @@ export function SessionDetail({ sessionId, onApproved, onRejected }: SessionDeta
 
   if (!session) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 text-[11px] text-ink-500">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 text-sm text-ink-500">
         <span>会话不存在或已关闭</span>
         {error && <span className="max-w-md break-all text-center text-rose-300">{error}</span>}
       </div>
@@ -160,57 +185,62 @@ export function SessionDetail({ sessionId, onApproved, onRejected }: SessionDeta
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-xs font-semibold text-ink-900">{session.role_id}</span>
-        <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
-          S{session.stage}
-          {session.node_id ? ` · ${session.node_id}` : ''}
-          {session.scope_key ? `@${session.scope_key}` : ''}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-base font-semibold text-ink-900">
+          {roleDisplayName?.trim() || session.role_id}
         </span>
-        <span className="chip border-line bg-surface font-mono text-[10px] text-ink-500">
-          {session.session_id.slice(0, 10)}
+        <span className="chip border-line bg-surface font-mono text-ink-700">
+          S{session.stage}
+        </span>
+        <span className={cx('chip', sessionStatusChip(session.status))}>
+          {SESSION_STATUS_LABEL[session.status] ?? session.status}
         </span>
         <button
           type="button"
-          className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+          className="btn btn-ghost !px-2 !py-1 !text-xs"
           onClick={() => {
             void loadDetail()
             void loadApprovals()
           }}
           title="重新拉取详情与审批"
         >
-          <RefreshCw className="h-3 w-3" />
+          <RefreshCw className="h-3.5 w-3.5" />
           刷新
         </button>
         <button
           type="button"
-          className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+          className="btn btn-ghost !px-2 !py-1 !text-xs"
           onClick={() => setDrawerOpen((value) => !value)}
           title="上下文与原始事件（调试用）"
         >
-          {drawerOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-          <Activity className="h-3 w-3" />
+          {drawerOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          <Activity className="h-3.5 w-3.5" />
           上下文与诊断
         </button>
-        <span className="ml-auto text-[10px] text-ink-500">更新于 {formatTime(session.updated_at)}</span>
+        <span className="ml-auto text-xs text-ink-500">更新于 {formatTime(session.updated_at)}</span>
       </div>
 
       {/* 待审批横幅：只要选中会话在 awaiting_input 就顶在最上面，避免用户找不到审批入口 */}
       {session.status === 'awaiting_input' && (
-        <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5">
-          <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-amber-200">
-            <Hourglass className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-            <span className="truncate">
-              S{session.stage} · {session.role_id} 已完成，等待你审批
-            </span>
+        <div className="rounded-lg border-2 border-amber-500/60 bg-amber-500/15 px-4 py-3">
+          <div className="flex flex-wrap items-start gap-3">
+            <Hourglass className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+            <div className="min-w-0 flex-1">
+              <div className="text-base font-semibold text-amber-100">
+                S{session.stage} · {roleDisplayName?.trim() || session.role_id} 已完成，等待你确认
+              </div>
+              <div className="mt-0.5 text-sm leading-relaxed text-amber-200/90">
+                确认后进入下一阶段 Agent；如果产出不满意，可以退回并说明修改意见。
+              </div>
+            </div>
+            <ApprovalControls
+              session={session}
+              variant="banner"
+              onSessionUpdated={setSession}
+              onApproved={onApproved}
+              onRejected={onRejected}
+            />
           </div>
-          <ApprovalControls
-            session={session}
-            variant="banner"
-            onSessionUpdated={setSession}
-            onApproved={onApproved}
-            onRejected={onRejected}
-          />
         </div>
       )}
 
@@ -224,7 +254,7 @@ export function SessionDetail({ sessionId, onApproved, onRejected }: SessionDeta
       />
 
       {error && (
-        <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">
+        <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-xs text-rose-300">
           {error}
         </div>
       )}
@@ -233,16 +263,20 @@ export function SessionDetail({ sessionId, onApproved, onRejected }: SessionDeta
       <CliAgentViewport
         sessionId={session.session_id}
         session={session}
+        roleDisplayName={roleDisplayName}
         onSessionUpdated={setSession}
         onSent={scheduleRefresh}
       />
 
       {drawerOpen && (
         <div className="max-h-64 shrink-0 overflow-auto rounded-md border border-line bg-panel px-2.5 py-2">
-          <div className="mb-1 flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-ink-500">
-            <ShieldAlert className="h-3 w-3" />
+          <div className="mb-1 flex items-center gap-1.5 text-xs uppercase tracking-wide text-ink-500">
+            <ShieldAlert className="h-3.5 w-3.5" />
             上下文与原始事件（低频；高频 delta 在视口里流式渲染）
           </div>
+          <ContextRow label="session_id" value={session.session_id} />
+          <ContextRow label="node_id" value={session.node_id} />
+          <ContextRow label="scope_key" value={session.scope_key} />
           <ContextRow label="status" value={session.status} />
           <ContextRow label="mode" value={session.mode} />
           <ContextRow label="allowed" value={session.allowed_actions.join(' / ')} />
@@ -275,7 +309,7 @@ export function SessionDetail({ sessionId, onApproved, onRejected }: SessionDeta
           <ContextRow label="created" value={formatTime(session.created_at)} />
           <ContextRow label="closed" value={session.closed_at ? formatTime(session.closed_at) : null} />
 
-          <div className="mt-2 rounded-md border border-line bg-console-bg p-1.5 font-mono text-[10px]">
+          <div className="mt-2 rounded-md border border-line bg-console-bg p-1.5 font-mono text-xs">
             {events.length === 0 && (
               <div className="p-1.5 text-ink-500">
                 还没有事件帧（连接建立后先收到 `snapshot`，之后是 `turn_started` / `cli.*` / `turn_finished` 等；

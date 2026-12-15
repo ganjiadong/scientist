@@ -62,7 +62,7 @@ export default function RoleRunnerBinding({
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <span
-        className="inline-flex items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 text-[9px] text-ink-500"
+        className="inline-flex items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 text-xs text-ink-500"
         title="Runner 绑定的生效来源"
       >
         {source === 'role' ? (
@@ -73,7 +73,7 @@ export default function RoleRunnerBinding({
         {RUNNER_SOURCE_LABELS[source]}
       </span>
       <select
-        className="input !w-40 !py-0.5 font-mono text-[10px]"
+        className="input !w-40 !py-0.5 font-mono text-xs"
         value={draft?.kind ?? ''}
         disabled={disabled}
         onChange={(event) => {
@@ -94,7 +94,7 @@ export default function RoleRunnerBinding({
         ))}
       </select>
       <select
-        className="input !w-28 !py-0.5 font-mono text-[10px]"
+        className="input !w-28 !py-0.5 font-mono text-xs"
         value={draft?.execution_target ?? effective.config.execution_target ?? 'host_workspace'}
         disabled={disabled || !draft}
         onChange={(event) =>
@@ -117,7 +117,7 @@ export default function RoleRunnerBinding({
       </select>
       <span
         className={cx(
-          'rounded border px-1.5 py-0.5 text-[9px]',
+          'rounded border px-1.5 py-0.5 text-xs',
           draft
             ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
             : 'border-line bg-surface text-ink-500',
@@ -130,7 +130,7 @@ export default function RoleRunnerBinding({
       </span>
       {bridgeHint && (
         <span
-          className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[9px] text-sky-200"
+          className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-xs text-sky-200"
           title="该端点不是 anthropic 协议：执行时后端会自动启动 OpenAI→Anthropic 本地桥接"
         >
           <Zap className="h-2.5 w-2.5" />

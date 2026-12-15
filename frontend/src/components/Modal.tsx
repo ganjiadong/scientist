@@ -67,7 +67,7 @@ export function Drawer({
           <div>
             <h2 className="text-sm font-semibold text-ink-900">{title}</h2>
             {subtitle && (
-              <p className="mt-0.5 break-all font-mono text-[11px] text-ink-500">{subtitle}</p>
+              <p className="mt-0.5 break-all font-mono text-sm text-ink-500">{subtitle}</p>
             )}
           </div>
           <button type="button" className="btn btn-ghost !p-1" onClick={onClose} aria-label="关闭">

@@ -23,7 +23,7 @@ export function RunnerBadge({ kind, target, compact = false, className }: Runner
     <span
       title={`执行引擎：${runnerBadgeText(key, target)}`}
       className={cx(
-        'shrink-0 rounded border px-1 font-mono text-[9px] leading-4',
+        'shrink-0 rounded border px-1 font-mono text-xs leading-4',
         external
           ? 'border-sky-500/40 bg-sky-500/10 text-sky-300'
           : 'border-line bg-surface text-ink-500',

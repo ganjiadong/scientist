@@ -19,11 +19,10 @@ export interface ActionNeededBannerProps {
   onRetry: () => void
   onResume: () => void
   onStep: () => void
-  /** 切到对话页签并聚焦输入框（补充指令续跑） */
-  onChat: () => void
+  /** 切回「当前阶段 Agent」页签（补充指令 / 处理审批都在那里） */
+  onFocusAgent: () => void
   /** 打开运行时覆盖弹窗（Runner / 模型热切换） */
   onSwitchRunner: () => void
-  onOpenPolicy: () => void
 }
 
 type BannerMode = 'awaiting_review' | 'failed' | 'blocked' | 'paused'
@@ -82,9 +81,8 @@ export default function ActionNeededBanner({
   onRetry,
   onResume,
   onStep,
-  onChat,
+  onFocusAgent,
   onSwitchRunner,
-  onOpenPolicy,
 }: ActionNeededBannerProps) {
   const mode = bannerModeOf(detail)
 
@@ -96,23 +94,24 @@ export default function ActionNeededBanner({
         <div className="flex flex-wrap items-center gap-2.5">
           <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-rose-100">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-rose-100">
               <span>待处理审批：{approvalsPending} 条</span>
-              <span className="chip border-rose-400/40 bg-rose-500/20 font-mono text-[10px] text-rose-100">
+              <span className="chip border-rose-400/40 bg-rose-500/20 font-mono text-rose-100">
                 {detail.status} · S{detail.current_stage}
                 {detail.current_role ? ` · ${detail.current_role}` : ''}
               </span>
             </div>
-            <div className="text-[11px] leading-relaxed text-rose-200/90">
+            <div className="text-sm leading-relaxed text-rose-200/90">
               策略闸门拦下了高风险工具调用，需要人工放行；未处理前该步骤会一直等待。
+              请前往「当前阶段 Agent」查看会话并处理审批。
             </div>
           </div>
           <button
             type="button"
-            className="btn border-rose-400/50 bg-rose-500 font-semibold text-slate-950 hover:bg-rose-400 !py-1"
-            onClick={onOpenPolicy}
+            className="btn border-rose-400/50 bg-rose-500 font-semibold text-slate-950 hover:bg-rose-400"
+            onClick={onFocusAgent}
           >
-            <ShieldAlert className="h-3 w-3" /> 前往策略与审批
+            <ShieldAlert className="h-3.5 w-3.5" /> 前往当前阶段 Agent
           </button>
         </div>
       </div>
@@ -146,30 +145,31 @@ export default function ActionNeededBanner({
         )}
 
         <div className="min-w-0 flex-1 space-y-1">
-          <div className={cx('flex flex-wrap items-center gap-2 text-xs font-semibold', style.title)}>
+          <div className={cx('flex flex-wrap items-center gap-2 text-sm font-semibold', style.title)}>
             <span>{MODE_TITLE[mode]}</span>
             {mode === 'awaiting_review' && (
-              <span className="chip border-amber-400/40 bg-amber-500/20 font-mono text-[10px] text-amber-100">
+              <span className="chip border-amber-400/40 bg-amber-500/20 font-mono text-amber-100">
                 {awaitingStep?.role_id ?? detail.current_role ?? '—'} · S{awaitingStep?.stage ?? detail.current_stage}
               </span>
             )}
             {(mode === 'failed' || mode === 'blocked' || (mode === 'paused' && detail.error_message)) && (
-              <span className="chip border-rose-400/40 bg-rose-500/20 font-mono text-[10px] text-rose-100">
+              <span className="chip border-rose-400/40 bg-rose-500/20 font-mono text-rose-100">
                 失败角色：{failedRoleLabel}
               </span>
             )}
           </div>
 
           {mode === 'awaiting_review' ? (
-            <div className="text-[11px] leading-relaxed text-amber-200/90">
-              「{awaitingRoleLabel}」已完成本步产出并停靠等待审阅。放行即进入下一 Agent；也可以先在对话页补充指令让它继续迭代。
+            <div className="text-sm leading-relaxed text-amber-200/90">
+              「{awaitingRoleLabel}」已完成本步产出并停靠等待审阅。放行即进入下一 Agent；
+              也可以切到「当前阶段 Agent」补充指令让它继续迭代。
             </div>
           ) : errorSummary ? (
-            <div className="break-words font-mono text-[11px] leading-relaxed text-ink-700" title={detail.error_message ?? ''}>
+            <div className="break-words font-mono text-sm leading-relaxed text-ink-700" title={detail.error_message ?? ''}>
               {errorSummary}
             </div>
           ) : (
-            <div className="text-[11px] leading-relaxed text-ink-700">
+            <div className="text-sm leading-relaxed text-ink-700">
               流水线已暂停且没有错误信息：可继续自动运行，或用「单步」逐步确认每个节点的产出。
             </div>
           )}
@@ -180,14 +180,14 @@ export default function ActionNeededBanner({
             <>
               <button
                 type="button"
-                className="btn border-emerald-400/40 bg-emerald-500 font-semibold text-slate-950 hover:bg-emerald-400 !py-1"
+                className="btn border-emerald-400/40 bg-emerald-500 font-semibold text-slate-950 hover:bg-emerald-400"
                 disabled={busy}
                 onClick={onAdvance}
               >
-                <Check className="h-3 w-3" /> 放行进入下一步
+                <Check className="h-3.5 w-3.5" /> 放行进入下一步
               </button>
-              <button type="button" className="btn !py-1" disabled={busy} onClick={onChat}>
-                <MessageSquare className="h-3 w-3" /> 补充指令续跑
+              <button type="button" className="btn" disabled={busy} onClick={onFocusAgent}>
+                <MessageSquare className="h-3.5 w-3.5" /> 前往当前阶段 Agent
               </button>
             </>
           )}
@@ -196,14 +196,14 @@ export default function ActionNeededBanner({
             <>
               <button
                 type="button"
-                className="btn border-amber-400/50 bg-amber-500 font-semibold text-slate-950 hover:bg-amber-400 !py-1"
+                className="btn border-amber-400/50 bg-amber-500 font-semibold text-slate-950 hover:bg-amber-400"
                 disabled={busy}
                 onClick={onRetry}
               >
-                <RotateCcw className="h-3 w-3" /> 原配置重试
+                <RotateCcw className="h-3.5 w-3.5" /> 原配置重试
               </button>
-              <button type="button" className="btn !py-1" disabled={busy} onClick={onSwitchRunner}>
-                <Play className="h-3 w-3" /> 切换 Runner / 模型后重试
+              <button type="button" className="btn" disabled={busy} onClick={onSwitchRunner}>
+                <Play className="h-3.5 w-3.5" /> 切换 Runner / 模型后重试
               </button>
             </>
           )}
@@ -212,14 +212,14 @@ export default function ActionNeededBanner({
             <>
               <button
                 type="button"
-                className="btn border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25 !py-1"
+                className="btn border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
                 disabled={busy}
                 onClick={onResume}
               >
-                <Play className="h-3 w-3" /> 继续自动运行
+                <Play className="h-3.5 w-3.5" /> 继续自动运行
               </button>
-              <button type="button" className="btn !py-1" disabled={busy} onClick={onStep}>
-                <ArrowRight className="h-3 w-3" /> 单步推进
+              <button type="button" className="btn" disabled={busy} onClick={onStep}>
+                <ArrowRight className="h-3.5 w-3.5" /> 单步推进
               </button>
             </>
           )}
@@ -227,11 +227,11 @@ export default function ActionNeededBanner({
           {approvalsPending > 0 && (
             <button
               type="button"
-              className="chip border-rose-500/50 bg-rose-500/25 font-mono text-[10px] text-rose-100 hover:bg-rose-500/35"
-              onClick={onOpenPolicy}
-              title="存在未处理的人工审批请求，点击查看策略与审批"
+              className="chip border-rose-500/50 bg-rose-500/25 font-mono text-rose-100 hover:bg-rose-500/35"
+              onClick={onFocusAgent}
+              title="存在未处理的人工审批请求，点击前往当前阶段 Agent 处理"
             >
-              <ShieldAlert className="h-3 w-3" />
+              <ShieldAlert className="h-3.5 w-3.5" />
               待审批 {approvalsPending}
             </button>
           )}

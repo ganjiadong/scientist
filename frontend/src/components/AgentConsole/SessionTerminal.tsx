@@ -72,7 +72,7 @@ export function SessionTerminal({ session, containerSessionId }: SessionTerminal
 
   if (loading) {
     return (
-      <div className="flex min-h-0 flex-1 items-center gap-1.5 rounded-md border border-line bg-console-bg p-3 text-[11px] text-ink-500">
+      <div className="flex min-h-0 flex-1 items-center gap-1.5 rounded-md border border-line bg-console-bg p-3 text-sm text-ink-500">
         <Loader2 className="h-3 w-3 animate-spin" />
         解析该会话绑定的容器会话…
       </div>
@@ -81,7 +81,7 @@ export function SessionTerminal({ session, containerSessionId }: SessionTerminal
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-ink-500">
+      <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-500">
         <span className="chip border-line bg-surface font-mono">
           <TerminalIcon className="h-3 w-3" />
           {resolved ? `容器会话 ${resolved.slice(0, 10)}` : '未绑定容器会话'}
@@ -102,7 +102,7 @@ export function SessionTerminal({ session, containerSessionId }: SessionTerminal
       </div>
 
       {error && (
-        <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+        <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs text-amber-200">
           {error}
         </div>
       )}

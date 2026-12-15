@@ -634,7 +634,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
       </div>
 
       {error && (
-        <div className="mb-2 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[11px] text-rose-300">
+        <div className="mb-2 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-sm text-rose-300">
           {error}
         </div>
       )}
@@ -657,28 +657,28 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <Cpu className="h-3.5 w-3.5 text-sky-400" />
                     <span className="text-xs font-semibold text-ink-900">GPU 硬件卡池</span>
                     {gpuLeases.driver_version && (
-                      <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
+                      <span className="chip border-line bg-surface font-mono text-xs text-ink-700">
                         Driver {gpuLeases.driver_version}
                       </span>
                     )}
                     {gpuLeases.cuda_version && (
-                      <span className="chip border-line bg-surface font-mono text-[10px] text-ink-700">
+                      <span className="chip border-line bg-surface font-mono text-xs text-ink-700">
                         CUDA {gpuLeases.cuda_version}
                       </span>
                     )}
                     {gpuLeases.nvidia_available ? (
-                      <span className="ml-auto font-mono text-[10px] text-ink-500">
+                      <span className="ml-auto font-mono text-xs text-ink-500">
                         外部占卡阈值 ≥ {gpuLeases.external_busy_threshold_mb} MiB
                       </span>
                     ) : (
-                      <span className="ml-auto font-mono text-[10px] text-amber-300">
+                      <span className="ml-auto font-mono text-xs text-amber-300">
                         未检测到可用 NVIDIA GPU
                       </span>
                     )}
                   </div>
 
                   {!gpuLeases.nvidia_available && gpuLeases.probe_error && (
-                    <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200">
+                    <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-sm text-amber-200">
                       nvidia-smi 探测异常：{gpuLeases.probe_error}（可使用 CPU 模式调试容器 `cpu-debug`）
                     </div>
                   )}
@@ -693,7 +693,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                           <div
                             key={d.id}
                             className={cx(
-                              'rounded border px-2 py-1 font-mono text-[11px] tabular-nums',
+                              'rounded border px-2 py-1 font-mono text-sm tabular-nums',
                               isExternal
                                 ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
                                 : isPlatform
@@ -709,7 +709,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                                   ? `平台占用 (${d.owner_session_id?.slice(0, 8)})`
                                   : '空闲'}
                             </span>
-                            <span className="ml-2 text-[10px] opacity-80">
+                            <span className="ml-2 text-xs opacity-80">
                               {d.memory_used_mb}/{d.memory_total_mb} MiB
                               {d.utilization_pct !== null ? ` · ${d.utilization_pct}%` : ''}
                             </span>
@@ -728,24 +728,24 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <span className="text-xs font-semibold text-ink-900">
                       磁盘根目录自动布局（.env 驱动） &amp; SQLite 持久化
                     </span>
-                    <span className="chip border-sky-500/35 bg-sky-500/15 font-mono text-[10px] text-sky-300">
+                    <span className="chip border-sky-500/35 bg-sky-500/15 font-mono text-xs text-sky-300">
                       {storageLayout.env_var_name} = {storageLayout.storage_root}
                     </span>
-                    <span className="chip border-emerald-500/35 bg-emerald-500/15 font-mono text-[10px] text-emerald-300">
+                    <span className="chip border-emerald-500/35 bg-emerald-500/15 font-mono text-xs text-emerald-300">
                       <Database className="h-3 w-3" />
                       SQLite ({storageLayout.journal_mode.toUpperCase()})
                     </span>
                     {storageLayout.migrated_from_json && (
-                      <span className="chip border-violet-500/35 bg-violet-500/15 font-mono text-[10px] text-violet-300">
+                      <span className="chip border-violet-500/35 bg-violet-500/15 font-mono text-xs text-violet-300">
                         已从旧 JSON 自动迁移
                       </span>
                     )}
-                    <span className="ml-auto font-mono text-[10px] text-ink-500 tabular-nums">
+                    <span className="ml-auto font-mono text-xs text-ink-500 tabular-nums">
                       项目 {storageLayout.record_counts.projects} · 容器 {storageLayout.record_counts.sessions} · 流水线{' '}
                       {storageLayout.record_counts.pipelines} · Exec {storageLayout.record_counts.exec_tasks}
                     </span>
                   </div>
-                  <p className="text-[11px] text-ink-500">
+                  <p className="text-sm text-ink-500">
                     宿主机通过 <code className="font-mono text-sky-300">{storageLayout.env_var_name}</code> 指定根目录，启动时自动检查并创建{' '}
                     <code className="font-mono text-sky-300">share/</code> 与 <code className="font-mono text-sky-300">tasks/</code>，元数据及密钥存入{' '}
                     <code className="font-mono text-emerald-300">{storageLayout.db_path}</code>（仅存宿主机，绝不挂载进容器）。
@@ -754,19 +754,19 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     {storageLayout.paths.map((item) => (
                       <div
                         key={item.key}
-                        className="rounded border border-line bg-canvas/80 px-2.5 py-1.5 text-[11px]"
+                        className="rounded border border-line bg-canvas/80 px-2.5 py-1.5 text-sm"
                       >
                         <div className="flex items-center gap-1.5">
                           <FolderOpen className="h-3 w-3 shrink-0 text-sky-400" />
                           <span className="font-medium text-ink-900">{item.label}</span>
                           {item.container_path && (
-                            <span className="chip border-sky-500/35 bg-sky-500/15 !py-0 font-mono text-[9px] text-sky-300">
+                            <span className="chip border-sky-500/35 bg-sky-500/15 !py-0 font-mono text-xs text-sky-300">
                               容器 {item.container_path}
                             </span>
                           )}
                           <span
                             className={cx(
-                              'ml-auto rounded px-1 py-0.5 text-[9px]',
+                              'ml-auto rounded px-1 py-0.5 text-xs',
                               !item.exists
                                 ? 'bg-rose-500/15 text-rose-300'
                                 : item.writable
@@ -778,7 +778,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                           </span>
                         </div>
                         <div
-                          className="mt-1 truncate font-mono text-[10px] text-ink-500"
+                          className="mt-1 truncate font-mono text-xs text-ink-500"
                           title={item.host_path}
                         >
                           {item.host_path}
@@ -794,7 +794,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                 <summary className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-ink-900">
                   <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
                   <span>容器默认安全加固与网络代理基线（新项目默认继承）</span>
-                  <span className="ml-auto font-mono text-[10px] font-normal text-ink-500">
+                  <span className="ml-auto font-mono text-xs font-normal text-ink-500">
                     pids_limit={baselineDraft.pids_limit} · shm={baselineDraft.default_shm_size} ·{' '}
                     {baselineDraft.drop_all_caps ? 'cap-drop=ALL' : 'default-caps'}
                   </span>
@@ -804,7 +804,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">默认 HTTP_PROXY</label>
                       <input
-                        className="input font-mono text-[10px]"
+                        className="input font-mono text-xs"
                         value={baselineDraft.default_proxy.http_proxy}
                         onChange={(e) =>
                           setBaselineDraft({
@@ -818,7 +818,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">默认 HTTPS_PROXY</label>
                       <input
-                        className="input font-mono text-[10px]"
+                        className="input font-mono text-xs"
                         value={baselineDraft.default_proxy.https_proxy}
                         onChange={(e) =>
                           setBaselineDraft({
@@ -832,7 +832,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">默认 ALL_PROXY</label>
                       <input
-                        className="input font-mono text-[10px]"
+                        className="input font-mono text-xs"
                         value={baselineDraft.default_proxy.all_proxy}
                         onChange={(e) =>
                           setBaselineDraft({
@@ -846,7 +846,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">默认 NO_PROXY</label>
                       <input
-                        className="input font-mono text-[10px]"
+                        className="input font-mono text-xs"
                         value={baselineDraft.default_proxy.no_proxy}
                         onChange={(e) =>
                           setBaselineDraft({
@@ -861,7 +861,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">pids_limit（防 fork 炸弹）</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         type="number"
                         min={64}
                         max={8192}
@@ -874,7 +874,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">默认 shm_size</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={baselineDraft.default_shm_size}
                         onChange={(e) =>
                           setBaselineDraft({ ...baselineDraft, default_shm_size: e.target.value })
@@ -884,7 +884,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">默认 mem_limit（留空不限制）</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={baselineDraft.default_mem_limit ?? ''}
                         onChange={(e) =>
                           setBaselineDraft({
@@ -896,7 +896,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       />
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-4 text-[11px] text-ink-700">
+                  <div className="flex flex-wrap items-center gap-4 text-sm text-ink-700">
                     <label className="flex cursor-pointer items-center gap-1.5">
                       <input
                         type="checkbox"
@@ -995,7 +995,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                             setProbeResult(null)
                           }}
                           className={cx(
-                            'block w-full rounded px-2.5 py-2 text-left text-[11px] transition',
+                            'block w-full rounded px-2.5 py-2 text-left text-sm transition',
                             llmDraft.name === profile.name && !llmIsNew
                               ? 'bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/35'
                               : 'text-ink-700 hover:bg-surface',
@@ -1006,7 +1006,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                             <span className="truncate font-mono font-semibold">{profile.name}</span>
                             <div className="flex shrink-0 items-center gap-1">
                               {isDisabled && (
-                                <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0 text-[9px] text-amber-300">
+                                <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0 text-xs text-amber-300">
                                   已停用
                                 </span>
                               )}
@@ -1029,11 +1029,11 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                               />
                             </div>
                           </div>
-                          <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
+                          <div className="mt-0.5 truncate font-mono text-xs text-ink-500">
                             {profile.model || profile.provider}
                           </div>
                           <div
-                            className="truncate font-mono text-[10px] text-ink-500"
+                            className="truncate font-mono text-xs text-ink-500"
                             title={`context_window ${profile.context_window ?? '自动'} · max_tokens ${profile.max_tokens ?? '自动（窗口余量）'}`}
                           >
                             ctx {profile.context_window ?? '默认'} · {formatMaxTokensLabel(profile.max_tokens)}
@@ -1050,14 +1050,14 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                           setTemplateIsNew(false)
                         }}
                         className={cx(
-                          'block w-full rounded px-2.5 py-2 text-left text-[11px] transition',
+                          'block w-full rounded px-2.5 py-2 text-left text-sm transition',
                           templateDraft.name === template.name && !templateIsNew
                             ? 'bg-sky-500/15 text-sky-200 ring-1 ring-sky-500/35'
                             : 'text-ink-700 hover:bg-surface',
                         )}
                       >
                         <div className="truncate font-mono font-semibold">{template.name}</div>
-                        <div className="mt-0.5 truncate font-mono text-[10px] text-ink-500">
+                        <div className="mt-0.5 truncate font-mono text-xs text-ink-500">
                           {template.image}
                         </div>
                       </button>
@@ -1076,7 +1076,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                         {!llmIsNew && (
                           <span
                             className={cx(
-                              'chip !py-0 text-[10px]',
+                              'chip !py-0 text-xs',
                               llmDraft.enabled
                                 ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                                 : 'border-amber-500/40 bg-amber-500/15 text-amber-300',
@@ -1086,12 +1086,12 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                           </span>
                         )}
                       </div>
-                      <div className="text-[11px] text-ink-500">
+                      <div className="text-sm text-ink-500">
                         支持启用/停用切换与一键复制端点；停用后绑定该端点的 Agent 将自动回退至默认启用端点。
                       </div>
                       {!llmIsNew && selectedLlmProfile && (
                         <div
-                          className="mt-0.5 font-mono text-[10px] text-ink-500"
+                          className="mt-0.5 font-mono text-xs text-ink-500"
                           title={
                             selectedLlmProfile.max_tokens == null
                               ? 'max_tokens 自动：窗口余量（模型能出多少出多少）'
@@ -1108,7 +1108,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                         <button
                           type="button"
                           className={cx(
-                            'btn !py-1 text-[11px]',
+                            'btn !py-1 text-sm',
                             llmDraft.enabled
                               ? 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
                               : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25',
@@ -1129,7 +1129,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                         </button>
                         <button
                           type="button"
-                          className="btn !py-1 text-[11px]"
+                          className="btn !py-1 text-sm"
                           disabled={saving || duplicating}
                           onClick={() => openDuplicateModal(llmDraft.name)}
                         >
@@ -1142,12 +1142,12 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
 
                   <div className="rounded border border-line bg-canvas/40 px-2 py-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[10px] text-ink-500">本地模型快捷预设</span>
+                      <span className="text-xs text-ink-500">本地模型快捷预设</span>
                       {LOCAL_MODEL_PRESETS.map((preset) => (
                         <button
                           key={preset.label}
                           type="button"
-                          className="btn !px-2 !py-0.5 text-[10px]"
+                          className="btn !px-2 !py-0.5 text-xs"
                           title={preset.hint}
                           onClick={() =>
                             setLlmDraft((previous) => ({
@@ -1161,7 +1161,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                         </button>
                       ))}
                     </div>
-                    <div className="mt-1 text-[10px] leading-tight text-ink-500">
+                    <div className="mt-1 text-xs leading-tight text-ink-500">
                       本地模型可留空 API Key，CLI Runner 会自动注入本地占位值；
                       <span className="font-mono"> claude_code </span>
                       使用 OpenAI 兼容本地端点时会自动启用内置协议桥接（OpenAI→Anthropic）。
@@ -1172,7 +1172,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">Profile 标识名称</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={llmDraft.name}
                         readOnly={!llmIsNew}
                         onChange={(event) => setLlmDraft({ ...llmDraft, name: event.target.value })}
@@ -1182,7 +1182,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">协议 Provider</label>
                       <select
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={llmDraft.provider}
                         onChange={(event) => setLlmDraft({ ...llmDraft, provider: event.target.value })}
                       >
@@ -1193,7 +1193,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">Base URL</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={llmDraft.base_url}
                         onChange={(event) => setLlmDraft({ ...llmDraft, base_url: event.target.value })}
                         placeholder="https://mobius.sea-group.org/v1"
@@ -1203,14 +1203,14 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       <label className="label">Model ID</label>
                       <div className="flex gap-1">
                         <input
-                          className="input flex-1 font-mono text-[11px]"
+                          className="input flex-1 font-mono text-sm"
                           value={llmDraft.model}
                           onChange={(event) => setLlmDraft({ ...llmDraft, model: event.target.value })}
                           placeholder="Qwen4-35B-A3B"
                         />
                         <button
                           type="button"
-                          className="btn shrink-0 !px-2 text-[11px]"
+                          className="btn shrink-0 !px-2 text-sm"
                           disabled={probingLlm || !llmDraft.base_url.trim()}
                           onClick={() => void runLlmProbe()}
                           title="探测该端点：自动识别上下文窗口，并列出可用模型用于校验 Model ID"
@@ -1228,7 +1228,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       <label className="label">API Key（密文落盘，回传 ***REDACTED*** 时保留原值）</label>
                       <div className="flex gap-1">
                         <input
-                          className="input flex-1 font-mono text-[11px]"
+                          className="input flex-1 font-mono text-sm"
                           type={showKey ? 'text' : 'password'}
                           value={llmDraft.api_key}
                           onChange={(event) => setLlmDraft({ ...llmDraft, api_key: event.target.value })}
@@ -1260,7 +1260,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div className="col-span-2">
                       <label className="label">HTTP Proxy（可选，支持 http:// 或 https:// 代理访问外网端点）</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={llmDraft.http_proxy}
                         onChange={(event) => setLlmDraft({ ...llmDraft, http_proxy: event.target.value })}
                         placeholder="http://127.0.0.1:7890（留空则直接连接或读取系统环境代理）"
@@ -1282,7 +1282,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       />
                       <div
                         className={cx(
-                          'mt-1 text-[10px] leading-tight',
+                          'mt-1 text-xs leading-tight',
                           contextWindowParsed.error ? 'text-rose-300' : 'text-ink-500',
                         )}
                       >
@@ -1308,7 +1308,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       />
                       <div
                         className={cx(
-                          'mt-1 text-[10px] leading-tight',
+                          'mt-1 text-xs leading-tight',
                           maxTokensParsed.error ? 'text-rose-300' : 'text-ink-500',
                         )}
                       >
@@ -1319,12 +1319,12 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       </div>
                     </div>
                     {probeModelMismatch && (
-                      <div className="col-span-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                      <div className="col-span-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
                         <div className="flex items-start gap-2">
                           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
                           <div className="min-w-0 flex-1">
                             Model ID「{llmDraft.model.trim()}」不在该端点返回的模型列表里（仍可保存）：
-                            <span className="ml-1 font-mono text-[10px] text-amber-300/90">
+                            <span className="ml-1 font-mono text-xs text-amber-300/90">
                               {probeModelMismatch.slice(0, 6).join(' / ')}
                               {probeModelMismatch.length > 6 ? ' …' : ''}
                             </span>
@@ -1333,7 +1333,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       </div>
                     )}
                     {probeResult && (
-                      <div className="col-span-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                      <div className="col-span-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200">
                         <div className="flex items-start gap-2">
                           <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
                           <div className="min-w-0 flex-1 space-y-0.5">
@@ -1342,7 +1342,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                                 ? `已识别：窗口 ${probeResult.detected.context_window}（${probeResult.detected.source_field ?? '—'}）`
                                 : '端点已连通，但未探测到上下文窗口（可手动填写）'}
                             </div>
-                            <div className="font-mono text-[10px] opacity-80">
+                            <div className="font-mono text-xs opacity-80">
                               可用模型 {probeResult.models.length} 个
                               {probeResult.models.length > 0
                                 ? `：${probeResult.models.slice(0, 4).join(' / ')}${
@@ -1359,7 +1359,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                   <div>
                     <label className="label">extra_params（JSON）</label>
                     <textarea
-                      className="input h-24 resize-y font-mono text-[11px]"
+                      className="input h-24 resize-y font-mono text-sm"
                       value={llmDraft.extraParamsText}
                       onChange={(event) =>
                         setLlmDraft({ ...llmDraft, extraParamsText: event.target.value })
@@ -1370,7 +1370,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                   {testResult && (
                     <div
                       className={cx(
-                        'flex items-start gap-2 rounded-md border px-3 py-2 text-[11px]',
+                        'flex items-start gap-2 rounded-md border px-3 py-2 text-sm',
                         testResult.ok
                           ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
                           : 'border-rose-500/40 bg-rose-500/15 text-rose-200',
@@ -1383,7 +1383,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                       )}
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="font-semibold">{testResult.message}</div>
-                        <div className="font-mono text-[10px] opacity-80">
+                        <div className="font-mono text-xs opacity-80">
                           HTTP {testResult.status_code ?? '—'} · 耗时 {testResult.latency_ms} ms
                           {testResult.model_echo ? ` · 响应模型 ${testResult.model_echo}` : ''}
                         </div>
@@ -1433,7 +1433,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">模板名称</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={templateDraft.name}
                         readOnly={!templateIsNew}
                         onChange={(event) =>
@@ -1445,7 +1445,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div className="col-span-2">
                       <label className="label">容器镜像</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={templateDraft.image}
                         onChange={(event) =>
                           setTemplateDraft({ ...templateDraft, image: event.target.value })
@@ -1456,7 +1456,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">gpu_ids（逗号分隔）</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={templateDraft.gpu_ids}
                         onChange={(event) =>
                           setTemplateDraft({ ...templateDraft, gpu_ids: event.target.value })
@@ -1467,7 +1467,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">shm_size</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={templateDraft.shm_size}
                         onChange={(event) =>
                           setTemplateDraft({ ...templateDraft, shm_size: event.target.value })
@@ -1477,7 +1477,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">mem_limit（空=不限制）</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={templateDraft.mem_limit}
                         onChange={(event) =>
                           setTemplateDraft({ ...templateDraft, mem_limit: event.target.value })
@@ -1503,7 +1503,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div>
                       <label className="label">default_cwd</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={templateDraft.default_cwd}
                         onChange={(event) =>
                           setTemplateDraft({ ...templateDraft, default_cwd: event.target.value })
@@ -1513,7 +1513,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     <div className="col-span-3">
                       <label className="label">shell_prefix（环境激活前缀）</label>
                       <input
-                        className="input font-mono text-[11px]"
+                        className="input font-mono text-sm"
                         value={templateDraft.shell_prefix}
                         onChange={(event) =>
                           setTemplateDraft({ ...templateDraft, shell_prefix: event.target.value })
@@ -1523,12 +1523,12 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
                     </div>
                   </div>
 
-                  <div className="rounded-md border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-[11px]">
+                  <div className="rounded-md border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-sm">
                     <div className="font-semibold text-ink-900">容器目录挂载（自动托管）</div>
                     <p className="mt-0.5 text-ink-500">
                       新建项目时系统自动创建 1:1 <code className="font-mono text-sky-300">tasks/&lt;project_id&gt;/</code> 目录与专属容器，自动从 <code className="font-mono text-sky-300">.env</code> 存储根目录挂载：
                     </p>
-                    <div className="mt-1.5 grid gap-1 font-mono text-[10px] text-ink-700">
+                    <div className="mt-1.5 grid gap-1 font-mono text-xs text-ink-700">
                       <div>
                         • <span className="text-violet-300">/share</span> (rw) ←{' '}
                         {storageLayout?.shared_root ?? './storage/share'}（跨任务共享 HuggingFace 缓存与数据集）
@@ -1612,7 +1612,7 @@ export function ConfigCenterPage({ toast, onConfigChanged }: ConfigCenterPagePro
         }
       >
         <div className="space-y-2">
-          <div className="text-[11px] text-ink-500">
+          <div className="text-sm text-ink-500">
             源端点：<code className="font-mono text-sky-300">{dupSourceName}</code>
           </div>
           <div>
@@ -1804,20 +1804,20 @@ function AgentModelTab({
       <div className="card p-3">
         <div className="mb-1.5 flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-ink-900">能力分组批量映射与全局兜底</span>
-          <span className="text-[10px] text-ink-500">
+          <span className="text-xs text-ink-500">
             可按分组一键设定模型，并可对下方每个子 Agent 单独微调 System Prompt / Temperature
           </span>
-          <span className="w-full text-[10px] text-ink-500">
+          <span className="w-full text-xs text-ink-500">
             输出上限由 LLM 端点决定，不再按角色设置
           </span>
         </div>
         <div className="grid grid-cols-4 gap-2">
           {AGENT_GROUPS.map((group) => (
             <div key={group.key} className="space-y-1">
-              <div className="text-[10px] text-ink-500">{group.label}</div>
+              <div className="text-xs text-ink-500">{group.label}</div>
               <div className="flex gap-1">
                 <select
-                  className="input !py-1 font-mono text-[10px]"
+                  className="input !py-1 font-mono text-xs"
                   value={groupDraft[group.key] ?? ''}
                   onChange={(event) =>
                     setGroupDraft((previous) => ({
@@ -1836,7 +1836,7 @@ function AgentModelTab({
                 </select>
                 <button
                   type="button"
-                  className="btn !px-2 !py-1 text-[10px]"
+                  className="btn !px-2 !py-1 text-xs"
                   onClick={() => applyGroup(group.key)}
                 >
                   应用
@@ -1846,9 +1846,9 @@ function AgentModelTab({
           ))}
         </div>
         <div className="mt-2.5 flex flex-wrap items-center gap-2">
-          <span className="text-[11px] text-ink-500">全局兜底模型</span>
+          <span className="text-sm text-ink-500">全局兜底模型</span>
           <select
-            className="input !w-56 !py-1 font-mono text-[11px]"
+            className="input !w-56 !py-1 font-mono text-sm"
             value={defaultDraft}
             onChange={(event) => setDefaultDraft(event.target.value)}
           >
@@ -1861,7 +1861,7 @@ function AgentModelTab({
             ))}
           </select>
           {defaultDraft && disabledProfileSet.has(defaultDraft) && (
-            <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200">
+            <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-xs text-amber-200">
               <AlertTriangle className="h-3 w-3 text-amber-400" />
               原默认端点「{defaultDraft}」已停用，将回退至「{fallbackEnabledProfile ?? '无可用启用端点'}」
             </span>
@@ -1895,7 +1895,7 @@ function AgentModelTab({
       <div className="card min-h-0 flex-1 overflow-auto p-2.5">
         {stages.map((stage) => (
           <details key={stage.stage} open className="mb-2 rounded border border-line bg-canvas/40">
-            <summary className="cursor-pointer px-2.5 py-1.5 text-[11px] font-semibold text-ink-900">
+            <summary className="cursor-pointer px-2.5 py-1.5 text-sm font-semibold text-ink-900">
               {stage.label} · {stage.role_ids.length} 个角色
             </summary>
             <div className="space-y-1 px-2 pb-2">
@@ -1924,30 +1924,30 @@ function AgentModelTab({
                       <div className="flex flex-wrap items-center gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[11px] font-semibold text-ink-900">
+                            <span className="text-sm font-semibold text-ink-900">
                               {role.display_name}
                             </span>
-                            <span className="font-mono text-[10px] text-ink-300">{role.role_id}</span>
-                            <span className="text-[10px] text-ink-500">· {role.group_label}</span>
+                            <span className="font-mono text-xs text-ink-300">{role.role_id}</span>
+                            <span className="text-xs text-ink-500">· {role.group_label}</span>
                             {isCustom && (
-                              <span className="chip border-sky-500/35 bg-sky-500/15 text-[9px] text-sky-300">
+                              <span className="chip border-sky-500/35 bg-sky-500/15 text-xs text-sky-300">
                                 已微调 Prompt/参数
                               </span>
                             )}
                             {isConfiguredDisabled && (
-                              <span className="chip border-amber-500/45 bg-amber-500/15 text-[9px] text-amber-200">
+                              <span className="chip border-amber-500/45 bg-amber-500/15 text-xs text-amber-200">
                                 <AlertTriangle className="h-2.5 w-2.5 text-amber-400" />
                                 原端点「{selectedBinding}」已停用 → 回退至「
                                 {fallbackEnabledProfile ?? '无可用启用端点'}」
                               </span>
                             )}
                           </div>
-                          <div className="truncate text-[10px] text-ink-500">{role.description}</div>
+                          <div className="truncate text-xs text-ink-500">{role.description}</div>
                         </div>
 
                         <button
                           type="button"
-                          className="btn !px-2 !py-1 text-[10px]"
+                          className="btn !px-2 !py-1 text-xs"
                           onClick={() => setExpandedRole(isOpen ? null : role.role_id)}
                         >
                           <Sliders className="h-3 w-3 text-sky-400" />
@@ -1956,7 +1956,7 @@ function AgentModelTab({
 
                         <select
                           className={cx(
-                            'input !w-56 !py-1 font-mono text-[10px]',
+                            'input !w-56 !py-1 font-mono text-xs',
                             isConfiguredDisabled && 'border-amber-500/50 text-amber-200',
                           )}
                           value={selectedBinding}
@@ -1978,7 +1978,7 @@ function AgentModelTab({
                       </div>
 
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 border-t border-line/60 pt-1">
-                        <span className="text-[9px] uppercase tracking-wide text-ink-500">Runner</span>
+                        <span className="text-xs uppercase tracking-wide text-ink-500">Runner</span>
                         <RoleRunnerBinding
                           roleId={role.role_id}
                           group={role.group}
@@ -1998,7 +1998,7 @@ function AgentModelTab({
                               <label className="label !mb-0">System Prompt</label>
                               <button
                                 type="button"
-                                className="btn btn-ghost !px-1.5 !py-0.5 text-[10px]"
+                                className="btn btn-ghost !px-1.5 !py-0.5 text-xs"
                                 onClick={() =>
                                   setParamDraft((prev) => ({
                                     ...prev,
@@ -2014,7 +2014,7 @@ function AgentModelTab({
                               </button>
                             </div>
                             <textarea
-                              className="input h-20 resize-y font-mono text-[11px]"
+                              className="input h-20 resize-y font-mono text-sm"
                               value={currentPrompt}
                               onChange={(event) =>
                                 setParamDraft((prev) => ({
@@ -2149,7 +2149,7 @@ function SecurityTab({
               )}
               动态访问 IP 过滤（默认关闭）
             </div>
-            <p className="mt-1 text-[11px] text-ink-500">
+            <p className="mt-1 text-sm text-ink-500">
               无账号密码门槛。通过界面保存或直接修改服务器文件{' '}
               <code className="font-mono text-sky-300">{policy?.config_path ?? '.meta/security.json'}</code>
               ，策略均立即热生效，无需重启服务。
@@ -2170,14 +2170,14 @@ function SecurityTab({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface/60 px-3 py-2 text-[11px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface/60 px-3 py-2 text-sm">
           <span>
             当前请求来源 IP：
             <code className="ml-1 font-mono font-semibold text-sky-300">
               {policy?.client_ip ?? '—'}
             </code>
           </span>
-          <button type="button" className="btn !py-1 text-[11px]" onClick={addCurrentIp}>
+          <button type="button" className="btn !py-1 text-sm" onClick={addCurrentIp}>
             <Plus className="h-3 w-3" />
             一键加入当前 IP
           </button>
@@ -2186,7 +2186,7 @@ function SecurityTab({
         <div>
           <label className="label">允许的 IP / CIDR 列表（每行一条）</label>
           <textarea
-            className="input h-32 resize-y font-mono text-[11px]"
+            className="input h-32 resize-y font-mono text-sm"
             value={cidrsText}
             onChange={(event) => setCidrsText(event.target.value)}
             placeholder={'127.0.0.1/32\n192.168.1.0/24\n10.0.0.0/8'}
@@ -2194,7 +2194,7 @@ function SecurityTab({
         </div>
 
         <div className="space-y-2 rounded-md border border-line bg-surface/40 p-2.5">
-          <label className="flex items-center gap-2 text-[11px] text-ink-700">
+          <label className="flex items-center gap-2 text-sm text-ink-700">
             <input
               type="checkbox"
               checked={trustProxy}
@@ -2206,7 +2206,7 @@ function SecurityTab({
             <div>
               <label className="label">trusted_proxies CIDR（每行一条）</label>
               <textarea
-                className="input h-16 resize-y font-mono text-[11px]"
+                className="input h-16 resize-y font-mono text-sm"
                 value={proxiesText}
                 onChange={(event) => setProxiesText(event.target.value)}
               />
@@ -2234,7 +2234,7 @@ function SecurityTab({
       <div className="card flex flex-col overflow-hidden p-4">
         <div className="mb-2 flex items-center justify-between border-b border-line pb-2">
           <span className="text-xs font-semibold text-ink-900">近期拦截审计记录</span>
-          <span className="font-mono text-[11px] text-ink-500 tabular-nums">
+          <span className="font-mono text-sm text-ink-500 tabular-nums">
             {policy?.blocked_recent.length ?? 0} 条
           </span>
         </div>
@@ -2247,12 +2247,12 @@ function SecurityTab({
           {policy?.blocked_recent.map((ev, idx) => (
             <div
               key={`${ev.timestamp}-${ev.ip}-${idx}`}
-              className="flex items-center gap-2 rounded border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] text-rose-200"
+              className="flex items-center gap-2 rounded border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 font-mono text-sm text-rose-200"
             >
               <span className="font-semibold text-rose-300">{ev.ip}</span>
               <span className="text-ink-500">{ev.method}</span>
               <span className="truncate text-ink-700">{ev.path}</span>
-              <span className="ml-auto shrink-0 text-[10px] text-ink-500">
+              <span className="ml-auto shrink-0 text-xs text-ink-500">
                 {formatTime(ev.timestamp)}
               </span>
             </div>

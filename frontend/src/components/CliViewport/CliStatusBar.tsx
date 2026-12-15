@@ -61,7 +61,7 @@ export function CliStatusBar({
   return (
     <div
       className={cx(
-        'flex items-center gap-2 overflow-hidden whitespace-nowrap border-t border-line bg-console-bg px-2.5 py-1 font-mono text-[10px] text-ink-500',
+        'flex items-center gap-2 overflow-hidden whitespace-nowrap border-t border-line bg-console-bg px-2.5 py-1 font-mono text-xs text-ink-500',
         className,
       )}
     >
@@ -88,7 +88,7 @@ export function CliStatusBar({
         {usage.source ? (
           <span
             className={cx(
-              'ml-1 rounded border px-1 text-[9px]',
+              'ml-1 rounded border px-1 text-xs',
               usage.source === 'gateway'
                 ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
                 : 'border-line bg-surface text-ink-500',

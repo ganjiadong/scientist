@@ -183,7 +183,7 @@ export default function RunnerBadge({ info, compact = false, className, title }:
   if (compact) {
     return (
       <span
-        className={cx('rounded border px-1 py-0 text-[9px] font-medium', runnerTone(info.kind), className)}
+        className={cx('rounded border px-1 py-0 text-xs font-medium', runnerTone(info.kind), className)}
         title={tooltip}
       >
         {label}
@@ -192,7 +192,7 @@ export default function RunnerBadge({ info, compact = false, className, title }:
   }
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
-      <span className={cx('chip !py-0 text-[10px]', runnerTone(info.kind), className)} title={tooltip}>
+      <span className={cx('chip !py-0 text-xs', runnerTone(info.kind), className)} title={tooltip}>
         {label}
         {info.source !== 'default' && (
           <span className="ml-1 opacity-70">· {RUNNER_SOURCE_LABELS[info.source]}</span>
@@ -200,7 +200,7 @@ export default function RunnerBadge({ info, compact = false, className, title }:
       </span>
       <span
         className={cx(
-          'chip !py-0 text-[10px]',
+          'chip !py-0 text-xs',
           info.target === 'in_container'
             ? 'border-cyan-500/35 bg-cyan-500/15 text-cyan-300'
             : 'border-line bg-surface text-ink-500',
@@ -211,7 +211,7 @@ export default function RunnerBadge({ info, compact = false, className, title }:
       </span>
       {info.model && (
         <span
-          className="chip border-line bg-surface font-mono !py-0 text-[10px] text-ink-700"
+          className="chip border-line bg-surface font-mono !py-0 text-xs text-ink-700"
           title={`模型：${info.model}`}
         >
           {info.model}
@@ -219,7 +219,7 @@ export default function RunnerBadge({ info, compact = false, className, title }:
       )}
       {info.warning && (
         <span
-          className="chip border-amber-500/40 bg-amber-500/15 !py-0 text-[10px] text-amber-300"
+          className="chip border-amber-500/40 bg-amber-500/15 !py-0 text-xs text-amber-300"
           title={info.warning}
         >
           降级/告警

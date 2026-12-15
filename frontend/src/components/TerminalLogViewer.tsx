@@ -366,14 +366,14 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
           {badgeText}
         </span>
         {reconnects > 0 && state !== 'finished' && (
-          <span className="text-[10px] text-console-fg/60">已重连 {reconnects} 次</span>
+          <span className="text-xs text-console-fg/60">已重连 {reconnects} 次</span>
         )}
         {offsetRef.current !== null && (
-          <span className="font-mono text-[10px] text-console-fg/40">offset {offsetRef.current}</span>
+          <span className="font-mono text-xs text-console-fg/40">offset {offsetRef.current}</span>
         )}
         {command && (
           <span
-            className="max-w-[40%] truncate font-mono text-[10px] text-console-fg/60"
+            className="max-w-[40%] truncate font-mono text-xs text-console-fg/60"
             title={command}
           >
             $ {command}
@@ -382,7 +382,7 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
         <div className="ml-auto flex items-center gap-1">
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-[10px] text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-xs text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
             onClick={() => void loadFullHistory()}
             disabled={!taskId || busy}
           >
@@ -391,7 +391,7 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
           </button>
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-[10px] text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-xs text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
             onClick={() => void downloadLog()}
             disabled={!taskId || busy}
           >
@@ -406,7 +406,7 @@ export function TerminalLogViewer({ taskId, command }: TerminalLogViewerProps) {
         {!taskId && (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 text-console-fg/40">
             <PlugZap className="h-5 w-5" />
-            <span className="text-[11px]">运行一条命令，或打开交互终端</span>
+            <span className="text-sm">运行一条命令，或打开交互终端</span>
           </div>
         )}
       </div>

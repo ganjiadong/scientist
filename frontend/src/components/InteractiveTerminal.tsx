@@ -1,6 +1,6 @@
 import '@xterm/xterm/css/xterm.css'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import { PlugZap } from 'lucide-react'
@@ -32,6 +32,12 @@ export interface InteractiveTerminalProps {
   containerReady?: boolean
 }
 
+/** 父组件可复用的终端动作（快捷命令栏通过它向真 PTY 写入命令）。 */
+export interface InteractiveTerminalHandle {
+  /** 向 PTY 写入一行命令（自动补 `\r`）并把焦点交还终端。 */
+  sendCommand: (cmd: string) => void
+}
+
 /**
  * R2 · 任务容器内交互式 bash（真 PTY，xterm.js + `/api/v1/sessions/:id/terminal/ws`）。
  *
@@ -43,7 +49,8 @@ export interface InteractiveTerminalProps {
  *
  * 高频路径（`data` 帧）只写 xterm，绝不 `setState`。
  */
-export function InteractiveTerminal({ sessionId, containerReady = true }: InteractiveTerminalProps) {
+export const InteractiveTerminal = forwardRef<InteractiveTerminalHandle, InteractiveTerminalProps>(
+  function InteractiveTerminal({ sessionId, containerReady = true }, ref) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -109,6 +116,24 @@ export function InteractiveTerminal({ sessionId, containerReady = true }: Intera
   }, [])
   sendRef.current = sendFrame
 
+  useImperativeHandle(
+    ref,
+    () => ({
+      sendCommand(cmd: string) {
+        const text = cmd.trim()
+        if (!text) return
+        const socket = wsRef.current
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+          notify('终端未连接，命令未发送（请等待重连或点击「重连」）')
+          return
+        }
+        sendRef.current({ type: 'input', data: `${text}\r` })
+        termRef.current?.focus()
+      },
+    }),
+    [],
+  )
+
   // ---------------------------------------------------------------- 终端初始化
   useEffect(() => {
     const host = hostRef.current
@@ -120,8 +145,8 @@ export function InteractiveTerminal({ sessionId, containerReady = true }: Intera
       convertEol: false,
       disableStdin: false,
       cursorBlink: true,
-      fontSize: 12.5,
-      lineHeight: 1.2,
+      fontSize: 14,
+      lineHeight: 1.35,
       scrollback: 10000,
       fontFamily: '"JetBrains Mono", Consolas, "Cascadia Mono", ui-monospace, monospace',
       theme: {
@@ -456,16 +481,16 @@ export function InteractiveTerminal({ sessionId, containerReady = true }: Intera
           </span>
         )}
         {reconnects > 0 && state !== 'exited' && (
-          <span className="text-[10px] text-console-fg/60">已重连 {reconnects} 次</span>
+          <span className="text-xs text-console-fg/60">已重连 {reconnects} 次</span>
         )}
         {shell && (
-          <span className="font-mono text-[10px] text-console-fg/50">{shell}</span>
+          <span className="font-mono text-xs text-console-fg/50">{shell}</span>
         )}
-        {tip && <span className="text-[10px] text-emerald-300">{tip}</span>}
+        {tip && <span className="text-xs text-emerald-300">{tip}</span>}
         <div className="ml-auto flex items-center gap-1">
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-[10px] text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-xs text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
             onClick={() => void copySelection()}
             disabled={!sessionId}
           >
@@ -473,7 +498,7 @@ export function InteractiveTerminal({ sessionId, containerReady = true }: Intera
           </button>
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-[10px] text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-xs text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
             onClick={clearScreen}
             disabled={!sessionId}
           >
@@ -481,7 +506,7 @@ export function InteractiveTerminal({ sessionId, containerReady = true }: Intera
           </button>
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-[10px] text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded border border-console-line px-1.5 py-0.5 text-xs text-console-fg/70 transition hover:bg-white/5 disabled:opacity-40"
             onClick={reconnectNow}
             disabled={!sessionId || !containerReady || state === 'reconnecting'}
           >
@@ -495,7 +520,7 @@ export function InteractiveTerminal({ sessionId, containerReady = true }: Intera
         {(!sessionId || !containerReady) && (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 text-console-fg/40">
             <PlugZap className="h-5 w-5" />
-            <span className="text-[11px]">
+            <span className="text-sm">
               {sessionId ? '容器未就绪，启动后可打开交互终端' : '未选择会话'}
             </span>
           </div>
@@ -503,6 +528,7 @@ export function InteractiveTerminal({ sessionId, containerReady = true }: Intera
       </div>
     </div>
   )
-}
+  },
+)
 
 export default InteractiveTerminal

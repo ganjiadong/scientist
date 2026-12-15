@@ -222,7 +222,7 @@ export default function AgentChatTab({
       <div className="card flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
         <Bot className="h-7 w-7 text-sky-400/70" />
         <div className="text-xs font-medium text-ink-900">流水线尚未产出台账步骤</div>
-        <div className="max-w-md text-[11px] text-ink-500">
+        <div className="max-w-md text-sm text-ink-500">
           点击顶部「启动」推进 26 个子 Agent 流程。
           {detail.execution_mode === 'manual'
             ? '当前为手动审阅模式：每个 Agent 完成自身子任务后会自动停靠在此，等待您追问、精修并手动放行下一 Agent。'
@@ -242,7 +242,7 @@ export default function AgentChatTab({
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
       {/* R6：新控制台上线，本页签保留一个版本周期（round-06 §风险与回滚） */}
-      <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-snug text-amber-200">
+      <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs leading-snug text-amber-200">
         旧对话页签：只对「已产出的 step」追问，不是实时会话。请改用右侧「Agent 控制台」
         （流式对话 / 工具调用 / 生命周期按钮 / 容器内交互终端，支持运行中插话）。
       </div>
@@ -264,7 +264,7 @@ export default function AgentChatTab({
                 onInspectCli && activeStep.runner_meta ? (
                   <button
                     type="button"
-                    className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+                    className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
                     onClick={() => onInspectCli(activeStep.step_id)}
                   >
                     <TerminalIcon className="h-3 w-3" />
@@ -275,11 +275,11 @@ export default function AgentChatTab({
             />
           ) : (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel">
-              <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1 font-mono text-[10px] text-ink-500">
+              <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1 font-mono text-xs text-ink-500">
                 <Sparkles className="h-3 w-3" />
                 结构化 CLI 块（本步骤无关联 Agent 会话，展示落库产物）
                 {activeStep.cli_session_id ? (
-                  <span className="chip border-line bg-surface !px-1 !py-0 text-[10px]">
+                  <span className="chip border-line bg-surface !px-1 !py-0 text-xs">
                     {String(activeStep.cli_session_id).slice(0, 10)}
                   </span>
                 ) : null}
@@ -295,7 +295,7 @@ export default function AgentChatTab({
 
       {/* 步骤选择器 */}
       <div className="card flex items-center gap-1.5 overflow-x-auto px-2 py-1.5">
-        <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-ink-500">
+        <span className="shrink-0 text-xs font-medium uppercase tracking-wide text-ink-500">
           执行步骤 ({detail.steps.length})
         </span>
         {detail.steps.map((step) => {
@@ -307,7 +307,7 @@ export default function AgentChatTab({
               type="button"
               onClick={() => onSelectStep(step.step_id)}
               className={cx(
-                'inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] transition',
+                'inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-sm transition',
                 isSelected
                   ? 'border-sky-400/50 bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/30'
                   : isAwaiting
@@ -315,7 +315,7 @@ export default function AgentChatTab({
                     : 'border-line bg-surface text-ink-700 hover:border-slate-600 hover:text-ink-900',
               )}
             >
-              <span className="font-mono text-[10px] opacity-75">
+              <span className="font-mono text-xs opacity-75">
                 #{step.step_index + 1}·S{step.stage}
               </span>
               <span className="font-medium">{step.role_display_name}</span>
@@ -332,33 +332,33 @@ export default function AgentChatTab({
           {/* 步骤头与结构化产出 */}
           <div className="border-b border-line bg-surface/60 px-3 py-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="chip border-line bg-panel font-mono text-[10px] text-ink-700">
+              <span className="chip border-line bg-panel font-mono text-xs text-ink-700">
                 S{activeStep.stage} · #{activeStep.step_index + 1}
               </span>
               <span className="text-xs font-semibold text-ink-900">
                 {activeStep.role_display_name}
               </span>
-              <span className="font-mono text-[10px] text-ink-500">{activeStep.role_id}</span>
+              <span className="font-mono text-xs text-ink-500">{activeStep.role_id}</span>
               <span
-                className="chip border-emerald-500/40 bg-emerald-500/15 text-[10px] text-emerald-300"
+                className="chip border-emerald-500/40 bg-emerald-500/15 text-xs text-emerald-300"
               >
                 真实端点
               </span>
-              <span className="chip border-indigo-500/35 bg-indigo-500/15 font-mono text-[10px] text-indigo-300">
+              <span className="chip border-indigo-500/35 bg-indigo-500/15 font-mono text-xs text-indigo-300">
                 {activeStep.llm_profile_name || 'default'} / {activeStep.model}
               </span>
               <RunnerBadge info={runnerOf(activeStep.role_id, activeStep.model)} />
               {activeStep.verdict && (
-                <span className={cx('chip text-[10px]', verdictTone(activeStep.verdict))}>
+                <span className={cx('chip text-xs', verdictTone(activeStep.verdict))}>
                   {activeStep.verdict}
                 </span>
               )}
-              <span className="ml-auto font-mono text-[10px] text-ink-500 tabular-nums">
+              <span className="ml-auto font-mono text-xs text-ink-500 tabular-nums">
                 {activeStep.duration_ms.toFixed(0)} ms · {formatTime(activeStep.updated_at)}
               </span>
             </div>
 
-            <div className="mt-1.5 rounded border border-line bg-console-bg/70 px-2.5 py-1.5 text-[11px] text-ink-700">
+            <div className="mt-1.5 rounded border border-line bg-console-bg/70 px-2.5 py-1.5 text-sm text-ink-700">
               <span className="font-medium text-sky-300">产出摘要：</span>
               {summaryText}
             </div>
@@ -366,7 +366,7 @@ export default function AgentChatTab({
             {Array.isArray(activeStep.output?.container_exec_results) &&
               activeStep.output.container_exec_results.length > 0 && (
                 <div className="mt-1.5 rounded border border-cyan-500/30 bg-cyan-500/5 px-2.5 py-1.5">
-                  <div className="mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-cyan-300">
+                  <div className="mb-1 flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
                     <TerminalIcon className="h-3 w-3" />
                     <span>docker exec 容器隔离执行记录 ({activeStep.output.container_exec_results.length})</span>
                   </div>
@@ -384,12 +384,12 @@ export default function AgentChatTab({
                         return (
                           <div
                             key={`${idx}-${String(item.task_id ?? item.path ?? idx)}`}
-                            className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[10px]"
+                            className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-xs"
                           >
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span
                                 className={cx(
-                                  'chip !px-1 !py-0 text-[9px]',
+                                  'chip !px-1 !py-0 text-xs',
                                   ok
                                     ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                                     : 'border-rose-500/40 bg-rose-500/15 text-rose-300',
@@ -399,18 +399,18 @@ export default function AgentChatTab({
                               </span>
                               <span className="truncate text-ink-900">{title}</span>
                               {typeof item.commit_sha === 'string' && item.commit_sha && (
-                                <span className="ml-auto text-[9px] text-ink-500">
+                                <span className="ml-auto text-xs text-ink-500">
                                   git {item.commit_sha.slice(0, 8)}
                                 </span>
                               )}
                               {typeof item.task_id === 'string' && item.task_id && (
-                                <span className="ml-auto text-[9px] text-ink-500">
+                                <span className="ml-auto text-xs text-ink-500">
                                   task {item.task_id.slice(0, 8)}
                                 </span>
                               )}
                             </div>
                             {tail && (
-                              <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap text-[9px] leading-relaxed text-ink-500">
+                              <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap text-xs leading-relaxed text-ink-500">
                                 {tail}
                               </pre>
                             )}
@@ -424,7 +424,7 @@ export default function AgentChatTab({
 
             {Array.isArray(activeStep.tool_calls) && activeStep.tool_calls.length > 0 && (
               <details className="mt-1.5 rounded border border-indigo-500/30 bg-indigo-500/5 px-2.5 py-1.5">
-                <summary className="cursor-pointer text-[10px] font-semibold text-indigo-300">
+                <summary className="cursor-pointer text-xs font-semibold text-indigo-300">
                   <TerminalIcon className="mr-1 inline h-3 w-3" />
                   工具调用 ({activeStep.tool_calls.length})
                   {typeof activeStep.turns === 'number' ? ` · ${activeStep.turns} 轮` : ''}
@@ -433,12 +433,12 @@ export default function AgentChatTab({
                   {activeStep.tool_calls.map((call, callIndex) => (
                     <div
                       key={call.call_id || `${call.name}-${callIndex}`}
-                      className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-[10px]"
+                      className="rounded border border-line bg-console-bg px-2 py-1 font-mono text-xs"
                     >
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
                           className={cx(
-                            'chip !px-1 !py-0 text-[9px]',
+                            'chip !px-1 !py-0 text-xs',
                             call.ok
                               ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                               : 'border-rose-500/40 bg-rose-500/15 text-rose-300',
@@ -454,12 +454,12 @@ export default function AgentChatTab({
                           {Math.round(call.duration_ms)}ms
                         </span>
                         {call.truncated && <span className="text-amber-300">已截断</span>}
-                        <span className="ml-auto max-w-[45%] truncate text-[9px] text-ink-500">
+                        <span className="ml-auto max-w-[45%] truncate text-xs text-ink-500">
                           {previewToolArgs(call.arguments)}
                         </span>
                       </div>
                       {(call.spill_path || call.error || call.hint) && (
-                        <div className="mt-0.5 space-y-0.5 text-[9px] leading-relaxed">
+                        <div className="mt-0.5 space-y-0.5 text-xs leading-relaxed">
                           {call.spill_path && (
                             <div className="text-ink-500">spill: {call.spill_path}</div>
                           )}
@@ -476,7 +476,7 @@ export default function AgentChatTab({
             {/* R3：步骤「证据」页签（指标台账 + task_id + spill + repro） */}
             {/* Runner 层：外部 CLI 步骤 → 「查看 CLI 任务包」（prompt.md / result.json + 脱敏复现命令） */}
             {activeStep.runner_meta && onInspectCli && (
-              <div className="mb-1 flex flex-wrap items-center gap-1.5 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[10px] text-sky-200">
+              <div className="mb-1 flex flex-wrap items-center gap-1.5 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-xs text-sky-200">
                 <TerminalIcon className="h-3 w-3" />
                 <span className="font-mono">
                   {activeStep.runner_meta.kind} ·{' '}
@@ -489,7 +489,7 @@ export default function AgentChatTab({
                 )}
                 <button
                   type="button"
-                  className="btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-[10px]"
+                  className="btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-xs"
                   onClick={() => onInspectCli(activeStep.step_id)}
                   title="查看本步的 prompt.md / result.json 与脱敏后的等效复现命令"
                 >
@@ -503,10 +503,10 @@ export default function AgentChatTab({
             <ContextCostCard step={activeStep} steps={detail.steps} />
 
             <details className="mt-1.5">
-              <summary className="cursor-pointer text-[10px] text-ink-500 hover:text-ink-900">
+              <summary className="cursor-pointer text-xs text-ink-500 hover:text-ink-900">
                 查看本步结构化输出 JSON（{activeStep.output_type}）
               </summary>
-              <pre className="mt-1 max-h-48 overflow-auto rounded border border-line bg-console-bg p-2 font-mono text-[10px] leading-relaxed text-ink-700">
+              <pre className="mt-1 max-h-48 overflow-auto rounded border border-line bg-console-bg p-2 font-mono text-xs leading-relaxed text-ink-700">
                 {JSON.stringify(activeStep.output, null, 2)}
               </pre>
             </details>
@@ -515,7 +515,7 @@ export default function AgentChatTab({
           {/* 手动等待放行提示条：放行入口已挪到右侧「Agent 控制台」（节点审批台） */}
           {isAwaitingThis && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] text-amber-200">
+              <div className="flex items-center gap-1.5 text-sm text-amber-200">
                 <Sparkles className="h-3.5 w-3.5 text-amber-400" />
                 <span>
                   该 Agent 已完成内部流程，正在等待您审阅。您可以继续对话追问/修订，满意后到右侧
@@ -557,13 +557,13 @@ export default function AgentChatTab({
                       : 'border-line bg-surface text-ink-900',
                   )}
                 >
-                  <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] text-ink-500">
+                  <div className="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-ink-500">
                     <span className="font-medium text-ink-700">
                       {msg.role === 'user' ? '研究者（您）' : activeStep.role_display_name}
                     </span>
                     {msg.model && <span className="font-mono">{msg.model}</span>}
                     {msg.revised && (
-                      <span className="chip border-emerald-500/40 bg-emerald-500/15 !py-0 text-[9px] text-emerald-300">
+                      <span className="chip border-emerald-500/40 bg-emerald-500/15 !py-0 text-xs text-emerald-300">
                         已同步修订产出
                       </span>
                     )}
@@ -587,7 +587,7 @@ export default function AgentChatTab({
                 <button
                   key={preset}
                   type="button"
-                  className="rounded border border-line bg-panel px-2 py-0.5 text-[10px] text-ink-500 transition hover:border-sky-500/40 hover:text-sky-300"
+                  className="rounded border border-line bg-panel px-2 py-0.5 text-xs text-ink-500 transition hover:border-sky-500/40 hover:text-sky-300"
                   onClick={() => setDraftMsg(preset)}
                 >
                   {preset}
@@ -621,7 +621,7 @@ export default function AgentChatTab({
                 发送
               </button>
             </div>
-            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-sm">
               <label className="flex cursor-pointer items-center gap-1.5 text-ink-700">
                 <input
                   type="checkbox"

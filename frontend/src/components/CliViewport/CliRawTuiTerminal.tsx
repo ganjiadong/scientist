@@ -191,7 +191,7 @@ export function CliRawTuiTerminal({ sessionId, ready = true, className }: CliRaw
     const term = new Terminal({
       convertEol: false,
       cursorBlink: true,
-      fontSize: 12,
+      fontSize: 14,
       lineHeight: 1.35,
       fontFamily:
         'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
@@ -257,7 +257,7 @@ export function CliRawTuiTerminal({ sessionId, ready = true, className }: CliRaw
 
   return (
     <div className={cx('flex min-h-0 flex-1 flex-col overflow-hidden rounded-md border border-line bg-[#0a0f1a]', className)}>
-      <div className="flex shrink-0 items-center gap-2 border-b border-line/70 bg-panel/80 px-2 py-1 font-mono text-[10px]">
+      <div className="flex shrink-0 items-center gap-2 border-b border-line/70 bg-panel/80 px-2 py-1 font-mono text-xs">
         <PlugZap className="h-3.5 w-3.5 text-ink-500" />
         <span className="text-ink-700">原生终端 TUI</span>
         {label ? <span className="text-ink-500">· {label}</span> : null}
@@ -277,7 +277,7 @@ export function CliRawTuiTerminal({ sessionId, ready = true, className }: CliRaw
         {notice ? <span className="truncate text-rose-300">{notice}</span> : null}
         <button
           type="button"
-          className="btn btn-ghost ml-auto !px-1 !py-0.5 !text-[10px]"
+          className="btn btn-ghost ml-auto !px-1 !py-0.5 !text-xs"
           onClick={() => connect(true)}
           title="重新接管（会重新注入 pf_gw_ 令牌）"
         >
@@ -286,7 +286,7 @@ export function CliRawTuiTerminal({ sessionId, ready = true, className }: CliRaw
         </button>
       </div>
       {!ready ? (
-        <div className="flex flex-1 items-center justify-center px-3 text-center font-mono text-[11px] text-amber-300">
+        <div className="flex flex-1 items-center justify-center px-3 text-center font-mono text-sm text-amber-300">
           该会话没有关联正在运行的容器：请先启动项目容器，再切到原生终端 TUI。
         </div>
       ) : (

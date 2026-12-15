@@ -53,7 +53,7 @@ function CopyButton({
   return (
     <button
       type="button"
-      className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+      className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
       disabled={disabled || !text}
       onClick={() => onCopy(text, label)}
       title={`复制${label}`}
@@ -158,11 +158,11 @@ export default function StepCliInspectorModal({
       width="max-w-4xl"
       footer={
         <>
-          <button type="button" className="btn btn-ghost !py-1 text-[11px]" onClick={() => void load()}>
+          <button type="button" className="btn btn-ghost !py-1 text-sm" onClick={() => void load()}>
             <RefreshCw className={cx('h-3 w-3', loading && 'animate-spin')} />
             重新读取
           </button>
-          <button type="button" className="btn !py-1 text-[11px]" onClick={onClose}>
+          <button type="button" className="btn !py-1 text-sm" onClick={onClose}>
             关闭
           </button>
         </>
@@ -170,7 +170,7 @@ export default function StepCliInspectorModal({
     >
       <div className="space-y-2.5">
         {meta && (
-          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="chip border-sky-500/40 bg-sky-500/15 font-mono text-sky-300">
               {meta.kind}
             </span>
@@ -196,7 +196,7 @@ export default function StepCliInspectorModal({
 
         {/* 等效复现命令 */}
         <div className="rounded-md border border-line bg-console-bg">
-          <div className="flex items-center gap-1.5 border-b border-line px-2 py-1 text-[10px] text-ink-500">
+          <div className="flex items-center gap-1.5 border-b border-line px-2 py-1 text-xs text-ink-500">
             <Terminal className="h-3 w-3" />
             <span className="font-medium text-ink-700">等效复现命令</span>
             <span className="text-ink-500">（在任务工作区根目录执行；已脱敏）</span>
@@ -209,7 +209,7 @@ export default function StepCliInspectorModal({
               />
             </span>
           </div>
-          <pre className="max-h-32 overflow-auto px-2 py-1.5 font-mono text-[10px] leading-relaxed text-ink-700">
+          <pre className="max-h-32 overflow-auto px-2 py-1.5 font-mono text-xs leading-relaxed text-ink-700">
             {meta?.repro_command || '（本步没有记录复现命令：Runner 未落盘任务包）'}
           </pre>
         </div>
@@ -217,7 +217,7 @@ export default function StepCliInspectorModal({
         {/* Phase 5 · 步骤级 Git 快照：Diff 摘要 + 一键回滚（二次确认） */}
         {meta?.pre_snapshot_ref && (
           <div className="rounded-md border border-line bg-console-bg">
-            <div className="flex items-center gap-1.5 border-b border-line px-2 py-1 text-[10px] text-ink-500">
+            <div className="flex items-center gap-1.5 border-b border-line px-2 py-1 text-xs text-ink-500">
               <History className="h-3 w-3" />
               <span className="font-medium text-ink-700">步骤 Git 快照</span>
               <span className="truncate font-mono text-ink-500" title={meta.pre_snapshot_ref}>
@@ -228,7 +228,7 @@ export default function StepCliInspectorModal({
                   <span className="flex items-center gap-1">
                     <button
                       type="button"
-                      className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px] !text-rose-300"
+                      className="btn btn-ghost !px-1.5 !py-0.5 !text-xs !text-rose-300"
                       disabled={rollbacking}
                       onClick={() => void handleRollback()}
                     >
@@ -237,7 +237,7 @@ export default function StepCliInspectorModal({
                     </button>
                     <button
                       type="button"
-                      className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+                      className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
                       onClick={() => setRollbackState('idle')}
                     >
                       取消
@@ -246,7 +246,7 @@ export default function StepCliInspectorModal({
                 ) : (
                   <button
                     type="button"
-                    className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+                    className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
                     onClick={() => setRollbackState('confirm')}
                     title="把工作区恢复到本步执行前（回滚前的脏改动会先打成保险快照）"
                   >
@@ -256,22 +256,22 @@ export default function StepCliInspectorModal({
                 )}
               </span>
             </div>
-            <pre className="max-h-32 overflow-auto px-2 py-1.5 font-mono text-[10px] leading-relaxed text-ink-700">
+            <pre className="max-h-32 overflow-auto px-2 py-1.5 font-mono text-xs leading-relaxed text-ink-700">
               {meta.post_diff_stat || '（本步之后工作区没有改动）'}
             </pre>
             {rollbackState === 'confirm' && (
-              <div className="border-t border-line px-2 py-1 text-[10px] text-amber-300">
+              <div className="border-t border-line px-2 py-1 text-xs text-amber-300">
                 回滚会覆盖本步之后的全部工作区改动（`.pf/` 平台目录不动）。确认前建议先看一眼上面的 Diff 摘要。
               </div>
             )}
             {rollbackMessage && (
-              <div className="border-t border-line px-2 py-1 text-[10px] text-emerald-300">{rollbackMessage}</div>
+              <div className="border-t border-line px-2 py-1 text-xs text-emerald-300">{rollbackMessage}</div>
             )}
           </div>
         )}
 
         {error && (
-          <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-300">
+          <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-xs text-rose-300">
             {error}
           </div>
         )}
@@ -286,7 +286,7 @@ export default function StepCliInspectorModal({
               <button
                 key={key}
                 type="button"
-                className={cx('tab !text-[11px]', active && 'tab-active')}
+                className={cx('tab !text-sm', active && 'tab-active')}
                 onClick={() => setTab(key)}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -296,7 +296,7 @@ export default function StepCliInspectorModal({
             )
           })}
           {loading && <Loader2 className="ml-1 h-3 w-3 animate-spin text-ink-400" />}
-          <span className="ml-auto flex items-center gap-1 text-[10px] text-ink-500">
+          <span className="ml-auto flex items-center gap-1 text-xs text-ink-500">
             {file && (
               <>
                 <span className="font-mono">{formatBytes(file.size)}</span>
@@ -315,11 +315,11 @@ export default function StepCliInspectorModal({
         </div>
 
         {file ? (
-          <pre className="max-h-[46vh] overflow-auto rounded border border-line bg-console-bg p-2 font-mono text-[10px] leading-relaxed text-ink-700">
+          <pre className="max-h-[46vh] overflow-auto rounded border border-line bg-console-bg p-2 font-mono text-xs leading-relaxed text-ink-700">
             {file.content}
           </pre>
         ) : (
-          <div className="rounded border border-line bg-panel px-3 py-6 text-center text-[11px] text-ink-500">
+          <div className="rounded border border-line bg-panel px-3 py-6 text-center text-sm text-ink-500">
             {loading
               ? `正在读取 ${fileLabel}…`
               : `没有 ${fileLabel}：本步可能没有外部 CLI 执行记录，或任务包已被清理。`}

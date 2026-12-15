@@ -24,7 +24,7 @@ export default function WorkflowBoard({ detail }: { detail: PipelineDetailRespon
   if (scopes.length === 0 && attempts.length === 0) return null
   return (
     <div className="card space-y-2 p-2">
-      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-700">
+      <div className="flex flex-wrap items-center gap-1.5 text-sm text-ink-700">
         <span className="font-semibold text-ink-100">R4 · 节点 / 作用域</span>
         <span className="chip border-line bg-surface font-mono">
           workflow {detail.workflow_version === 1 ? 'v1（旧流程·只读推进）' : 'v2（声明式）'}
@@ -56,17 +56,17 @@ export default function WorkflowBoard({ detail }: { detail: PipelineDetailRespon
                 className={cx('min-w-[190px] rounded-md border px-2 py-1.5', statusTone(scope.status))}
                 title={scope.eliminate_reason ?? scope.title}
               >
-                <div className="flex items-center gap-1 text-[11px] font-semibold">
+                <div className="flex items-center gap-1 text-sm font-semibold">
                   <span className="truncate font-mono">{scope.idea_id}</span>
-                  <span className="ml-auto shrink-0 text-[10px] opacity-80">{scope.status}</span>
+                  <span className="ml-auto shrink-0 text-xs opacity-80">{scope.status}</span>
                 </div>
-                <div className="mt-0.5 truncate text-[10px] opacity-80">{scope.title}</div>
+                <div className="mt-0.5 truncate text-xs opacity-80">{scope.title}</div>
                 {nodes.length > 0 && (
                   <div className="mt-0.5 flex flex-wrap gap-1">
                     {nodes.slice(0, 6).map((item) => (
                       <span
                         key={`${scope.idea_id}-${item.node}`}
-                        className={cx('rounded border px-1 font-mono text-[9px]', statusTone(item.status))}
+                        className={cx('rounded border px-1 font-mono text-xs', statusTone(item.status))}
                       >
                         {item.node}·{item.status}
                       </span>
@@ -74,7 +74,7 @@ export default function WorkflowBoard({ detail }: { detail: PipelineDetailRespon
                   </div>
                 )}
                 {loops.length > 0 && (
-                  <div className="mt-0.5 truncate font-mono text-[9px] opacity-70">
+                  <div className="mt-0.5 truncate font-mono text-xs opacity-70">
                     {loops.map(([key, value]) => `${key.split('::')[0]}=${value}`).join(' ')}
                   </div>
                 )}

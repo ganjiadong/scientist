@@ -6,12 +6,12 @@
  *
  * 覆盖：
  * 1. `components/AgentConsole/` 下 8 个组件文件存在且各自 `export default`；
- * 2. `PipelinePage.tsx` 挂载了 `AgentConsolePanel`（并给旧对话页签打了 `(旧)` 标记），
- *    右侧「节点审批台」默认展开、可收起；
+ * 2. `PipelinePage.tsx` 的 4 页签结构：主区挂载 `AgentConsolePanel`，不再有右侧常驻栏；
  * 3. `ExperimentWorkbenchPage.tsx` 同时挂载 `InteractiveTerminal` 与 `AgentConsolePanel`；
  * 4. `SessionToolbar` / `ApprovalControls` 不出现 `localStorage`（按钮态只认后端 `status` +
  *    `allowed_actions`），审批门控只有 `approve` / `reject` 两个动作；
- * 5. 交互细节的硬指标：1.2s 轮询 / 最近 200 条 / 3 条 WS LRU / 按 `last_seq` 补拉 / seq 去重。
+ * 5. 交互细节的硬指标：1.2s 轮询 / 最近 200 条 / 3 条 WS LRU / 按 `last_seq` 补拉 / seq 去重；
+ * 6. Phase 2 体验：自动跟随当前阶段、历史会话提示、可折叠列表、新手空态主按钮。
  */
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
@@ -32,9 +32,8 @@ const componentFiles = [
 const apiPath = new URL('../../frontend/src/api/agentSessions.ts', import.meta.url)
 const typesPath = new URL('../../frontend/src/api/types.ts', import.meta.url)
 const pipelinePagePath = new URL('../../frontend/src/pages/PipelinePage.tsx', import.meta.url)
-/** 旧对话页签在第四步抽成独立组件，约束不变、只是换了文件 */
-const pipelineChatTabPath = new URL(
-  '../../frontend/src/pages/pipeline/AgentChatTab.tsx',
+const pipelineTerminalTabPath = new URL(
+  '../../frontend/src/pages/pipeline/LinkedContainerTab.tsx',
   import.meta.url,
 )
 const workbenchPagePath = new URL(
@@ -71,17 +70,25 @@ test('AgentConsole：容器接收 pipelineId / projectId 且左侧列表右侧�
   assert.equal(src.includes('SessionDetail'), true, '容器应渲染 SessionDetail')
 })
 
-test('AgentConsole：列表 1.2s 轮询摘要（不建 WS）', () => {
+test('AgentConsole：列表 1.2s 轮询摘要（不建 WS），只展示阶段/角色/中文状态', () => {
   const src = readComponent('SessionList.tsx')
   assert.match(src, /SESSION_LIST_POLL_MS = 1200/, '列表轮询间隔应为 1200ms')
   assert.equal(src.includes('listAgentSessions'), true, '列表应走 GET /api/v1/agent-sessions')
   assert.equal(src.includes('new WebSocket'), false, '列表不应建立 WS（WS 只给选中会话）')
-  for (const field of ['allowed_actions', 'turn_count', 'usage']) {
+  for (const text of ['进行中', '待你确认', '已完成', '失败']) {
+    assert.equal(src.includes(text), true, `列表应显示中文状态「${text}」`)
+  }
+  assert.match(src, /阶段 S/, '列表应按阶段分组展示')
+  // 开发字段不再出现在列表卡片上
+  assert.equal(src.includes('session.session_id.slice'), false, '列表不应展示 session_id')
+  assert.equal(src.includes('node {session.node_id}'), false, '列表不应展示 node_id')
+  assert.equal(src.includes('@{session.scope_key}'), false, '列表不应展示 scope_key')
+  for (const field of ['turn_count', 'usage']) {
     assert.equal(src.includes(field), true, `列表卡片应展示 ${field}`)
   }
 })
 
-test('AgentConsole：详情 = CLI 原生视口（不再有五页签）', () => {
+test('AgentConsole：详情 = CLI 原生视口（头部降噪，技术字段进抽屉）', () => {
   const src = readComponent('SessionDetail.tsx')
   assert.equal(src.includes('CliAgentViewport'), true, '详情主体应为 <CliAgentViewport />')
   assert.match(src, /<CliAgentViewport\s+sessionId=/, '视口应接收 sessionId')
@@ -92,6 +99,12 @@ test('AgentConsole：详情 = CLI 原生视口（不再有五页签）', () => {
   assert.equal(src.includes('SessionTerminal'), false, '不再有独立的容器 bash 页签')
   assert.equal(src.includes('上下文与诊断'), true, '上下文与原始事件应保留为折叠抽屉（不占主视野）')
   assert.equal(src.includes('fetchAgentSessionApprovals'), true, '应拉取 GET /:id/approvals')
+  // 头部只保留阶段/角色/状态；session_id 等技术字段收进抽屉
+  assert.equal(src.includes('session.session_id.slice'), false, '头部不应再展示 session_id')
+  assert.equal(src.includes('ContextRow label="session_id"'), true, '诊断抽屉应包含 session_id')
+  assert.equal(src.includes('runner_kind'), true, '诊断抽屉应包含 runner_kind')
+  assert.equal(src.includes('last_event_seq'), true, '诊断抽屉应包含 last_event_seq')
+  assert.equal(src.includes('已完成，等待你确认'), true, '待确认横幅文案应清晰')
 })
 
 test('CliViewport：组件套件齐全（结构化流 / 原生 TUI / 状态条 / 归约）', () => {
@@ -119,16 +132,21 @@ test('CliViewport：组件套件齐全（结构化流 / 原生 TUI / 状态条 /
   }
   assert.equal(composer.includes('detectTrigger'), true, '应识别 `/` 与 `@` 触发补全')
   assert.equal(composer.includes("'Escape'"), true, 'Esc 应触发中断')
+  assert.equal(composer.includes('直接输入指令或修改意见，回车发送'), true, '输入框应有直观中文引导')
+  assert.equal(composer.includes('停止 / 中断'), true, '运行中应显式展示停止按钮')
 
   // 原生 TUI 视图连的是 Phase 3 新增的 WebSocket 通道
   const tui = read(new URL('CliRawTuiTerminal.tsx', viewportDir))
   assert.equal(tui.includes('agentSessionTuiSocketUrl'), true, '原生 TUI 应走 /:id/tui/ws')
   assert.equal(tui.includes('FitAddon'), true, '应支持自适应 resize')
+  assert.match(tui, /fontSize: 14/, 'TUI 字号应提升到 14')
+  assert.match(tui, /lineHeight: 1\.35/, 'TUI 行高应提升到 1.35')
 
-  // 双视图切换
+  // 双视图切换（保留既有能力，文案改为傻瓜化中文）
   const viewport = read(new URL('CliAgentViewport.tsx', viewportDir))
-  assert.equal(viewport.includes('结构化流'), true, '应有「结构化流」视图')
-  assert.equal(viewport.includes('原生终端 TUI'), true, '应有「原生终端 TUI」视图')
+  assert.equal(viewport.includes('对话流'), true, '应有「对话流」视图')
+  assert.equal(viewport.includes('终端画面'), true, '应有「终端画面」视图')
+  assert.equal(viewport.includes('session_id'), true, '技术字段应可在抽屉中查看')
 })
 
 test('AgentConsole：流式不重渲染 + 只渲染最近 200 条', () => {
@@ -193,7 +211,11 @@ test('节点审批台：工具条与详情横幅都渲染 ApprovalControls', () 
     true,
     '待审批横幅应在 awaiting_input 时出现',
   )
-  assert.equal(detail.includes('已完成，等待你审批'), true, '横幅文案应含「已完成，等待你审批」')
+  assert.equal(detail.includes('已完成，等待你确认'), true, '横幅文案应含「已完成，等待你确认」')
+  assert.equal(detail.includes('确认并进入下一阶段'), false, '主/次按钮文案在 ApprovalControls 中统一维护')
+  const approve = readComponent('ApprovalControls.tsx')
+  assert.equal(approve.includes('确认并进入下一阶段'), true, 'banner 变体主按钮应为「确认并进入下一阶段」')
+  assert.equal(approve.includes('退回并提出修改意见'), true, 'banner 变体次按钮应为「退回并提出修改意见」')
 })
 
 test('节点审批台：容器按 approve/reject 响应切会话并给 toast', () => {
@@ -272,35 +294,35 @@ test('API：types.ts 补齐会话视图/事件帧类型', () => {
   }
 })
 
-test('PipelinePage：挂载节点审批台（默认展开）并给旧对话页签打 (旧) 标记', () => {
+test('PipelinePage：4 页签 + 主区挂载当前阶段 Agent（无右侧常驻栏）', () => {
   const src = read(pipelinePagePath)
-  assert.equal(src.includes('AgentConsolePanel'), true, 'PipelinePage 应挂载 AgentConsolePanel')
-  assert.match(src, /<AgentConsolePanel\s+pipelineId=/, '挂载时应传 pipelineId')
-  assert.equal(src.includes('Agent 对话与成果精修 (旧)'), true, '旧对话页签应标注 (旧)')
-  assert.equal(src.includes('Agent 控制台'), true, '应有「Agent 控制台」折叠面板标题')
-  assert.match(
-    src,
-    /const \[agentConsoleOpen, setAgentConsoleOpen\] = useState\(true\)/,
-    '右侧「节点审批台」应默认展开（仍保留收起按钮）',
-  )
-  assert.equal(src.includes("'w-8'"), true, '收起时应只留 8px 竖条')
-  assert.equal(src.includes('bg-amber-400'), true, '收起按钮上应有待审批的琥珀色徽标')
+  assert.match(src, /type CenterTab = 'agent' \| 'workspace' \| 'share' \| 'terminal'/, '应为 4 页签结构')
+  assert.match(src, /<AgentConsolePanel\s+pipelineId=/, '主区应挂载 AgentConsolePanel 并传 pipelineId')
+  assert.equal(src.includes('AgentConsoleAside'), false, '不应再有窄栏 AgentConsoleAside')
+  assert.equal(src.includes('Agent 对话与成果精修 (旧)'), false, '旧对话页签应已移除')
+  assert.equal(src.includes('ModelAndPromptPanel'), false, '模型面板应已收纳为弹窗')
 })
 
-test('PipelinePage：旧对话页签的放行改为跳转控制台审批', () => {
-  // 旧对话页签已抽到 pages/pipeline/AgentChatTab.tsx（第四步瘦身），约束逐一保留
-  const tabSrc = read(pipelineChatTabPath)
-  assert.equal(tabSrc.includes('去控制台审批该 Agent'), true, '旧页签按钮文案应为「去控制台审批该 Agent」')
-  assert.equal(
-    tabSrc.includes('onAdvance'),
-    false,
-    '旧页签不应再直接 onAdvance（放行统一走控制台审批）',
-  )
-  assert.equal(tabSrc.includes('onOpenConsole'), true, '旧页签应通过 onOpenConsole 打开右侧控制台')
-  // 页面仍挂载抽出的页签组件（不是遗留内联实现）
-  const pageSrc = read(pipelinePagePath)
-  assert.match(pageSrc, /import AgentChatTab from '\.\/pipeline\/AgentChatTab'/, '页面应引用抽出的页签组件')
-  assert.match(pageSrc, /<AgentChatTab\s/, '页面应挂载 AgentChatTab')
+test('PipelinePage：自动跟随与新手指引（源码约束）', () => {
+  const panel = readComponent('AgentConsolePanel.tsx')
+  assert.match(panel, /useState\(true\)/, '自动跟随当前阶段应默认开启')
+  assert.equal(panel.includes('自动跟随当前阶段'), true, '应展示自动跟随状态')
+  assert.equal(panel.includes('正在查看历史阶段'), true, '查看历史会话时应提示')
+  assert.equal(panel.includes('回到当前阶段'), true, '应提供一键回到当前阶段')
+  assert.equal(panel.includes('onStartPipeline'), true, '空态应支持一键启动流水线')
+  assert.equal(panel.includes('立即启动流水线'), true, '空态主按钮文案应明确')
+  assert.equal(panel.includes('w-[260px]'), true, '会话栏默认宽度应为 260px')
+  assert.equal(panel.includes('listCollapsed'), true, '会话栏应支持折叠/展开')
+})
+
+test('PipelinePage：绑定容器终端不再有 docker exec 记录，提交后清空输入框', () => {
+  const src = read(pipelineTerminalTabPath)
+  assert.equal(src.includes('InteractiveTerminal'), true, '终端页签应挂载 InteractiveTerminal')
+  assert.equal(src.includes('docker exec'), false, '不应再出现 docker exec 记录列表')
+  assert.equal(src.includes('listSessionTasks'), false, '不应再轮询 listSessionTasks')
+  assert.equal(src.includes('TerminalLogViewer'), false, '不应再挂载 TerminalLogViewer')
+  assert.match(src, /setCmdInput\(''\)/, '提交命令后必须立即清空输入框')
+  assert.match(src, /sendCommand\(cmd\)/, '命令应写入真 PTY')
 })
 
 test('ExperimentWorkbenchPage：右栏三页签含交互终端与 Agent 控制台', () => {
@@ -333,9 +355,12 @@ test('配置中心：端点上下文窗口可编辑 + 探测按钮，且不再�
 
   const pipeline = read(pipelinePagePath)
   assert.equal(pipeline.includes('maxTokensDraft'), false, '流水线弹窗不应再覆盖 max_tokens')
+  const modelPromptModal = read(
+    new URL('../../frontend/src/pages/pipeline/ModelPromptModal.tsx', import.meta.url),
+  )
   assert.equal(
-    pipeline.includes('输出上限由 LLM 端点决定'),
+    modelPromptModal.includes('输出上限由 LLM 端点决定'),
     true,
-    '流水线弹窗应提示输出上限由端点决定',
+    '模型与 Prompt 弹窗应提示输出上限由端点决定',
   )
 })

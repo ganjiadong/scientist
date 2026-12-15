@@ -70,7 +70,7 @@ function Badge({ ok, text }: { ok: boolean; text: string }) {
   return (
     <span
       className={cx(
-        'inline-flex items-center gap-1 rounded border px-1 font-mono text-[10px]',
+        'inline-flex items-center gap-1 rounded border px-1 font-mono text-xs',
         ok
           ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
           : 'border-ink-300/40 bg-surface text-ink-500',
@@ -109,14 +109,14 @@ function GatewayBlock({ gateway }: { gateway: SystemGatewayStatsView }) {
       />
       {gateway.running ? (
         <>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-ink-500">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-ink-500">
             <span>
               {gateway.host}:{gateway.port}
             </span>
             <span>· 活跃租约 {gateway.active_tokens ?? 0}</span>
             <span>· uptime {humanUptime(gateway.uptime_ms)}</span>
           </div>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-ink-700">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-ink-700">
             <span>
               LLM 请求 {llm?.total_requests ?? 0}（成功 {llm?.success_requests ?? 0} / 失败{' '}
               {llm?.error_requests ?? 0}）
@@ -129,15 +129,15 @@ function GatewayBlock({ gateway }: { gateway: SystemGatewayStatsView }) {
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1">
-            <span className="font-mono text-[10px] text-ink-500">MCP {mcp?.total_calls ?? 0} 次</span>
+            <span className="font-mono text-xs text-ink-500">MCP {mcp?.total_calls ?? 0} 次</span>
             {mcp?.error_calls ? (
-              <span className="font-mono text-[10px] text-rose-300">错误 {mcp.error_calls}</span>
+              <span className="font-mono text-xs text-rose-300">错误 {mcp.error_calls}</span>
             ) : null}
             {['pf_submit_result', 'pf_get_stage_context', 'pf_share_pull', 'pf_report_blocked', 'pf_request_approval'].map(
               (tool) => (
                 <span
                   key={tool}
-                  className="chip !px-1 !py-0 border-line bg-canvas font-mono text-[10px] text-ink-500"
+                  className="chip !px-1 !py-0 border-line bg-canvas font-mono text-xs text-ink-500"
                   title={tool}
                 >
                   {tool.replace(/^pf_/, '')} {byTool[tool] ?? 0}
@@ -147,7 +147,7 @@ function GatewayBlock({ gateway }: { gateway: SystemGatewayStatsView }) {
           </div>
         </>
       ) : (
-        <div className="font-mono text-[10px] text-ink-500">
+        <div className="font-mono text-xs text-ink-500">
           网关未启动：CLI 会回落到直连端点（容器里拿不到 `pf_gw_` 临时令牌）
         </div>
       )}
@@ -167,7 +167,7 @@ function ToolingBlock({ tooling }: { tooling: SystemToolingView }) {
           </span>
         }
       />
-      <div className="truncate font-mono text-[10px] text-ink-500" title={tooling.root_dir}>
+      <div className="truncate font-mono text-xs text-ink-500" title={tooling.root_dir}>
         {tooling.root_dir}
         <span className="ml-1 text-ink-300">→ 容器 {tooling.container_mount_path}:ro</span>
       </div>
@@ -176,7 +176,7 @@ function ToolingBlock({ tooling }: { tooling: SystemToolingView }) {
           <span
             key={binary.name}
             className={cx(
-              'chip !px-1 !py-0 font-mono text-[10px]',
+              'chip !px-1 !py-0 font-mono text-xs',
               binary.available
                 ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
                 : 'border-ink-300/40 bg-canvas text-ink-500',
@@ -194,7 +194,7 @@ function ToolingBlock({ tooling }: { tooling: SystemToolingView }) {
         ))}
       </div>
       {!tooling.ready ? (
-        <div className="font-mono text-[10px] text-amber-300">修复：{tooling.setup_command}</div>
+        <div className="font-mono text-xs text-amber-300">修复：{tooling.setup_command}</div>
       ) : null}
     </div>
   )
@@ -211,7 +211,7 @@ function PolicyBlock({ policy }: { policy: SystemRuntimePolicyView }) {
           <span className="ml-auto">
             <span
               className={cx(
-                'inline-flex items-center gap-1 rounded border px-1 font-mono text-[10px]',
+                'inline-flex items-center gap-1 rounded border px-1 font-mono text-xs',
                 suspends
                   ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
                   : 'border-sky-500/35 bg-sky-500/15 text-sky-300',
@@ -222,12 +222,12 @@ function PolicyBlock({ policy }: { policy: SystemRuntimePolicyView }) {
           </span>
         }
       />
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-ink-700">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-ink-700">
         <span>profile {policy.profile_env}</span>
         <span className="text-ink-500">approval {policy.approval_policy}</span>
         <span className="text-ink-500">sandbox {policy.sandbox_mode}</span>
       </div>
-      <div className="font-mono text-[10px] text-ink-500">
+      <div className="font-mono text-xs text-ink-500">
         {suspends
           ? `pf_request_approval 会挂起等待点击（超时 ${humanDuration(policy.mcp_approval_timeout_ms)} 自动拒绝）`
           : 'pf_request_approval 秒回放行；要人工挂起请设 PAPER_FACTORY_RUNTIME_PROFILE=on_request'}
@@ -258,16 +258,16 @@ function RecentEventsDrawer({ events }: { events: readonly SystemGatewayRecentEv
     <div className="mt-1.5 rounded-md border border-line bg-surface/40">
       <button
         type="button"
-        className="flex w-full items-center gap-1.5 px-2 py-1 text-left text-[11px] text-ink-700 transition hover:text-ink-900"
+        className="flex w-full items-center gap-1.5 px-2 py-1 text-left text-sm text-ink-700 transition hover:text-ink-900"
         onClick={() => setOpen((value) => !value)}
       >
         {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
         <span className="font-medium">最近网关 / MCP 调用（{events.length} 条）</span>
-        <span className="ml-auto font-mono text-[10px] text-ink-300">{open ? '收起' : '展开'}</span>
+        <span className="ml-auto font-mono text-xs text-ink-300">{open ? '收起' : '展开'}</span>
       </button>
       {open ? (
         rows.length === 0 ? (
-          <div className="border-t border-line/60 px-2 py-1 font-mono text-[10px] text-ink-500">
+          <div className="border-t border-line/60 px-2 py-1 font-mono text-xs text-ink-500">
             （还没有网关调用；跑一步 CLI 就会出现在这里）
           </div>
         ) : (
@@ -275,7 +275,7 @@ function RecentEventsDrawer({ events }: { events: readonly SystemGatewayRecentEv
             {rows.map((item, index) => (
               <div
                 key={`${item.at}-${index}`}
-                className="flex flex-wrap items-center gap-1.5 border-b border-line/40 px-2 py-0.5 font-mono text-[10px] last:border-b-0"
+                className="flex flex-wrap items-center gap-1.5 border-b border-line/40 px-2 py-0.5 font-mono text-xs last:border-b-0"
               >
                 <span className="shrink-0 text-ink-300">{formatTime(item.at)}</span>
                 <span
@@ -365,12 +365,12 @@ export function CliRuntimeStatusCard({ className }: CliRuntimeStatusCardProps) {
       <div className="mb-1.5 flex flex-wrap items-center gap-2">
         <Activity className="h-3.5 w-3.5 text-sky-400" />
         <span className="text-xs font-semibold text-ink-900">CLI 运行时状态</span>
-        <span className="font-mono text-[10px] text-ink-300">只读 · 不含任何令牌或密钥</span>
+        <span className="font-mono text-xs text-ink-300">只读 · 不含任何令牌或密钥</span>
         <div className="ml-auto flex items-center gap-1">
           <button
             type="button"
             className={cx(
-              'btn btn-ghost !px-1.5 !py-0.5 !text-[10px]',
+              'btn btn-ghost !px-1.5 !py-0.5 !text-xs',
               auto ? 'text-sky-300' : 'text-ink-500',
             )}
             onClick={() => setAuto((value) => !value)}
@@ -381,7 +381,7 @@ export function CliRuntimeStatusCard({ className }: CliRuntimeStatusCardProps) {
           </button>
           <button
             type="button"
-            className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+            className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
             onClick={() => void copyDiagnostics()}
             disabled={copyState === 'copying'}
             title="复制 GET /api/v1/system/cli-diagnostics 的脱敏 JSON（真机排障用）"
@@ -397,7 +397,7 @@ export function CliRuntimeStatusCard({ className }: CliRuntimeStatusCardProps) {
           </button>
           <button
             type="button"
-            className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+            className="btn btn-ghost !px-1.5 !py-0.5 !text-xs"
             onClick={() => void load()}
             disabled={loading}
             title="重新读取 /api/v1/system/cli-runtime"
@@ -409,11 +409,11 @@ export function CliRuntimeStatusCard({ className }: CliRuntimeStatusCardProps) {
       </div>
 
       {error ? (
-        <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] text-rose-300">
+        <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-sm text-rose-300">
           {error}
         </div>
       ) : !view ? (
-        <div className="flex items-center gap-1.5 px-1 py-1 font-mono text-[10px] text-ink-500">
+        <div className="flex items-center gap-1.5 px-1 py-1 font-mono text-xs text-ink-500">
           <Loader2 className="h-3 w-3 animate-spin" />
           读取运行时状态…
         </div>

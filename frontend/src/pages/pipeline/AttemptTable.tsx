@@ -23,7 +23,7 @@ export default function AttemptTable({
       <div>
         <button
           type="button"
-          className="flex items-center gap-1 text-[11px] text-ink-500 hover:text-ink-100"
+          className="flex items-center gap-1 text-sm text-ink-500 hover:text-ink-100"
           onClick={() => setAttemptsOpen((prev) => !prev)}
         >
           <ChevronRight className={cx('h-3 w-3 transition', attemptsOpen && 'rotate-90')} />
@@ -31,7 +31,7 @@ export default function AttemptTable({
         </button>
         {attemptsOpen && (
           <div className="mt-1 max-h-48 overflow-auto rounded border border-line">
-            <table className="w-full text-left text-[10px]">
+            <table className="w-full text-left text-xs">
               <thead className="bg-surface text-ink-500">
                 <tr>
                   <th className="px-1.5 py-0.5">#</th>
