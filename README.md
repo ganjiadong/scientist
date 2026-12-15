@@ -529,6 +529,31 @@ Phase 6 的审批只在内存的假 store 上验证过，真实 `store` 链路�
 安全边界：`getStats()` 只回**数量与名称** —— 任何 `pf_gw_*` 令牌原文、上游 `api_key`、
 请求体都不会出现在这个接口里（有单测直接把 JSON 序列化后断言不含 `pf_gw_` 与密钥）。
 
+### Phase 8：排障体验收口 + 多 Runner 热切换验收
+
+- **429 进统一口径与时间线**：预算熔断现在也累加 `total_requests` / `error_requests` /
+  `rate_limited_429`（保持 `total = success + error`），并往 `recent_events` 推一条
+  `status: 429` 的 LLM 事件 —— 前端时间线上能直接定位「预算在哪里被打爆」。
+- **卡片增强**：`<CliRuntimeStatusCard />` 底部新增默认收起的「最近网关 / MCP 调用（N 条）」抽屉
+  （最新在前、状态码着色：2xx 绿 / 429 琥珀 / 其它红）；头部新增「自动刷新 5s」开关（默认关闭，
+  卸载即清理定时器）与「复制诊断 JSON」按钮（2 秒后提示自动复位）。
+- **一键诊断快照**：`GET /api/v1/system/cli-diagnostics` 返回**严格脱敏**的 JSON ——
+  `version` / `node_version` / `platform` / `generated_at` + 与 `/cli-runtime` **同源**的运行时视图 +
+  `active_sessions_summary`（只含 `session_id` / `mode` / `runner_kind` / `status` / `input_tokens` /
+  `output_tokens`）。组装逻辑在 `server/system/cliRuntime.ts`（可单测），**不含**消息正文、环境变量、
+  `pf_gw_*` 令牌或上游 `api_key`。
+- **`--switch-runner`（多 Runner 热切换真机验收）**：
+
+```bash
+npm run acceptance:fullstack -- --live \
+  --runner codex --switch-runner claude_code
+```
+
+  在 E 段只读探活通过后追加一步：等会话回 idle → `PATCH /api/v1/agent-sessions/:id/runner`
+  （`handoff: true`，生成并写入 Handoff Digest）→ 用新 Runner 再发一句只读探活 →
+  断言新 Runner 正常回复且 `usage.input_tokens` 增量 > 0（证明它同样走统一网关）。
+  不传 `--switch-runner` 时 E 段行为与离线 A–D 的 14 项完全不变。
+
 ---
 
 ## 快速开始：一键部署

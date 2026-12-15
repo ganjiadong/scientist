@@ -565,7 +565,21 @@ export async function startLlmGateway(options: LlmGatewayOptions = {}): Promise<
           return
         }
         if (overBudget(entry)) {
+          // Phase 8 · 429 也走统一口径（`total_requests === success_requests + error_requests`）
+          // 并且进事件环 —— 否则前端时间线上看不到「预算在哪里被打爆」。
+          // 只记模型名 / 状态 / 耗时 / 会话 id，令牌与密钥一律不出网关。
+          const overBudgetLatencyMs = Math.max(0, Date.now() - startedAt)
+          llmStats.total_requests += 1
+          llmStats.error_requests += 1
           llmStats.rate_limited_429 += 1
+          pushGatewayEvent({
+            at: new Date().toISOString(),
+            kind: 'llm',
+            target: entry.lease.profile.model || 'unknown',
+            status: 429,
+            latency_ms: overBudgetLatencyMs,
+            session_id: entry.lease.sessionId ?? null,
+          })
           sendError(
             res,
             429,

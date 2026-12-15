@@ -1931,3 +1931,32 @@ export interface SystemCliRuntimeView {
   default_runner: SystemDefaultRunnerView
   generated_at: string
 }
+
+// ---------------------------------------------------------------------------
+// Phase 8 · 一键诊断快照（`GET /api/v1/system/cli-diagnostics`）
+// ---------------------------------------------------------------------------
+
+/** 会话摘要：**只有**这几个字段（不含消息正文 / 环境变量 / 令牌） */
+export interface SystemCliDiagnosticsSessionRow {
+  session_id: string
+  mode: string
+  runner_kind: string
+  status: string
+  input_tokens: number
+  output_tokens: number
+}
+
+export interface SystemCliDiagnosticsView {
+  version: string
+  node_version: string
+  platform: string
+  generated_at: string
+  /** 与 `/api/v1/system/cli-runtime` 同源 */
+  cli_runtime: SystemCliRuntimeView
+  active_sessions_summary: {
+    total: number
+    by_status: Record<string, number>
+    by_runner: Record<string, number>
+    sessions: SystemCliDiagnosticsSessionRow[]
+  }
+}

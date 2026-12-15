@@ -40,6 +40,9 @@ const BASE_URL = (
 ).replace(/\/$/, '')
 const PROJECT_ID = flagValue('--project-id') ?? process.env.PAPER_FACTORY_PROJECT_ID ?? null
 const LIVE_RUNNER = flagValue('--runner') ?? process.env.PAPER_FACTORY_ACCEPTANCE_RUNNER ?? 'codex'
+/** 可选：`--switch-runner <kind>` 追加一步「真机热切换」验证（不带则 E 段行为不变） */
+const SWITCH_RUNNER =
+  flagValue('--switch-runner') ?? process.env.PAPER_FACTORY_ACCEPTANCE_SWITCH_RUNNER ?? null
 const LIVE_TIMEOUT_MS = Number(
   flagValue('--timeout') ?? process.env.PAPER_FACTORY_ACCEPTANCE_TIMEOUT_MS ?? 180000,
 )
@@ -573,7 +576,10 @@ async function pollUntil(probe, { timeoutMs = LIVE_TIMEOUT_MS, intervalMs = 1_50
 }
 
 async function runLiveSection() {
-  section(`E. 真机冒烟（--live · ${BASE_URL} · runner=${LIVE_RUNNER}）`)
+  section(
+    `E. 真机冒烟（--live · ${BASE_URL} · runner=${LIVE_RUNNER}` +
+      `${SWITCH_RUNNER && SWITCH_RUNNER !== LIVE_RUNNER ? ` → ${SWITCH_RUNNER}` : ''}）`,
+  )
   let projectId = PROJECT_ID
   let sessionId = null
 
@@ -661,6 +667,80 @@ async function runLiveSection() {
   })
 
   if (!sessionId) return
+
+  // Phase 8 · 可选：真机多 Runner 热切换验证（`--switch-runner <kind>`）
+  // 只有显式指定且与 `--runner` 不同时才跑，不带这个参数时 E 段行为完全不变。
+  if (sessionId && SWITCH_RUNNER && SWITCH_RUNNER !== LIVE_RUNNER) {
+    await check(`真机热切换 ${LIVE_RUNNER} → ${SWITCH_RUNNER}（带 Handoff）后仍能正常回复`, async () => {
+      const sessionInfo = async () => {
+        const res = await request(liveApi(`/api/v1/agent-sessions/${sessionId}`))
+        return { status: res.status, body: jsonOf(res.text) ?? {} }
+      }
+      const assistantReplies = async () => {
+        const res = await request(liveApi(`/api/v1/agent-sessions/${sessionId}/messages?limit=50`))
+        const items = jsonOf(res.text)?.items ?? []
+        return items.filter((item) => item.role === 'assistant')
+      }
+
+      // 1) 热切换只在空闲时允许 → 等会话回到 idle
+      const idle = await pollUntil(
+        async () => {
+          const info = await sessionInfo()
+          const status = String(info.body.status ?? '')
+          return status && status !== 'running' ? { done: true, status } : { done: false }
+        },
+        { timeoutMs: 60_000, intervalMs: 500 },
+      )
+      assert(idle.done, `会话没有回到空闲状态（${idle.status ?? idle.reason ?? 'running'}），无法热切换`)
+
+      const beforeUsage = (await sessionInfo()).body.usage ?? {}
+      const beforeReplies = (await assistantReplies()).length
+
+      // 2) PATCH /:id/runner（带 handoff: true → 生成并写入 Handoff Digest）
+      const patched = await request(liveApi(`/api/v1/agent-sessions/${sessionId}/runner`), {
+        method: 'PATCH',
+        body: { runner_kind: SWITCH_RUNNER, execution_target: 'in_container', handoff: true },
+      })
+      assert(patched.status < 300, `热切换失败：${patched.status} ${patched.text.slice(0, 200)}`)
+      const patchedBody = jsonOf(patched.text) ?? {}
+      const switchedKind = patchedBody.session?.runner_kind ?? null
+      assert(
+        switchedKind === SWITCH_RUNNER,
+        `切换后 runner_kind 应为 ${SWITCH_RUNNER}，实际 ${String(switchedKind)}`,
+      )
+      const handoffDigest = String(patchedBody.handoff?.digest ?? '')
+
+      // 3) 用新 Runner 再发一句只读探活
+      const sent = await request(liveApi(`/api/v1/agent-sessions/${sessionId}/input`), {
+        method: 'POST',
+        body: { text: '只回复一行 PONG（不要调用任何工具、不要写文件）。', kind: 'user_message' },
+      })
+      assert(sent.status < 300, `切换后发送输入失败：${sent.status} ${sent.text.slice(0, 200)}`)
+
+      const answered = await pollUntil(async () => {
+        const replies = await assistantReplies()
+        if (replies.length <= beforeReplies) return { done: false }
+        return { done: true, text: String(replies[replies.length - 1]?.content ?? '') }
+      })
+      assert(
+        answered.done,
+        `切换后等待 ${SWITCH_RUNNER} 回复超时（${Math.round(LIVE_TIMEOUT_MS / 1000)}s）`,
+      )
+
+      // 4) 新 Runner 也必须走统一网关（token 增量 > 0）
+      const afterUsage = (await sessionInfo()).body.usage ?? {}
+      const deltaIn = Number(afterUsage.input_tokens ?? 0) - Number(beforeUsage.input_tokens ?? 0)
+      const deltaOut = Number(afterUsage.output_tokens ?? 0) - Number(beforeUsage.output_tokens ?? 0)
+      assert(
+        deltaIn > 0,
+        `切换后 input token 没有增长（${beforeUsage.input_tokens ?? 0} → ${afterUsage.input_tokens ?? 0}）`,
+      )
+      return (
+        `switch=${switchedKind} · handoff=${handoffDigest ? 'yes' : 'no'} · tokens +${deltaIn}/+${deltaOut}` +
+        ` · reply="${String(answered.text ?? '').trim().slice(0, 24)}"`
+      )
+    })
+  }
 
   await check('TUI WebSocket 握手（tui/ws：ready 帧后干净关闭）', async () => {
     let WebSocketClient = null

@@ -1,34 +1,45 @@
 /**
- * Phase 7 · CLI 运行时只读状态卡片（`GET /api/v1/system/cli-runtime`）
+ * Phase 7–8 · CLI 运行时只读状态卡片（`GET /api/v1/system/cli-runtime`）
  *
- * 三块紧凑信息，一眼确认「现在能不能真跑起来、会不会卡在人工审批上」：
+ * 四块紧凑信息（前三块并排，第四块是默认收起的抽屉）：
  * 1. **统一 LLM 网关**：在线 / 端口 / 活跃租约数 / 累计 token / 429 计数 / MCP 5 个工具调用次数；
  * 2. **宿主机 `.tooling`**：`codex` / `claude` / `dsh` / `node` 就绪徽标（容器内 `/opt/pf-tools` 的挂载源）；
- * 3. **审批档位**：明确标出「自动放行」还是「人工挂起审批」（含超时时长）。
+ * 3. **审批档位**：明确标出「自动放行」还是「人工挂起审批」（含超时时长）；
+ * 4. **最近网关 / MCP 调用**（Phase 8，默认收起）：按最新在前列出状态码 / 耗时 / 会话。
  *
- * 纯只读：不改任何配置，右上角一个手动刷新。所有数字都来自网关 / 宿主的聚合计数，
- * 接口**不会**返回任何 `pf_gw_*` 令牌或上游 api_key（见 `gateway.getStats()` 注释）。
+ * 头部三个动作：**自动刷新 5s**（默认关闭，卸载即清理定时器）、**复制诊断 JSON**
+ * （`GET /api/v1/system/cli-diagnostics`，严格脱敏）、手动刷新。
+ *
+ * 纯只读：所有数字都来自网关 / 宿主的聚合计数，接口**不会**返回任何 `pf_gw_*`
+ * 令牌、上游 api_key 或会话消息正文（见 `gateway.getStats()` / `buildCliDiagnostics()` 注释）。
  */
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   Activity,
+  Check,
+  ChevronDown,
+  ChevronRight,
   CircleCheck,
   CircleSlash,
+  ClipboardCopy,
   Loader2,
   RefreshCw,
   ShieldQuestion,
   TerminalSquare,
+  Timer,
 } from 'lucide-react'
 
-import { fetchSystemCliRuntime } from '../api'
+import { fetchCliDiagnostics, fetchSystemCliRuntime } from '../api'
 import { errorText } from '../api/client'
 import type {
   SystemCliRuntimeView,
+  SystemGatewayRecentEvent,
   SystemGatewayStatsView,
   SystemRuntimePolicyView,
   SystemToolingView,
 } from '../api/types'
-import { cx } from '../lib/format'
+import { copyToClipboard } from '../lib/clipboard'
+import { cx, formatTime } from '../lib/format'
 
 export interface CliRuntimeStatusCardProps {
   className?: string
@@ -220,10 +231,85 @@ function PolicyBlock({ policy }: { policy: SystemRuntimePolicyView }) {
   )
 }
 
+const AUTO_REFRESH_MS = 5_000
+
+/** 状态码着色：2xx 绿 / 429 琥珀 / 其它 4xx-5xx 红 */
+function statusTone(status: number): string {
+  if (status >= 200 && status < 300) return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+  if (status === 429) return 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+  return 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+}
+
+/**
+ * Phase 8 · 「最近网关 / MCP 调用」折叠抽屉（默认收起，展开后最新在前）。
+ *
+ * 数据来自 `gateway.getStats().recent_events`（长度上限 30 的环形缓冲）：
+ * 只有时间 / 类别 / 模型名或工具名 / HTTP 状态 / 耗时 / 会话 id —— 不含任何请求体或令牌。
+ */
+function RecentEventsDrawer({ events }: { events: readonly SystemGatewayRecentEvent[] }) {
+  const [open, setOpen] = useState(false)
+  const rows = useMemo(() => [...events].reverse(), [events])
+  return (
+    <div className="mt-1.5 rounded-md border border-line bg-surface/40">
+      <button
+        type="button"
+        className="flex w-full items-center gap-1.5 px-2 py-1 text-left text-[11px] text-ink-700 transition hover:text-ink-900"
+        onClick={() => setOpen((value) => !value)}
+      >
+        {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+        <span className="font-medium">最近网关 / MCP 调用（{events.length} 条）</span>
+        <span className="ml-auto font-mono text-[10px] text-ink-300">{open ? '收起' : '展开'}</span>
+      </button>
+      {open ? (
+        rows.length === 0 ? (
+          <div className="border-t border-line/60 px-2 py-1 font-mono text-[10px] text-ink-500">
+            （还没有网关调用；跑一步 CLI 就会出现在这里）
+          </div>
+        ) : (
+          <div className="max-h-56 overflow-auto border-t border-line/60">
+            {rows.map((item, index) => (
+              <div
+                key={`${item.at}-${index}`}
+                className="flex flex-wrap items-center gap-1.5 border-b border-line/40 px-2 py-0.5 font-mono text-[10px] last:border-b-0"
+              >
+                <span className="shrink-0 text-ink-300">{formatTime(item.at)}</span>
+                <span
+                  className={cx(
+                    'shrink-0 rounded border px-1',
+                    item.kind === 'mcp'
+                      ? 'border-sky-500/35 bg-sky-500/10 text-sky-300'
+                      : 'border-ink-300/40 bg-canvas text-ink-700',
+                  )}
+                >
+                  {item.kind === 'mcp' ? 'MCP' : 'LLM'}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-ink-700" title={item.target}>
+                  {item.target}
+                </span>
+                <span className={cx('shrink-0 rounded border px-1', statusTone(item.status))}>{item.status}</span>
+                <span className="shrink-0 text-ink-500">{Math.max(0, Math.round(item.latency_ms))}ms</span>
+                {item.session_id ? (
+                  <span className="shrink-0 text-ink-300" title={item.session_id}>
+                    {item.session_id.slice(0, 12)}
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )
+      ) : null}
+    </div>
+  )
+}
+
 export function CliRuntimeStatusCard({ className }: CliRuntimeStatusCardProps) {
   const [view, setView] = useState<SystemCliRuntimeView | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** 自动刷新开关（默认关闭） */
+  const [auto, setAuto] = useState(false)
+  /** 复制诊断 JSON 的瞬时状态 */
+  const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -238,9 +324,36 @@ export function CliRuntimeStatusCard({ className }: CliRuntimeStatusCardProps) {
     }
   }, [])
 
+  /** 一键复制脱敏诊断 JSON（真机排障直接贴给维护者） */
+  const copyDiagnostics = useCallback(async () => {
+    setCopyState('copying')
+    try {
+      const diagnostics = await fetchCliDiagnostics()
+      const ok = await copyToClipboard(JSON.stringify(diagnostics, null, 2))
+      setCopyState(ok ? 'copied' : 'failed')
+    } catch (caught) {
+      setError(errorText(caught))
+      setCopyState('failed')
+    }
+  }, [])
+
   useEffect(() => {
     void load()
   }, [load])
+
+  // Phase 8 · 自动刷新（默认关闭）：关掉开关或组件卸载时立刻 clearInterval
+  useEffect(() => {
+    if (!auto) return
+    const timer = window.setInterval(() => void load(), AUTO_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [auto, load])
+
+  // 「已复制 / 复制失败」提示 2 秒后自动复位
+  useEffect(() => {
+    if (copyState !== 'copied' && copyState !== 'failed') return
+    const timer = window.setTimeout(() => setCopyState('idle'), 2_000)
+    return () => window.clearTimeout(timer)
+  }, [copyState])
 
   return (
     <div className={cx('card px-3 py-2', className)}>
@@ -248,16 +361,46 @@ export function CliRuntimeStatusCard({ className }: CliRuntimeStatusCardProps) {
         <Activity className="h-3.5 w-3.5 text-sky-400" />
         <span className="text-xs font-semibold text-ink-900">CLI 运行时状态</span>
         <span className="font-mono text-[10px] text-ink-300">只读 · 不含任何令牌或密钥</span>
-        <button
-          type="button"
-          className="btn btn-ghost ml-auto !px-1.5 !py-0.5 !text-[10px]"
-          onClick={() => void load()}
-          disabled={loading}
-          title="重新读取 /api/v1/system/cli-runtime"
-        >
-          {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-          刷新
-        </button>
+        <div className="ml-auto flex items-center gap-1">
+          <button
+            type="button"
+            className={cx(
+              'btn btn-ghost !px-1.5 !py-0.5 !text-[10px]',
+              auto ? 'text-sky-300' : 'text-ink-500',
+            )}
+            onClick={() => setAuto((value) => !value)}
+            title="每 5 秒自动刷新（默认关闭；关闭或卸载时立刻停掉定时器）"
+          >
+            <Timer className="h-3 w-3" />
+            自动刷新 5s {auto ? '· 开' : '· 关'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+            onClick={() => void copyDiagnostics()}
+            disabled={copyState === 'copying'}
+            title="复制 GET /api/v1/system/cli-diagnostics 的脱敏 JSON（真机排障用）"
+          >
+            {copyState === 'copying' ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : copyState === 'copied' ? (
+              <Check className="h-3 w-3 text-emerald-300" />
+            ) : (
+              <ClipboardCopy className="h-3 w-3" />
+            )}
+            {copyState === 'copied' ? '已复制' : copyState === 'failed' ? '复制失败' : '复制诊断 JSON'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost !px-1.5 !py-0.5 !text-[10px]"
+            onClick={() => void load()}
+            disabled={loading}
+            title="重新读取 /api/v1/system/cli-runtime"
+          >
+            {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+            刷新
+          </button>
+        </div>
       </div>
 
       {error ? (
@@ -270,11 +413,16 @@ export function CliRuntimeStatusCard({ className }: CliRuntimeStatusCardProps) {
           读取运行时状态…
         </div>
       ) : (
-        <div className="grid gap-1.5 lg:grid-cols-3">
-          <GatewayBlock gateway={view.gateway} />
-          <ToolingBlock tooling={view.tooling} />
-          <PolicyBlock policy={view.runtime_policy} />
-        </div>
+        <>
+          <div className="grid gap-1.5 lg:grid-cols-3">
+            <GatewayBlock gateway={view.gateway} />
+            <ToolingBlock tooling={view.tooling} />
+            <PolicyBlock policy={view.runtime_policy} />
+          </div>
+          {view.gateway.running ? (
+            <RecentEventsDrawer events={view.gateway.recent_events ?? []} />
+          ) : null}
+        </>
       )}
     </div>
   )

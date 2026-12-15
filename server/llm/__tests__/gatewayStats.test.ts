@@ -143,11 +143,17 @@ test('gatewayStats: LLM 请求 / token / 429 / MCP 按工具计数都会累加',
     assert.ok(stats.uptime_ms >= 0)
     assert.equal(stats.active_tokens, 2, '两枚未吊销令牌')
 
-    assert.equal(stats.llm.total_requests, 2, '成功 1 + 预算内 1')
+    // Phase 8：429 也计入统一口径（total = success + error），两个成功 + 一个预算熔断
+    assert.equal(stats.llm.total_requests, 3, '2 次成功 + 1 次预算熔断')
     assert.equal(stats.llm.success_requests, 2)
-    assert.equal(stats.llm.error_requests, 0)
+    assert.equal(stats.llm.error_requests, 1, '429 必须计为 error（口径一致）')
     assert.equal(stats.llm.rate_limited_429, 1)
-    assert.equal(stats.llm.total_input_tokens, 42, '两次请求各 21 input')
+    assert.equal(
+      stats.llm.total_requests,
+      stats.llm.success_requests + stats.llm.error_requests,
+      'total_requests 必须等于 success + error',
+    )
+    assert.equal(stats.llm.total_input_tokens, 42, '两次成功请求各 21 input')
     assert.equal(stats.llm.total_output_tokens, 26)
 
     assert.equal(stats.mcp.total_calls, 5)
@@ -160,15 +166,25 @@ test('gatewayStats: LLM 请求 / token / 429 / MCP 按工具计数都会累加',
       pf_request_approval: 1,
     })
 
-    // recent_events：2 次成功 LLM（普通令牌 + 预算令牌首次）+ 5 次 MCP（429 / 401 不进事件环）
-    assert.equal(stats.recent_events.length, 7)
-    assert.equal(stats.recent_events.filter((item) => item.kind === 'llm').length, 2)
+    // recent_events：3 次 LLM（2 成功 + 1 次 429）+ 5 次 MCP（401 不进事件环）
+    assert.equal(stats.recent_events.length, 8)
+    assert.equal(stats.recent_events.filter((item) => item.kind === 'llm').length, 3)
     assert.equal(stats.recent_events.filter((item) => item.kind === 'mcp').length, 5)
     const llmEvent = stats.recent_events.find(
       (item) => item.kind === 'llm' && item.session_id === 'ags_stats',
     )
     assert.equal(llmEvent?.target, 'fake-model')
     assert.equal(llmEvent?.status, 200)
+
+    // 429 必须在时间线里可见（否则前端定位不到预算触发点）
+    const rateLimited = stats.recent_events.find(
+      (item) => item.kind === 'llm' && item.status === 429,
+    )
+    assert.ok(rateLimited, '429 必须进 recent_events')
+    assert.equal(rateLimited?.target, 'fake-model')
+    assert.equal(rateLimited?.session_id, 'ags_stats_budget')
+    assert.ok((rateLimited?.latency_ms ?? -1) >= 0, '429 事件必须带耗时')
+    assert.ok(Number.isFinite(Date.parse(String(rateLimited?.at))), '429 事件必须带合法时间')
 
     // 4) 安全：令牌原文 / 上游密钥一律不得出现在 getStats() 里
     const serialized = JSON.stringify(stats)

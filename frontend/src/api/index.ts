@@ -57,6 +57,7 @@ import type {
   StepChatRequest,
   StepChatResponse,
   StorageLayoutView,
+  SystemCliDiagnosticsView,
   SystemCliRuntimeView,
   TaskKillResult,
   TaskLogsResponse,
@@ -73,6 +74,10 @@ export const fetchHealth = () => request<HealthResponse>('/api/v1/health')
 /** Phase 7 · CLI 运行时只读状态（统一网关指标 / 宿主机 `.tooling` / 审批档位） */
 export const fetchSystemCliRuntime = () =>
   request<SystemCliRuntimeView>('/api/v1/system/cli-runtime')
+
+/** Phase 8 · 一键诊断快照（严格脱敏：版本 + 运行时视图 + 会话摘要） */
+export const fetchCliDiagnostics = () =>
+  request<SystemCliDiagnosticsView>('/api/v1/system/cli-diagnostics')
 
 export const fetchGpuLeases = () => request<GpuLeaseView>('/api/v1/gpu-leases')
 
