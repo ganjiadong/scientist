@@ -173,7 +173,7 @@ test('AgentConsole：Composer 显示 queued / deferred / started_turn', () => {
   assert.equal(src.includes('sendAgentSessionInput'), true, 'Composer 应走 POST /:id/input')
 })
 
-test('SessionToolbar：生命周期收进「会话控制」下拉，且不写 localStorage', () => {
+test('SessionToolbar：内联受控下拉，点击外部 / Esc 收起，且不写 localStorage', () => {
   const src = readComponent('SessionToolbar.tsx')
   assert.equal(src.includes('localStorage'), false, 'SessionToolbar 不得用 localStorage 存状态')
   for (const action of ["'start'", "'resume'", "'pause'", "'stop'", "'restart'"]) {
@@ -183,6 +183,10 @@ test('SessionToolbar：生命周期收进「会话控制」下拉，且不写 lo
   assert.equal(src.includes('window.confirm'), true, 'running 时停止应二次确认')
   assert.equal(src.includes('approvals'), true, '应有审批徽标数据来源')
   assert.equal(src.includes('会话控制'), true, '生命周期按钮应收进「会话控制」下拉')
+  assert.equal(src.includes('inline-flex items-center gap-1.5'), true, '应支持紧凑行内布局')
+  assert.equal(src.includes('<details'), false, '不应再使用原生 details 下拉')
+  assert.match(src, /fixed inset-0 z-20/, '应有全屏透明遮罩用于点击外部关闭')
+  assert.match(src, /event\.key === 'Escape'/, 'Esc 应关闭菜单')
   assert.equal(src.includes('ApprovalControls'), false, '工具条不应重复渲染审批按钮')
   assert.equal(
     src.includes('AGENT_SESSION_MODE_ENDPOINTS_READY'),
@@ -319,6 +323,9 @@ test('PipelinePage：自动跟随收纳到左侧栏，切换任务时重置', ()
   assert.equal(panel.includes('listCollapsed'), true, '会话栏应支持折叠/展开')
   assert.match(panel, /seenActiveRef\.current\.clear\(\)/, '切换任务应清空活跃会话缓存')
   assert.match(panel, /\[pipelineId, projectId\]/, '应在 pipelineId / projectId 变化时重置')
+  assert.equal(panel.includes('focusStage'), true, '应支持 StageBar 传入阶段聚焦')
+  assert.equal(panel.includes('尚未产生 Agent 会话'), true, '阶段无会话时应轻提示')
+  assert.equal(panel.includes('itemsLoaded'), true, '应等待列表首次加载后再处理阶段聚焦')
   // 自动跟随 / 历史阶段提示收纳在左侧会话栏
   const list = readComponent('SessionList.tsx')
   assert.equal(list.includes('自动跟随当前阶段'), true, '左侧栏应展示自动跟随状态')

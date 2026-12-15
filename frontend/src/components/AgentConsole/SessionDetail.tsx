@@ -184,6 +184,12 @@ export function SessionDetail({
           刷新
         </button>
         <span className="ml-auto text-xs text-ink-500">更新于 {formatTime(session.updated_at)}</span>
+        <SessionToolbar
+          session={session}
+          onSessionUpdated={setSession}
+          approvals={approvals}
+          onRefreshApprovals={() => void loadApprovals()}
+        />
       </div>
 
       {/* 待审批横幅：唯一一处审批入口（SessionToolbar 不再重复渲染审批按钮） */}
@@ -209,13 +215,6 @@ export function SessionDetail({
           </div>
         </div>
       )}
-
-      <SessionToolbar
-        session={session}
-        onSessionUpdated={setSession}
-        approvals={approvals}
-        onRefreshApprovals={() => void loadApprovals()}
-      />
 
       {error && (
         <div className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-xs text-rose-300">

@@ -258,6 +258,8 @@ export function PipelinePage({
   const [approvalsPending, setApprovalsPending] = useState(0)
   /** 「绑定容器终端」首次打开后保活：记录已挂载的 detail.id，切页签只隐藏不卸载 */
   const [terminalMountId, setTerminalMountId] = useState<string | null>(null)
+  /** StageBar 点击后要聚焦的阶段（nonce 递增以支持重复点击同一阶段） */
+  const [focusStage, setFocusStage] = useState<{ stage: number; nonce: number } | null>(null)
 
   useEffect(() => {
     if (initialRunId) {
@@ -271,6 +273,11 @@ export function PipelinePage({
     setTerminalMountId((current) => (current && current !== detailId ? null : current))
     if (centerTab === 'terminal' && detailId) setTerminalMountId(detailId)
   }, [centerTab, detail?.id])
+
+  // 切换任务时清空阶段聚焦，避免把上一个任务的阶段带到新任务
+  useEffect(() => {
+    setFocusStage(null)
+  }, [detail?.id])
 
   const loadRoles = useCallback(async () => {
     try {
@@ -809,7 +816,16 @@ export function PipelinePage({
       </div>
 
       {/* 顶部第 2 层：6 阶段进度条（紧凑，主工作区占据剩余高度） */}
-      {detail && <StageBar progress={detail.progress} />}
+      {detail && (
+        <StageBar
+          progress={detail.progress}
+          selectedStage={focusStage?.stage ?? null}
+          onSelectStage={(stage) => {
+            setCenterTab('agent')
+            setFocusStage((previous) => ({ stage, nonce: (previous?.nonce ?? 0) + 1 }))
+          }}
+        />
+      )}
 
       {/* 待处理事项：只在需要人决策时出现 */}
       {detail && (
@@ -923,6 +939,7 @@ export function PipelinePage({
                 executionMode={detail.execution_mode}
                 pipelineStatus={detail.status}
                 roles={roles}
+                focusStage={focusStage}
                 toast={toast}
                 {...(detail.status === 'pending' ? { onStartPipeline: () => void runAction('start') } : {})}
               />

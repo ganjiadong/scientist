@@ -41,6 +41,8 @@ export interface AgentConsolePanelProps {
   pipelineStatus?: string | null
   /** 角色表（把 role_id 映射成中文角色名；可选） */
   roles?: AgentRoleListResponse | null
+  /** StageBar 点击阶段时传入；nonce 变化即选中该阶段最新会话 */
+  focusStage?: { stage: number; nonce: number } | null
   /** 顶层 toast（approve / reject 的反馈文案） */
   toast?: ToastApi
   className?: string
@@ -75,23 +77,30 @@ export function AgentConsolePanel({
   onStartPipeline,
   pipelineStatus,
   roles,
+  focusStage,
   toast,
   className,
 }: AgentConsolePanelProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [items, setItems] = useState<AgentSessionView[]>([])
+  /** 会话列表至少完成过一次轮询（区分「加载中」与「确实没有会话」） */
+  const [itemsLoaded, setItemsLoaded] = useState(false)
   /** 默认开启自动跟随当前阶段；手动查看历史会话后暂停 */
   const [autoFollow, setAutoFollow] = useState(true)
   const [listCollapsed, setListCollapsed] = useState(false)
   /** 上一轮出现过的活跃会话 id：用来识别「新出现」的 running / awaiting_input */
   const seenActiveRef = useRef<Set<string>>(new Set())
+  /** 已经处理过的 StageBar nonce，避免轮询刷新时反复跳转 */
+  const lastFocusNonceRef = useRef<number | null>(null)
 
   // 切换任务 / 项目时彻底重置跟随与会话选择，避免残留上一个任务的上下文
   useEffect(() => {
     setAutoFollow(true)
     setSelectedId(null)
     setItems([])
+    setItemsLoaded(false)
     seenActiveRef.current.clear()
+    lastFocusNonceRef.current = null
   }, [pipelineId, projectId])
 
   const currentSession = useMemo(() => pickCurrentSession(items), [items])
@@ -105,6 +114,7 @@ export function AgentConsolePanel({
 
   const handleItems = (fresh: AgentSessionView[]) => {
     setItems(fresh)
+    setItemsLoaded(true)
     const pending = fresh.filter((item) => item.status === 'awaiting_input').length
     onPendingCountChange?.(pending)
     if (fresh.length === 0) {
@@ -144,6 +154,23 @@ export function AgentConsolePanel({
     // 只有查看非活跃（历史/已完成）会话时才暂停自动跳转
     if (target && !isActiveSession(target)) setAutoFollow(false)
   }
+
+  /** StageBar 点击：选中该阶段最新会话；历史阶段则暂停自动跟随 */
+  useEffect(() => {
+    if (!focusStage || !itemsLoaded) return
+    if (lastFocusNonceRef.current === focusStage.nonce) return
+    lastFocusNonceRef.current = focusStage.nonce
+
+    const stageSessions = items.filter((item) => item.stage === focusStage.stage)
+    if (stageSessions.length === 0) {
+      toast?.push(`Stage ${focusStage.stage} 尚未产生 Agent 会话`, 'info')
+      return
+    }
+    const target = [...stageSessions].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0]!
+    setSelectedId(target.session_id)
+    // 目标正好是当前最需要看的会话 → 保持自动跟随；否则视为查看历史阶段
+    setAutoFollow(currentSession?.session_id === target.session_id)
+  }, [currentSession?.session_id, focusStage, items, itemsLoaded, toast])
 
   const backToCurrent = () => {
     setAutoFollow(true)
@@ -197,7 +224,7 @@ export function AgentConsolePanel({
           />
         </div>
 
-        <div className="card flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-2.5">
+        <div className="card flex min-h-0 min-w-0 flex-1 flex-col overflow-visible p-2.5">
           {selectedId ? (
             <SessionDetail
               key={selectedId}

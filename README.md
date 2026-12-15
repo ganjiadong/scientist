@@ -265,8 +265,8 @@ ws://<host>/api/v1/agent-sessions/<id>/tui/ws?cols=120&rows=32
   （`pipelineEngine.stepRunnerFor` 包装层负责携带与记录），所以流水线重试也是「续接」而不是冷启动；
 - UCIP 事件桥进流水线事件流（`cli.tool.exec.*` / `cli.file.diff` / `cli.plan.updated` / `cli.turn.usage` …，
   高频 delta 按 `UCIP_TRANSIENT_TYPES` 过滤，不写 `pipeline_events`）；
-- `pages/pipeline/AgentChatTab.tsx` 在步骤能匹配到 `AgentSession`（`role_id` + `scope_key` + `attempt_no`）时
-  直接嵌入同一个 `<CliAgentViewport compact />`；只有流水线事件时复用 `CliStreamTimeline` 的块级风格，
+- 「当前阶段 Agent」页签通过 `AgentConsolePanel` 匹配 `AgentSession`（`role_id` + `scope_key` + `attempt_no`），
+  并直接嵌入同一个 `<CliAgentViewport />`；只有流水线事件时复用 `CliStreamTimeline` 的块级风格，
   两套 UI 不再割裂。
 
 ---

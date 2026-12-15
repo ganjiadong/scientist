@@ -219,16 +219,28 @@ export function FileExplorer({
               className="input !py-1 font-mono text-sm"
               value={relDir}
               onChange={(event) => setRelDir(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  void refresh()
+                }
+              }}
               placeholder="目录（默认 .）"
-              title="相对目录（默认 .）"
+              title="相对目录（默认 .）；回车立即刷新"
             />
             <div className="flex gap-1.5">
               <input
                 className="input min-w-0 flex-1 !py-1 font-mono text-sm"
                 value={pattern}
                 onChange={(event) => setPattern(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    void refresh()
+                  }
+                }}
                 placeholder="筛选（如 *.py）"
-                title="glob 模式（如 *.py）"
+                title="glob 模式（如 *.py）；回车立即刷新"
               />
               <button
                 type="button"

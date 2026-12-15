@@ -155,6 +155,37 @@ test('FileExplorer：readOnly 向后兼容（onSave 可选，只读时隐藏写�
   assert.match(src, /readOnly=\{!view \|\| previewOnly\}/, '内容区在只读模式下应不可编辑')
   assert.equal(src.includes('目录（默认 .）'), true, '目录输入框应有中文 placeholder')
   assert.equal(src.includes('筛选（如 *.py）'), true, '通配符输入框应有中文 placeholder')
+  // 目录 / 筛选输入框回车即刷新
+  assert.equal(src.includes('void refresh()'), true, '回车应直接触发 refresh')
+  assert.match(src, /event\.key === 'Enter'/, '应监听 Enter 键')
+})
+
+test('StageBar：点击阶段跳转到对应 Agent 会话', () => {
+  const stageBar = read('pipeline/StageBar.tsx')
+  assert.match(stageBar, /onSelectStage\?: \(stage: number\) => void/, '应支持阶段点击回调')
+  assert.match(stageBar, /selectedStage\?: number \| null/, '应支持高亮当前阶段')
+  assert.equal(stageBar.includes('点击查看该阶段 Agent'), true, 'tooltip 应提示可点击')
+  const page = read('PipelinePage.tsx')
+  assert.equal(page.includes('focusStage'), true, '页面应维护 focusStage')
+  assert.match(page, /<StageBar[\s\S]{0,160}onSelectStage=/, 'StageBar 应接入点击回调')
+  assert.match(page, /<AgentConsolePanel[\s\S]{0,600}focusStage=\{focusStage\}/, '应把阶段聚焦传给 Agent 面板')
+})
+
+test('遗留旧组件已删除且不再被页面引用', () => {
+  for (const rel of [
+    'components/PolicyTab.tsx',
+    'pages/pipeline/AgentChatTab.tsx',
+    'pages/pipeline/WorkflowBoard.tsx',
+    'pages/pipeline/AttemptTable.tsx',
+    'pages/pipeline/ContextCostCard.tsx',
+    'pages/pipeline/EvidencePanel.tsx',
+  ]) {
+    assert.equal(
+      fs.existsSync(new URL(`../../frontend/src/${rel}`, import.meta.url)),
+      false,
+      `${rel} 应已删除`,
+    )
+  }
 })
 
 test('InteractiveTerminal：forwardRef 暴露可返回成功状态的 sendCommand', () => {
