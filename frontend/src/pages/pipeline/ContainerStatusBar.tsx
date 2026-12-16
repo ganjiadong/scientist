@@ -164,6 +164,16 @@ export default function ContainerStatusBar({
     setCliProbe(null)
   }, [projectId])
 
+  // Popover 打开时支持 Esc 关闭
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open])
+
   if (!projectId) return null
 
   const tone = normalizeContainerTone(project?.container_status)

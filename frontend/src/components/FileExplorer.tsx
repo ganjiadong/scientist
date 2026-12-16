@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  CornerUpLeft,
   FilePlus2,
+  Folder,
   FolderTree,
   GitCommitHorizontal,
   RefreshCw,
@@ -12,7 +14,13 @@ import {
 
 import type { PatchPayload } from '../api'
 import { errorText } from '../api/client'
-import type { ApplyPatchResult, FindResult, GrepResult, ViewFileResult } from '../api/types'
+import type {
+  ApplyPatchResult,
+  FindEntry,
+  FindResult,
+  GrepResult,
+  ViewFileResult,
+} from '../api/types'
 import { cx, formatBytes, stripLineNumbers } from '../lib/format'
 import DiffCard from './DiffCard'
 
@@ -29,6 +37,19 @@ export interface FileExplorerProps {
   disabled?: boolean
   /** 只读预览（跨任务共享目录 /share 等）：隐藏新建、保存、回滚，内容区不可编辑 */
   readOnly?: boolean
+}
+
+/** 任一相对路径段以 `.` 开头即视为隐藏文件/目录（.pf / .git / .env …） */
+function isHiddenPath(relPath: string): boolean {
+  return relPath.split('/').some((segment) => segment.startsWith('.'))
+}
+
+function parentDirOf(relDir: string): string {
+  const normalized = relDir.trim().replace(/^\/+|\/+$/g, '')
+  if (!normalized || normalized === '.') return ''
+  const parts = normalized.split('/')
+  parts.pop()
+  return parts.join('/')
 }
 
 /**
@@ -119,6 +140,24 @@ export function FileExplorer({
     }
   }
 
+  /** 点击目录进入目录；点击文件才走查看/编辑 */
+  const openEntry = (entry: FindEntry) => {
+    if (entry.is_dir) {
+      setRelDir(entry.path)
+      void refresh(entry.path, pattern)
+      return
+    }
+    void openFile(entry.path)
+  }
+
+  /** 返回上级目录（根目录时隐藏按钮） */
+  const canGoUp = Boolean(relDir.trim() && relDir.trim() !== '.')
+  const goUp = () => {
+    const parent = parentDirOf(relDir)
+    setRelDir(parent)
+    void refresh(parent || '.', pattern)
+  }
+
   const runGrep = async () => {
     if (!onGrep || !grepPattern.trim()) return
     setGrepping(true)
@@ -202,6 +241,16 @@ export function FileExplorer({
   /** 单文件超出查看上限时只能预览（与 readOnly 模式叠加） */
   const truncatedPreview = view ? view.truncated : false
   const previewOnly = readOnly || truncatedPreview
+  /** 不展示 `.pf/`、`.git/`、`.env` 等隐藏文件/目录 */
+  const visibleEntries = useMemo(
+    () => (entries?.entries ?? []).filter((entry) => !isHiddenPath(entry.path)),
+    [entries],
+  )
+  /** 全文检索结果同样不展示隐藏文件 */
+  const visibleGrepMatches = useMemo(
+    () => (grep?.matches ?? []).filter((match) => !isHiddenPath(match.path)),
+    [grep],
+  )
 
   return (
     <div className="flex h-full min-h-0 gap-2">
@@ -242,6 +291,18 @@ export function FileExplorer({
                 placeholder="筛选（如 *.py）"
                 title="glob 模式（如 *.py）；回车立即刷新"
               />
+              {canGoUp && (
+                <button
+                  type="button"
+                  className="btn !px-2 !py-1"
+                  onClick={goUp}
+                  disabled={disabled || listing}
+                  aria-label="返回上级目录"
+                  title="返回上级目录"
+                >
+                  <CornerUpLeft className="h-3.5 w-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 className="btn !px-2 !py-1"
@@ -270,22 +331,25 @@ export function FileExplorer({
         <div className="card min-h-0 flex-1 overflow-auto p-1">
           {disabled && <div className="p-2 text-sm text-ink-500">当前上下文不可用</div>}
           {!disabled && !entries && <div className="p-2 text-sm text-ink-500">加载中…</div>}
-          {entries && entries.entries.length === 0 && (
-            <div className="p-2 text-sm text-ink-500">目录为空</div>
+          {entries && visibleEntries.length === 0 && (
+            <div className="p-2 text-sm text-ink-500">
+              {entries.entries.length > 0 ? '目录为空（已隐藏 .* 文件/目录）' : '目录为空'}
+            </div>
           )}
-          {entries?.entries.map((entry) => (
+          {visibleEntries.map((entry) => (
             <button
               key={entry.path}
               type="button"
-              onClick={() => void openFile(entry.path)}
+              onClick={() => openEntry(entry)}
               className={cx(
                 'flex w-full items-center gap-1 truncate rounded px-1.5 py-1 text-left font-mono text-sm transition',
                 selected === entry.path
                   ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/30'
                   : 'text-ink-700 hover:bg-surface',
               )}
-              title={entry.path}
+              title={entry.is_dir ? `进入目录 ${entry.path}` : entry.path}
             >
+              {entry.is_dir && <Folder className="h-3.5 w-3.5 shrink-0 text-sky-400/80" />}
               <span className="truncate">{entry.path}</span>
               <span
                 className={cx(
@@ -293,7 +357,7 @@ export function FileExplorer({
                   selected === entry.path ? 'text-sky-300/70' : 'text-ink-300',
                 )}
               >
-                {formatBytes(entry.size_bytes)}
+                {entry.is_dir ? '目录' : formatBytes(entry.size_bytes)}
               </span>
             </button>
           ))}
@@ -329,10 +393,10 @@ export function FileExplorer({
             </div>
             {grep && (
               <div className="mt-1 max-h-40 overflow-auto rounded border border-line">
-                {grep.matches.length === 0 && (
+                {visibleGrepMatches.length === 0 && (
                   <div className="px-1.5 py-1 text-xs text-ink-500">无命中</div>
                 )}
-                {grep.matches.map((match) => (
+                {visibleGrepMatches.map((match) => (
                   <button
                     key={`${match.path}-${match.line_number}-${match.text.slice(0, 8)}`}
                     type="button"

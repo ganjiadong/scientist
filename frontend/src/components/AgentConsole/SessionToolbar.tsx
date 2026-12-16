@@ -10,7 +10,7 @@
  * 硬约束不变：按钮可用性只由后端 `status` + `allowed_actions` 推导，不写浏览器本地存储。
  */
 import { useEffect, useState } from 'react'
-import { ChevronDown, Loader2, Pause, Play, RotateCcw, ShieldAlert, Square, Undo2 } from 'lucide-react'
+import { ChevronDown, Loader2, Pause, Play, RotateCcw, ShieldAlert, Square, Undo2, X } from 'lucide-react'
 
 import {
   AGENT_SESSION_MODE_ENDPOINTS_READY,
@@ -256,6 +256,18 @@ export function SessionToolbar({
 
       {showApprovals && (
         <div className="w-full rounded-md border border-line bg-surface/60 px-2 py-1.5 text-xs text-ink-500">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="font-medium text-ink-700">待审批请求</span>
+            <button
+              type="button"
+              className="btn btn-ghost !p-0.5"
+              onClick={() => setShowApprovals(false)}
+              aria-label="收起审批明细"
+              title="收起"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
           {approvals && approvals.items.length > 0 ? (
             <ul className="space-y-1">
               {approvals.items.map((item) => (

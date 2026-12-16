@@ -279,6 +279,16 @@ export function PipelinePage({
     setFocusStage(null)
   }, [detail?.id])
 
+  // 「更多操作」打开时支持 Esc 关闭（与 SessionToolbar 等下拉保持一致）
+  useEffect(() => {
+    if (!moreOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMoreOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [moreOpen])
+
   const loadRoles = useCallback(async () => {
     try {
       setRoles(await fetchAgentRoles())
@@ -950,7 +960,7 @@ export function PipelinePage({
                 key={detail.id}
                 rootLabel={detail.workspace_path || `tasks/${detail.project_id}`}
                 hint="任务内全部 Agent 共享此目录（stages/ 阶段产出、artifacts/ CoE 手稿、workspace/ 实验代码）"
-                onList={(relDir, pattern) => pipelineFindFiles(detail.id, pattern, relDir)}
+                onList={(relDir, pattern) => pipelineFindFiles(detail.id, pattern, relDir, 20000)}
                 onView={(relPath) => pipelineViewFile(detail.id, relPath, 1, 20000)}
                 onSave={(payload) => pipelinePatchFile(detail.id, payload)}
                 onGrep={(pattern) => pipelineGrep(detail.id, pattern)}
@@ -966,7 +976,7 @@ export function PipelinePage({
                 readOnly
                 rootLabel="/share（跨任务共享目录）"
                 hint="跨任务共享缓存：只读预览；任务通过显式 pull/push 搬运文件"
-                onList={(relDir, pattern) => findShareFiles(pattern, relDir)}
+                onList={(relDir, pattern) => findShareFiles(pattern, relDir, 5000)}
                 onView={(relPath) => viewShareFile(relPath, 1, 20000)}
               />
             )}

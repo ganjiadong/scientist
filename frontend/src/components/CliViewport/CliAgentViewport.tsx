@@ -364,10 +364,11 @@ export function CliAgentViewport({
     if (!containerSessionId) return undefined
     return async (query: string): Promise<string[]> => {
       const glob = query ? `*${query}*` : '*'
-      const found = await containerFindFiles(containerSessionId, glob)
+      const found = await containerFindFiles(containerSessionId, glob, '.', 20000)
       return (found.entries ?? [])
         .map((entry) => String((entry as { path?: string }).path ?? ''))
         .filter((path) => path.length > 0)
+        .filter((path) => !path.split('/').some((segment) => segment.startsWith('.')))
     }
   }, [searchFiles, session?.container_id])
 

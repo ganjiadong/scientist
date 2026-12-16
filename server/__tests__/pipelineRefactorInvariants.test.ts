@@ -155,6 +155,14 @@ test('FileExplorer：readOnly 向后兼容（onSave 可选，只读时隐藏写�
   assert.match(src, /readOnly=\{!view \|\| previewOnly\}/, '内容区在只读模式下应不可编辑')
   assert.equal(src.includes('目录（默认 .）'), true, '目录输入框应有中文 placeholder')
   assert.equal(src.includes('筛选（如 *.py）'), true, '通配符输入框应有中文 placeholder')
+  // 隐藏文件/目录（.pf / .git / .env 等）不出现在文件清单
+  assert.match(src, /segment\.startsWith\('\.'\)/, '应过滤以 . 开头的路径段')
+  assert.equal(src.includes('visibleEntries'), true, '文件清单应使用过滤后的可见条目')
+  assert.equal(src.includes('visibleGrepMatches'), true, '全文检索结果也应过滤隐藏文件')
+  // 目录应导航而不是按文件打开
+  assert.match(src, /openEntry\(entry\)/, '文件树点击应走 openEntry')
+  assert.match(src, /if \(entry\.is_dir\)/, '应区分目录与文件')
+  assert.equal(src.includes('返回上级目录'), true, '应提供返回上级目录入口')
   // 目录 / 筛选输入框回车即刷新
   assert.equal(src.includes('void refresh()'), true, '回车应直接触发 refresh')
   assert.match(src, /event\.key === 'Enter'/, '应监听 Enter 键')
@@ -205,6 +213,23 @@ test('InteractiveTerminal：forwardRef 暴露可返回成功状态的 sendComman
   assert.match(src, /\[notify\]/, 'useImperativeHandle 依赖应包含 notify')
   assert.match(src, /fontSize: 14/, 'xterm 字号应提升到 14')
   assert.match(src, /lineHeight: 1\.35/, 'xterm 行高应提升到 1.35')
+})
+
+test('Modal / Drawer：Esc 与点击遮罩均可关闭', () => {
+  const modal = readFile('frontend/src/components/Modal.tsx')
+  assert.match(modal, /event\.key === 'Escape'/, 'Esc 应关闭弹窗')
+  assert.match(modal, /onClick=\{onClose\}/, '点击遮罩应关闭弹窗')
+  const stops = modal.match(/event\.stopPropagation\(\)/g) ?? []
+  assert.ok(stops.length >= 2, 'Modal 与 Drawer 内部点击都应阻止冒泡')
+})
+
+test('文件枚举：findFiles 跳过隐藏文件/目录，避免 .pf 占满结果上限', () => {
+  const fileStore = readFile('server/fileStore.ts')
+  assert.match(
+    fileStore,
+    /if \(entry\.name\.startsWith\('\.'\)\) continue/,
+    'findFiles 应跳过以 . 开头的条目',
+  )
 })
 
 test('后端瘦身：pipelineEngine / store 仍导出既有公共符号', () => {

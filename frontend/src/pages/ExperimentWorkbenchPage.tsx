@@ -449,7 +449,7 @@ export function ExperimentWorkbenchPage({
                 rootLabel={projectDetail?.workspace.task_dir || '/workspace'}
                 disabled={!activeSessionId}
                 hint="读写容器挂载的 /workspace（含 research / workspace / stages / artifacts / logs），Agent 同享此目录"
-                onList={(relDir, pattern) => containerFindFiles(activeSessionId ?? '', pattern, relDir)}
+                onList={(relDir, pattern) => containerFindFiles(activeSessionId ?? '', pattern, relDir, 20000)}
                 onView={(relPath) => containerViewFile(activeSessionId ?? '', relPath, 1, 20000)}
                 onSave={(payload) => containerPatchFile(activeSessionId ?? '', payload)}
                 onGrep={(pattern) => containerGrep(activeSessionId ?? '', pattern)}

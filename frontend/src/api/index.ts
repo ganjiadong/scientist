@@ -102,10 +102,10 @@ export const saveContainerBaseline = (payload: Partial<ContainerBaselineConfig>)
     json: payload,
   })
 
-export const findShareFiles = (globPattern = '*', relDir = '.') =>
+export const findShareFiles = (globPattern = '*', relDir = '.', maxResults = 400) =>
   request<FindResult>('/api/v1/storage/share/files/find', {
     method: 'POST',
-    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: 400 },
+    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: maxResults },
   })
 
 export const viewShareFile = (relPath: string, startLine = 1, endLine = 2000) =>
@@ -298,10 +298,10 @@ export const containerPatchFile = (sessionId: string, payload: PatchPayload) =>
     json: payload,
   })
 
-export const containerFindFiles = (sessionId: string, globPattern = '*', relDir = '.') =>
+export const containerFindFiles = (sessionId: string, globPattern = '*', relDir = '.', maxResults = 400) =>
   request<FindResult>(`/api/v1/sessions/${sessionId}/files/find`, {
     method: 'POST',
-    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: 400 },
+    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: maxResults },
   })
 
 export const containerGrep = (sessionId: string, pattern: string, relDir = '.') =>
@@ -474,10 +474,15 @@ export const restartPipeline = (runId: string, payload: PipelineRestartRequest =
     json: payload,
   })
 
-export const pipelineFindFiles = (runId: string, globPattern = '*', relDir = '.') =>
+export const pipelineFindFiles = (
+  runId: string,
+  globPattern = '*',
+  relDir = '.',
+  maxResults = 400,
+) =>
   request<FindResult>(`/api/v1/pipelines/${runId}/files/find`, {
     method: 'POST',
-    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: 400 },
+    json: { glob_pattern: globPattern, rel_dir: relDir, max_results: maxResults },
   })
 
 export const pipelineViewFile = (

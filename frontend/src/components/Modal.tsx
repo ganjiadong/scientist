@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { X } from 'lucide-react'
 
 import { cx } from '../lib/format'
@@ -20,10 +20,23 @@ export function Modal({
   footer?: ReactNode
   width?: string
 }) {
+  // Esc 关闭（点击遮罩关闭在下方 onClick 处理）
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, onClose])
+
   if (!open) return null
   return (
-    <div className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/65 p-6 backdrop-blur-sm">
-      <div className={cx('card w-full', width)}>
+    <div
+      className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/65 p-6 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div className={cx('card w-full', width)} onClick={(event) => event.stopPropagation()}>
         <div className="flex items-start justify-between border-b border-line px-4 py-3">
           <div>
             <h2 className="text-sm font-semibold text-ink-900">{title}</h2>
@@ -59,10 +72,25 @@ export function Drawer({
   children: ReactNode
   footer?: ReactNode
 }) {
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, onClose])
+
   if (!open) return null
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-black/65 backdrop-blur-sm">
-      <div className="flex h-full w-full max-w-3xl flex-col border-l border-line bg-panel shadow-2xl">
+    <div
+      className="fixed inset-0 z-40 flex justify-end bg-black/65 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        className="flex h-full w-full max-w-3xl flex-col border-l border-line bg-panel shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
+      >
         <div className="flex items-start justify-between border-b border-line px-4 py-3">
           <div>
             <h2 className="text-sm font-semibold text-ink-900">{title}</h2>

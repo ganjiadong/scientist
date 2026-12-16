@@ -409,6 +409,8 @@ export class DiskFileWorkspace {
       }
       for (const entry of children) {
         if (IGNORED_DIRS.has(entry.name)) continue
+        // 文件清单不展示隐藏文件/目录（.pf / .git / .env …）；也避免隐藏目录占满 maxResults
+        if (entry.name.startsWith('.')) continue
         const abs = path.join(absDir, entry.name)
         const rel = relFromRoot ? `${relFromRoot}/${entry.name}` : entry.name
         if (entry.isSymbolicLink()) {
